@@ -34,6 +34,8 @@ electron/dist
 token_estimator_test.go
 skills-lock.json
 .playwright-mcp
+.workflow/
+agent/
 
 # Local-only live probes and scratch test workspaces.
 .local-tests/
