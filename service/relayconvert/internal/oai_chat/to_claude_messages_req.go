@@ -111,8 +111,8 @@ func OpenAIChatRequestToClaudeMessages(c *gin.Context, textRequest dto.GeneralOp
 	if textRequest.TopK != nil {
 		claudeRequest.TopK = common.GetPointer(*textRequest.TopK)
 	}
-	if textRequest.IsStream(nil) {
-		claudeRequest.Stream = common.GetPointer(true)
+	if textRequest.Stream != nil {
+		claudeRequest.Stream = common.GetPointer(*textRequest.Stream)
 	}
 
 	if textRequest.ToolChoice != nil || textRequest.ParallelTooCalls != nil {
