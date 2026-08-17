@@ -276,7 +276,7 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 
 	t.Run("explicit auto canonical and virtual cache", func(t *testing.T) {
 		longInput := strings.Repeat("cache-prefix ", 3000)
-		firstRequest := fmt.Sprintf(`{"model":"auto-public","input":%q}`, longInput)
+		firstRequest := fmt.Sprintf(`{"model":"auto-public","prompt_cache_key":"gateway-cache-session","input":%q}`, longInput)
 		firstBody, firstStatus := gatewayJSON(t, client, gatewayURL+"/v1/responses", firstRequest, "")
 		require.Equal(t, http.StatusOK, firstStatus, firstBody)
 		firstResponseID := jsonStringField(t, firstBody, "id")
@@ -285,7 +285,7 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		firstInputTokens := jsonIntField(t, firstBody, "usage.input_tokens")
 		assert.Greater(t, firstInputTokens, 1024)
 
-		secondRequest := fmt.Sprintf(`{"model":"auto-public","previous_response_id":%q,"input":"next"}`, firstResponseID)
+		secondRequest := fmt.Sprintf(`{"model":"auto-public","prompt_cache_key":"gateway-cache-session","previous_response_id":%q,"input":"next"}`, firstResponseID)
 		secondBody, secondStatus := gatewayJSON(t, client, gatewayURL+"/v1/responses", secondRequest, "")
 		require.Equal(t, http.StatusOK, secondStatus, secondBody)
 		secondResponseID := jsonStringField(t, secondBody, "id")

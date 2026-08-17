@@ -435,6 +435,10 @@ HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
 8. Claude Code 2.1.220 通过官方 DeepSeek Anthropic-compatible 路径完成 10/10 同会话 resume，
    `max_tokens=32000` 未被截断；10 个主请求为 1 miss + 9 hits。首轮额外辅助请求单独审计，
    client cancellation 已有真实 gateway 进程回归覆盖，不再污染 provider failure、健康度或计费。
+9. 显式 gateway process 的三协议 text/stream、tool continuation、fallback/cancel、canonical
+   virtual cache 与 Responses compact 完整矩阵已连续运行三次通过。过程中发现测试请求未携带
+   `prompt_cache_key` 却要求 virtual-cache usage；修正为显式缓存契约后 3/3 稳定通过，未放宽
+   生产缓存触发条件。
 
 聚合证据见 `eval/client-e2e/core-fixed-deepseek-official-2026-08-17-summary.json`。
 

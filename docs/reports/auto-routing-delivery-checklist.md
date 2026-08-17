@@ -24,6 +24,12 @@ Semantic Router 相对确定性基线确实有收益。
 - [ ] 对 256k `input + requested output`、compact 透传/portable checkpoint/opaque 不提交、取消、首包前 fallback、首包后不换模做真实 provider 组合测试。
 - [ ] 通过固定模型和 Auto 的基础协议、长会话、缓存、故障与资源测试后，才恢复 Semantic 路由质量评测。
 
+2026-08-17 验收快照：虚拟模型代码底座已基本闭环，但发布验收尚未完成。Gate 0A
+安全环境仍为 BLOCKED；Gate 1 本地 HTTP gateway process 矩阵已连续三次通过；A1 仅证明
+三个真实客户端的基础/长会话子集，工具、compact、100 轮与真实断线矩阵仍缺；A3 仍缺
+真实供应商账单守恒和部分三数据库/故障证据；正式 Semantic/EvalScope verifier 仍缺独立
+冻结样本、fresh reviews/routes，以及所有固定候选的 profile 与 claimed-window 证据。
+
 ## 当前基线
 
 - [x] Auto 逻辑渠道、候选硬过滤和确定性规划器。
@@ -79,7 +85,7 @@ Semantic Router 相对确定性基线确实有收益。
 - [x] 公开成功响应、SSE 和验证错误中只能出现 coding-auto。
 - [x] 按 request ID 对齐 15 条管理员日志、Auto 审计、usage 和非负费用；供应商账单 exact reconciliation 仍属于 A3.2。
 - [x] 将现有一次性 curl 请求固化成 runner。
-- [ ] 全矩阵连续运行三次无非预期差异。
+- [x] 本地显式 gateway process 矩阵连续运行三次无非预期差异；覆盖三协议 text/stream、三种 tool continuation、首包前后 fallback、取消、canonical virtual cache 与 Responses compact。该证据使用 fake upstream，不替代真实供应商矩阵。
 
 ## 并行批次 A
 
@@ -131,15 +137,12 @@ Gate 1 后同时启动 A1、A2、A3。
 - [ ] 重复请求核对缓存；取消/错误请求无重复结算或负费用。
 - [ ] 失败归类为配置、转换、上游、路由、流处理或计费。
 
-本批实测：HTTP 协议矩阵 15/15 PASS；Codex CLI 0.146.0 与 OpenCode
-1.18.9 基础 Agent 请求 PASS。Claude Code 2.1.220 的最小文本请求稳定产生
-503 retry 且在本地反向代理观察到 0 个请求；同一 token 直连 Messages 为 200。
-因此客户端运行结果为 FAIL，根因定位为 INCONCLUSIVE，当前证据指向 Claude Code
-本地环境/base URL 解析，而不是已证明的网关协议失败。
-
-本轮客户端门禁仅确认 offline runners、fake-upstream process harness、Compose
-解析和 build check；这些是客户端/网关流程证据，不是 real-provider generation、供应商
-invoice 或质量收益证据。真实客户端到真实供应商的长会话仍保持未完成。
+早期 Claude Code 503 已定位为自定义网关缺少 `CLAUDE_CODE_USE_GATEWAY=1`，不再是当前
+blocker。当前固定官方 DeepSeek 证据包括 Claude Code 10 轮、Codex 10/50 轮、OpenCode
+10/50 轮和三客户端各 5 条 core 请求；所有已审计请求保持公开模型身份、唯一 request ID、
+单 attempt/ledger/consume-log 和非负 usage/quota。Codex 100 轮在第 67 轮因测试额度停止，
+Claude 工具/compact/真实断线以及 Codex/OpenCode 的完整异常矩阵仍未完成。现有结果证明
+真实客户端闭环子集，不证明供应商 invoice 守恒、生产拓扑或 Semantic 质量收益。
 
 ### A2. 效果度量与模型档案
 
@@ -369,6 +372,17 @@ TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五�
 或离线 verifier 结果写成真实 provider generation、供应商 invoice 或质量收益。客户端
 offline runners、Compose 解析和 build check 已通过；frontend lint/format 的既有全库失败
 不归因于本轮改动。
+
+`newapi-auto-verifier-v1` 的零网络 preparation 已重新生成 45 个 planned runs，并继续以
+五项证据 fail closed：独立数据 revision/sample IDs、fresh EvalScope reviews、匹配 routes、
+四个固定候选的 fresh eligible profile，以及覆盖公开 contract 的 claimed-window capacity。
+旧 HumanEval/MBPP baseline 可用于 calibration/regression，但 holdout policy 禁止把旧 reviews、
+routes 或 scores 重命名为新的 verifier 证据。
+
+同一旧 baseline 的零生成复算保持 HumanEval、MBPP 各 20/20 acceptable-set hit、regret 0；
+当前 fixture-only RouterDC replay 也分别 20/20 匹配冻结选择，HumanEval 选择 DeepSeek 8 /
+Opus 4.6 12，MBPP 选择 Opus 4.6 20，routing p95 为 2ms / 5ms。该结果只证明当前路由策略
+未偏离 calibration baseline，不是独立 holdout，也不产生新的模型答案质量结论。
 
 EvalScope HumanEval 五臂单样本 live wiring 已通过，且发现并修复了“答案可执行但 Claude
 Chat 流终止/usage/结算失败”的假成功。修复后四个固定臂与 Auto 均 `acc=1`、usage
