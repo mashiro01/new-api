@@ -49,6 +49,13 @@ DeepSeek enabled-thinking profile 的阻塞已用官方 API 最小对照确认�
 requirements 和路由硬过滤中使用同一粒度。粒度完成前 DeepSeek enabled profile 保持
 ineligible，或由完整支持该语义的稳定候选覆盖。
 
+单项验收按“组件先通过、组合最后执行”重新运行：真实 gateway 子进程的 45 项协议矩阵、
+service/routeplan/relay 的 815 项、relaykit 10 个转换包、client runner/audit/session/load 的
+75 项和三个 fake CLI wrapper 均通过；EvalScope 64 项通过。billing dispatched 后 SIGKILL/
+restart 的 fail-closed 测试最初被宿主 99.6% 磁盘保护和含连字符的旧 token fixture 提前
+拦截，夹具隔离这两个非业务变量并增加非 200 错误体诊断后连续两次通过。上述仍是本地
+单项证据，不替代真实 provider、真实 Redis failover 或最终多客户端组合矩阵。
+
 ## 当前基线
 
 - [x] Auto 逻辑渠道、候选硬过滤和确定性规划器。
