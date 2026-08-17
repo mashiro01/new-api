@@ -65,6 +65,19 @@ client rebuild 后 canonical state 和 virtual-cache entitlement 同时恢复的
 gateway process 矩阵、`service/controller/relay/...` 和根模块构建复测通过；该证据仍不替代
 目标 Redis Sentinel/Cluster failover 或真实供应商组合测试。
 
+同一提交的真实 `newapi-auto` 隔离闭环随后完成。三客户端/三协议 core 矩阵单并发与
+`4 virtual users / 3 token slots` 两批均为 15/15 PASS，p50/p95 分别为 681/1160 ms 与
+717/897 ms；30 个请求均有唯一 request ID、成功 Router evaluation、单次物理 attempt、
+单次 ledger/consume log、非负 usage/quota，且输出后无重试。Codex、Claude Code、OpenCode
+原生客户端各完成同一会话 10/10 轮；数据库审计分别对齐 10、11（含 Claude 首轮辅助请求）、
+10 条 evaluation/attempt/ledger/log。Codex 与 Claude 均为 1 次 virtual-cache miss + 9 次
+hit，OpenCode Chat 按未请求缓存审计为 zero/skipped，三者均未泄漏物理模型。当前 30 条
+core 请求及三个原生会话实际候选都只有 `deepseekv4-flash`，因此只证明闭环稳定性，不证明
+多模型调度收益或选择多样性；supplier usage 完整但 supplier cost 缺失，invoice reconciliation
+继续为 INCONCLUSIVE。隔离数据库为对齐已验证候选而启用 Router transport、为 DeepSeek
+声明 `allow_lossy`、补齐虚拟 cache contract 和测试 token 模型权限，这些是测试夹具配置，
+不是仓库代码或生产配置结论。
+
 ## 当前基线
 
 - [x] Auto 逻辑渠道、候选硬过滤和确定性规划器。
@@ -149,25 +162,26 @@ Gate 1 后同时启动 A1、A2、A3。
 
 #### A1.2 Codex CLI
 
-- [ ] 临时 CODEX_HOME、自定义 Responses provider、环境变量注入 key。
+- [x] 临时 CODEX_HOME、自定义 Responses provider、环境变量注入 key。
 - [ ] codex exec 的文本、文件、shell、编辑及并行工具闭环。
 - [ ] function_call / function_call_output 多轮。
 - [ ] Responses compact、长会话、压缩和 resume。
 - [ ] 取消、断线、错误工具结果及 Codex headers/亲和性。
-- [ ] 事件 JSON 和最终结果无物理模型泄漏。
+- [x] 事件 JSON 和最终结果无物理模型泄漏。
 - [ ] Codex-only 候选不能服务 Chat/Messages 请求。
 
 #### A1.3 OpenCode
 
-- [ ] 隔离 provider 配置并记录实际 Chat/Responses wire protocol。
+- [x] 隔离 provider 配置并记录实际 Chat wire protocol。
 - [ ] 文本、文件、shell、编辑及并行工具闭环。
 - [ ] 错误工具结果、continue/session、长上下文、取消和断线。
 - [ ] JSON 事件、session export 和日志无物理模型泄漏。
-- [ ] usage 与管理员日志一致。
+- [x] usage 与管理员日志一致。
 
 #### A1.4 统一审计
 
-- [ ] 归一结果矩阵，并按 request ID 对齐客户端和网关。
+- [x] 归一 core/原生会话结果，并按 experiment/request ID 对齐客户端和网关；完整工具、
+  故障与 continuation 组合矩阵仍待补齐。
 - [ ] 核对公开/物理模型、选路、重试、TTFT、总耗时、usage 和费用。
 - [ ] 重复请求核对缓存；取消/错误请求无重复结算或负费用。
 - [ ] 失败归类为配置、转换、上游、路由、流处理或计费。
@@ -178,6 +192,14 @@ blocker。当前固定官方 DeepSeek 证据包括 Claude Code 10 轮、Codex 10
 单 attempt/ledger/consume-log 和非负 usage/quota。Codex 100 轮在第 67 轮因测试额度停止，
 Claude 工具/compact/真实断线以及 Codex/OpenCode 的完整异常矩阵仍未完成。现有结果证明
 真实客户端闭环子集，不证明供应商 invoice 守恒、生产拓扑或 Semantic 质量收益。
+
+最新 `newapi-auto` 原生客户端复测进一步得到 Codex、Claude Code、OpenCode 各 10/10 PASS。
+三份脱敏 summary 均通过只读 SQLite session audit：共 31 条成功 evaluation、31 条 supplier
+attempt、31 条 billing ledger 和 31 条 consume log 精确对齐；Claude 的第 11 条为已独立结算
+的首轮辅助请求。一次 OpenCode 首跑虽 10 个网关请求全部成功，但客户端只完成 9/10 的
+context marker，稳定性复跑已 10/10；Claude 前次 8/10 停止源于测试 token 不足以预扣
+32K output，改用隔离 unlimited token 后 10/10。两者分别归类为模型/会话行为和测试夹具
+quota，而非 transport、协议转换或重复计费故障；不通过无限重试掩盖首跑事实。
 
 ### A2. 效果度量与模型档案
 
@@ -438,6 +460,8 @@ TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五�
 - [x] RouterDC exact embedding 已实现进程内 L1 + Redis L2；按 embedding revision、dimension 和 `user + virtual model` HMAC scope 隔离，不缓存 winner。冷 context ladder 路由 p50/p95 为 8549/126431ms；保留 Redis 重建 VSR 后为 6/11ms。Redis 实际停机时 turn ladder 仍 12/12 成功，路由 p50/p95 为 670/2125ms。
 - [x] 三个客户端运行真实长会话并核对 cache_control 和账单。
   Gate C：Codex 10/50 轮真实 DeepSeek 闭环 PASS（分别 1 miss + 9 hits、1 miss + 49 hits）；OpenCode 10/50 轮 PASS，Chat 不请求缓存且审计明确为 zero/skipped；Claude Code 10 轮 PASS，10 个主请求为 1 miss + 9 hits，1 个额外辅助请求完整对齐 evaluation/ledger/supplier/consume。Codex 100 轮在第 67 轮因测试 token/供应商额度终止，不能视为通过。
+  最新公开别名 `newapi-auto` 复测同样为三客户端各 10/10；Codex/Claude 冷热缓存与 OpenCode
+  未请求缓存的合同均通过 session audit。该批仍是单一 DeepSeek 候选，不能量化切模影响。
 - [ ] 量化模型切换对 cache hit、成本和 TTFT 的影响。
 - [ ] 定义 managed-session 亲和、失效和 fallback。
 - [x] 本地真实 Redis 的多 OS process、进程重启和 tenant isolation 已通过，Redis 不可用、AOF stop/start、client 重建也保持 fail closed/可恢复。
