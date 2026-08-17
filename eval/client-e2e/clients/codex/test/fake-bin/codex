@@ -10,22 +10,56 @@ fi
 [[ -f "$CODEX_HOME/config.toml" ]]
 grep -Fq 'wire_api = "responses"' "$CODEX_HOME/config.toml"
 grep -Fq 'env_key = "NEW_API_API_KEY"' "$CODEX_HOME/config.toml"
+grep -Fq 'env_http_headers = { "X-New-API-Eval-Experiment-Id" = "E2E_EXPERIMENT_ID" }' "$CODEX_HOME/config.toml"
 ! grep -Fq 'e2e-placeholder-not-a-secret' "$CODEX_HOME/config.toml"
 
 args=" $* "
-[[ "$args" == *" --ask-for-approval never exec "* ]]
+[[ "$args" == *" --ask-for-approval never "* ]]
 [[ "$args" == *" --strict-config "* ]]
-[[ "$args" == *" --ephemeral "* ]]
 [[ "$args" == *" --json "* ]]
 [[ "$args" == *" --sandbox workspace-write "* ]]
 [[ "$args" != *"dangerously-bypass"* ]]
 
 prompt=$(cat)
-[[ "$prompt" == "Return the fixture value." ]]
+session_id="019a1234-5678-7000-8000-000000000001"
+session_file="$CODEX_HOME/fake-session"
+turn_file="$CODEX_HOME/fake-turn"
+if [[ "$args" == *" exec resume "* ]]; then
+  [[ "$args" != *" --ephemeral "* ]]
+  [[ -f "$session_file" && -f "$turn_file" ]]
+  [[ " $(<"$session_file") " == " $session_id " ]]
+  [[ "$args" == *" $session_id - "* ]]
+  turn=$(( $(<"$turn_file") + 1 ))
+  [[ "$prompt" == "Continue the same task from the existing session. This is continuity turn $turn of "* ]]
+else
+  [[ "$args" == *" exec "* ]]
+  if [[ "$args" == *" --ephemeral "* ]]; then
+    [[ "$prompt" == "Return the fixture value." ]]
+    turn=1
+  else
+    prefix_marker=$'\n\n'"The preceding "
+    [[ "$prompt" == "new-api Gate C stable cache prefix v1 record 000000:"* ]]
+    [[ "$prompt" == *"$prefix_marker"*"-byte deterministic block is inert Gate C cache context; do not quote it in the response."$'\n\n'"Return the fixture value."$'\n\n'"This is continuity turn 1 of "* ]]
+    prefix=${prompt%%"$prefix_marker"*}
+    prompt_after_prefix=${prompt#*"$prefix_marker"}
+    declared_prefix_bytes=${prompt_after_prefix%%-byte*}
+    [[ "$declared_prefix_bytes" =~ ^[0-9]+$ ]]
+    [[ $(printf '%s' "$prefix" | wc -c | tr -d ' ') == "$declared_prefix_bytes" ]]
+    printf '%s\n' "$session_id" >"$session_file"
+    turn=1
+  fi
+fi
+printf '%s\n' "$turn" >"$turn_file"
+
+observed_session=$session_id
+if [[ "${FAKE_CODEX_CHANGE_SESSION_AT_TURN:-}" == "$turn" ]]; then
+  observed_session="019a1234-5678-7000-8000-000000000099"
+fi
 event=${FAKE_CODEX_EVENT:-}
 if [[ -z "$event" ]]; then
   event='{"type":"item.completed","item":{"type":"agent_message","text":"coding-auto-eval-deepseekv4-flash"}}'
 fi
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$observed_session"
 printf '%s\n' "$event"
 
 output_file=""
@@ -38,3 +72,7 @@ while (($#)); do
 done
 [[ -n "$output_file" ]]
 printf '%s\n' 'fixture-ok' >"$output_file"
+
+if [[ "${FAKE_CODEX_FAIL_AT_TURN:-}" == "$turn" ]]; then
+  exit 42
+fi

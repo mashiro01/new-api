@@ -1,6 +1,6 @@
 # OpenCode client E2E
 
-This runner checks OpenCode against the virtual model named by
+This runner checks a persistent 10, 50, or 100-turn OpenCode conversation against the virtual model named by
 `NEW_API_PUBLIC_MODEL` through an
 isolated custom provider. It is intentionally a small, non-destructive probe:
 the prompt is fixed, tools that can mutate or leave the fixture are denied, and
@@ -23,7 +23,7 @@ Then provide a dedicated, least-privilege test key via the environment:
 export NEW_API_BASE_URL='https://gateway.example.test/v1'
 read -r -s NEW_API_API_KEY
 export NEW_API_API_KEY
-./eval/client-e2e/clients/opencode/run.sh --result /tmp/opencode-e2e.json
+./eval/client-e2e/clients/opencode/run.sh --turns 10 --result /tmp/opencode-e2e.json
 unset NEW_API_API_KEY
 ```
 
@@ -39,6 +39,21 @@ contract is OpenAI-compatible Chat Completions: `POST /chat/completions` under
 log/request ID as the authoritative wire record. The client-side `--format json`
 output is OpenCode's event protocol, not an HTTP capture, and must not be treated
 as proof of the upstream wire format.
+
+The first turn creates one session and captures its ID only inside the temporary
+run directory. Every later turn uses `--session` with that same ID. The final
+turn asks for a marker supplied only in the first turn, so independent repeated
+requests cannot satisfy the conversation check. The summary records only turn
+counts and continuity booleans; it never records the session ID, prompts, or
+responses.
+
+Long runs include one deterministic 8 KiB synthetic prefix on the first turn
+and retain it only through native session history. OpenCode's Chat requests do
+not declare cache read/write controls, so the summary explicitly records
+`cache_expectation: not_requested`; the audit requires empty virtual/provider
+cache evidence instead of claiming a cache hit. Codex/Claude cache-controlled
+runs provide the cold/warm virtual-cache gate. Later turns never repeat this
+prefix in the new user message, and the result records only its byte count.
 
 Record only these non-sensitive fields in the test report:
 

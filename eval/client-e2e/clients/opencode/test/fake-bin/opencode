@@ -9,8 +9,62 @@ fi
 [ "${1:-}" = "run" ]
 jq -e '.provider["new-api"].models["coding-auto-eval-deepseekv4-flash"].limit == {"context":262144,"output":8192}' \
   "$XDG_CONFIG_HOME/opencode/opencode.json" >/dev/null
+jq -e \
+  '.provider["new-api"].options.headers["X-New-API-Eval-Experiment-Id"] == "{env:E2E_EXPERIMENT_ID}"' \
+  "$XDG_CONFIG_HOME/opencode/opencode.json" >/dev/null
+session_file="$XDG_STATE_HOME/fake-opencode-session"
+count_file="$XDG_STATE_HOME/fake-opencode-count"
+session_id='session-opencode-offline-test'
+count=0
+if [ -f "$count_file" ]; then
+  count=$(sed -n '1p' "$count_file")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" >"$count_file"
+
+requested_session=""
+previous=""
+prompt=""
+for argument in "$@"; do
+  if [ "$previous" = "--session" ]; then
+    requested_session=$argument
+  fi
+  previous=$argument
+  prompt=$argument
+done
+if [ "$count" -eq 1 ]; then
+  [ -z "$requested_session" ]
+  [ "${#prompt}" -ge 8192 ]
+  case "$prompt" in *'opencode-cache-prefix '*) ;; *) exit 1 ;; esac
+  printf '%s\n' "$session_id" >"$session_file"
+else
+  [ -f "$session_file" ]
+  [ "$requested_session" = "$(sed -n '1p' "$session_file")" ]
+  case "$prompt" in *'opencode-cache-prefix '*) exit 1 ;; esac
+fi
+
+if [ -n "${FAKE_OPENCODE_TRACE_FILE:-}" ]; then
+  if [ "$count" -eq 1 ]; then
+    printf 'new\n' >>"$FAKE_OPENCODE_TRACE_FILE"
+  else
+    printf 'session\n' >>"$FAKE_OPENCODE_TRACE_FILE"
+  fi
+fi
+
 event=${FAKE_OPENCODE_EVENT:-}
-if [ -z "$event" ]; then
-  event='{"type":"text","part":{"text":"coding-auto-eval-deepseekv4-flash"}}'
+if [ -n "$event" ]; then
+  event=$(printf '%s\n' "$event" | jq -c --arg session "$session_id" '. + {sessionID:$session}')
+else
+  case "$prompt" in
+    *'marker I asked you to remember'*) text='OPENCODE_E2E_CONTEXT_7C41A9' ;;
+    *'Remember the marker'*) text='OPENCODE_E2E_TURN_1_OK' ;;
+    *) text='OPENCODE_E2E_CONTINUE_OK' ;;
+  esac
+  observed_session=$session_id
+  if [ "${FAKE_OPENCODE_SESSION_DRIFT_AT:-}" = "$count" ]; then
+    observed_session='session-opencode-drifted'
+  fi
+  event=$(jq -nc --arg session "$observed_session" --arg text "$text" \
+    '{type:"text",sessionID:$session,part:{text:$text}}')
 fi
 printf '%s\n' "$event"

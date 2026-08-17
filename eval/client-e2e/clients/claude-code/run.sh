@@ -6,11 +6,18 @@ scenario="text"
 output_format="stream-json"
 result_file=""
 dry_run=false
+turns=1
+session_mode="resume"
+thinking_mode="${CLAUDE_CODE_THINKING_MODE:-auto}"
+long_prefix_bytes="${CLAUDE_CODE_LONG_PREFIX_BYTES:-8192}"
+long_prefix_generator="gate-c-cache-prefix-v1"
 
 usage() {
   printf '%s\n' \
     "Usage: $0 [--scenario text|read-search|parallel-read|edit|command]" \
-    "          [--output-format text|stream-json] [--result FILE] [--dry-run]" \
+    "          [--output-format text|stream-json] [--turns 1|10|50|100]" \
+    "          [--session-mode resume|continue] [--thinking-mode auto|disabled]" \
+    "          [--result FILE] [--dry-run]" \
     "" \
     "Required for a live run:" \
     "  CLAUDE_CODE_BASE_URL   Anthropic-compatible gateway base URL" \
@@ -30,6 +37,18 @@ while (($#)); do
       ;;
     --result)
       result_file="${2:?missing value for --result}"
+      shift 2
+      ;;
+    --turns)
+      turns="${2:?missing value for --turns}"
+      shift 2
+      ;;
+    --session-mode)
+      session_mode="${2:?missing value for --session-mode}"
+      shift 2
+      ;;
+    --thinking-mode)
+      thinking_mode="${2:?missing value for --thinking-mode}"
       shift 2
       ;;
     --dry-run)
@@ -55,6 +74,48 @@ case "$output_format" in
     exit 2
     ;;
 esac
+
+case "$turns" in
+  1|10|50|100) ;;
+  *)
+    printf 'unsupported turn count: %s (allowed: 1, 10, 50, 100)\n' "$turns" >&2
+    exit 2
+    ;;
+esac
+
+case "$session_mode" in
+  resume|continue) ;;
+  *)
+    printf 'unsupported session mode: %s\n' "$session_mode" >&2
+    exit 2
+    ;;
+esac
+
+case "$thinking_mode" in
+  auto|disabled) ;;
+  *)
+    printf 'unsupported thinking mode: %s\n' "$thinking_mode" >&2
+    exit 2
+    ;;
+esac
+
+if ((turns > 1)) && [[ "$output_format" != "stream-json" ]]; then
+  printf 'long sessions require --output-format stream-json\n' >&2
+  exit 2
+fi
+
+cache_workload_prefix_bytes=0
+cache_workload_generator=""
+cache_expectation=""
+if ((turns > 1)); then
+  if [[ ! "$long_prefix_bytes" =~ ^[1-9][0-9]*$ ]] || ((long_prefix_bytes > 1048576)); then
+    printf 'CLAUDE_CODE_LONG_PREFIX_BYTES must be an integer between 1 and 1048576\n' >&2
+    exit 2
+  fi
+  cache_workload_prefix_bytes="$long_prefix_bytes"
+  cache_workload_generator="$long_prefix_generator"
+  cache_expectation="required"
+fi
 
 case "$scenario" in
   text)
@@ -88,7 +149,7 @@ case "$scenario" in
     ;;
 esac
 
-for command_name in claude jq git perl; do
+for command_name in claude jq git perl uuidgen; do
   if ! command -v "$command_name" >/dev/null 2>&1; then
     printf 'required command not found: %s\n' "$command_name" >&2
     exit 2
@@ -121,7 +182,13 @@ if [[ "$dry_run" == true ]]; then
     --arg scenario "$scenario" \
     --arg output_format "$output_format" \
     --arg model "$NEW_API_PUBLIC_MODEL" \
-    '{client: $client, client_version: $version, scenario: $scenario, output_format: $output_format, public_model: $model, network_attempted: false, transcript_saved: false}'
+    --arg session_mode "$session_mode" \
+    --arg thinking_mode "$thinking_mode" \
+    --arg cache_expectation "$cache_expectation" \
+    --arg cache_workload_generator "$cache_workload_generator" \
+    --argjson requested_turns "$turns" \
+    --argjson cache_workload_prefix_bytes "$cache_workload_prefix_bytes" \
+    '{client: $client, client_version: $version, scenario: $scenario, output_format: $output_format, public_model: $model, requested_turns: $requested_turns, session_mode: $session_mode, thinking_mode: $thinking_mode, builtins_mode: "disabled", cache_expectation: (if $cache_expectation == "" then null else $cache_expectation end), cache_workload_prefix_bytes: $cache_workload_prefix_bytes, cache_workload_generator: (if $cache_workload_generator == "" then null else $cache_workload_generator end), cache_workload_prefix_sha256: null, network_attempted: false, transcript_saved: false}'
   exit 0
 fi
 
@@ -144,32 +211,121 @@ if [[ "$CLAUDE_CODE_API_TOKEN" == *PLACEHOLDER* || "$CLAUDE_CODE_API_TOKEN" == *
   exit 2
 fi
 
+if [[ "$NEW_API_PUBLIC_MODEL" =~ [Dd]eep[Ss]eek ]] && [[ "$thinking_mode" != "disabled" ]]; then
+  blocked_summary="$(jq -n \
+    --arg client_version "$client_version" \
+    --arg scenario "$scenario" \
+    --arg public_model "$NEW_API_PUBLIC_MODEL" \
+    --arg experiment_id "$E2E_EXPERIMENT_ID" \
+    --arg session_mode "$session_mode" \
+    --arg cache_expectation "$cache_expectation" \
+    --arg cache_workload_generator "$cache_workload_generator" \
+    --argjson requested_turns "$turns" \
+    --argjson cache_workload_prefix_bytes "$cache_workload_prefix_bytes" \
+    '{
+      status: "blocked",
+      block_reason: "deepseek_requires_disabled_thinking",
+      client: "claude-code",
+      client_version: $client_version,
+      scenario: $scenario,
+      public_model: $public_model,
+      experiment_id: $experiment_id,
+      requested_turns: $requested_turns,
+      completed_turns: 0,
+      session_mode: $session_mode,
+      thinking_mode: "auto",
+      builtins_mode: "disabled",
+      cache_expectation: (if $cache_expectation == "" then null else $cache_expectation end),
+      cache_workload_prefix_bytes: $cache_workload_prefix_bytes,
+      cache_workload_generator: (if $cache_workload_generator == "" then null else $cache_workload_generator end),
+      cache_workload_prefix_sha256: null,
+      network_attempted: false,
+      request_id_observable: false,
+      transcript_saved: false
+    }')"
+  if [[ -n "$result_file" ]]; then
+    mkdir -p "$(dirname "$result_file")"
+    (umask 077; printf '%s\n' "$blocked_summary" >"$result_file")
+    chmod 600 "$result_file"
+  else
+    printf '%s\n' "$blocked_summary"
+  fi
+  exit 1
+fi
+
 run_dir="$(mktemp -d "${TMPDIR:-/tmp}/new-api-claude-e2e.XXXXXX")"
 raw_output="$run_dir/client-output"
 raw_error="$run_dir/client-error"
 fixture_dir="$run_dir/fixture"
+claude_config_dir="$run_dir/claude-config"
+first_turn_prompt="$prompt_file"
+cache_workload_prefix_sha256=""
 cleanup() {
   rm -rf -- "$run_dir"
 }
 trap cleanup EXIT INT TERM
 
 cp -R "$client_dir/fixture" "$fixture_dir"
+mkdir -m 700 "$claude_config_dir"
 git -C "$fixture_dir" init -q
 git -C "$fixture_dir" add .
 
+if ((turns > 1)); then
+  long_prefix_file="$run_dir/cache-workload-prefix"
+  first_turn_prompt="$run_dir/first-turn-prompt"
+  perl -e '
+    use strict;
+    use warnings;
+    my $size = shift;
+    my $experiment = shift;
+    my $output = "";
+    for (my $record = 0; length($output) < $size; $record++) {
+      $output .= sprintf(
+        "gate-c-cache-prefix-v1 experiment %s record %06d: deterministic synthetic context for canonical session continuity and virtual cache validation.\\n",
+        $experiment, $record,
+      );
+    }
+    print substr($output, 0, $size);
+  ' "$cache_workload_prefix_bytes" "$E2E_EXPERIMENT_ID" >"$long_prefix_file"
+  if [[ "$(wc -c <"$long_prefix_file" | tr -d ' ')" != "$cache_workload_prefix_bytes" ]]; then
+    printf 'failed to generate the requested stable cache workload prefix\n' >&2
+    exit 1
+  fi
+  cache_workload_prefix_sha256="$(shasum -a 256 "$long_prefix_file" | awk '{print $1}')"
+  perl -e '
+    use strict;
+    use warnings;
+    for my $path (@ARGV) {
+      open my $input, "<", $path or die "open: $!";
+      binmode $input;
+      while (read $input, my $chunk, 65536) {
+        print $chunk;
+      }
+      close $input or die "close: $!";
+      print "\n\n--- CURRENT TURN ---\n" if $path eq $ARGV[0];
+    }
+  ' "$long_prefix_file" "$prompt_file" >"$first_turn_prompt"
+fi
+
 start_epoch="$(date +%s)"
+: >"$raw_output"
+: >"$raw_error"
 set +e
 (
   cd "$fixture_dir"
-  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN AWS_BEARER_TOKEN_BEDROCK
+  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN AWS_BEARER_TOKEN_BEDROCK MAX_THINKING_TOKENS
   export CLAUDE_CODE_USE_GATEWAY=1
+  export CLAUDE_CONFIG_DIR="$claude_config_dir"
   export ANTHROPIC_BASE_URL="$CLAUDE_CODE_BASE_URL"
   export ANTHROPIC_AUTH_TOKEN="$CLAUDE_CODE_API_TOKEN"
+  export ANTHROPIC_CUSTOM_HEADERS="X-New-API-Eval-Experiment-Id: $E2E_EXPERIMENT_ID"
+  if [[ "$thinking_mode" == "disabled" ]]; then
+    export MAX_THINKING_TOKENS=0
+  fi
   claude_args=(--bare --print \
     --model "$NEW_API_PUBLIC_MODEL" \
     --output-format "$output_format" \
     --verbose \
-    --no-session-persistence \
     --permission-mode dontAsk \
     --strict-mcp-config \
     --mcp-config '{"mcpServers":{}}' \
@@ -179,8 +335,27 @@ set +e
   if [[ ${#allowed_tools[@]} -gt 0 ]]; then
     claude_args+=("${allowed_tools[@]}")
   fi
-  perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" claude "${claude_args[@]}" \
-    <"$prompt_file" >"$raw_output" 2>"$raw_error"
+  session_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+  for ((turn=1; turn<=turns; turn++)); do
+    turn_args=("${claude_args[@]}")
+    turn_prompt="$prompt_file"
+    if ((turns == 1)); then
+      turn_args+=(--no-session-persistence)
+    elif ((turn == 1)); then
+      turn_args+=(--session-id "$session_id")
+      turn_prompt="$first_turn_prompt"
+    elif [[ "$session_mode" == "resume" ]]; then
+      turn_args+=(--resume "$session_id")
+    else
+      turn_args+=(--continue)
+    fi
+    perl -e 'alarm shift; exec @ARGV' "$timeout_seconds" claude "${turn_args[@]}" \
+      <"$turn_prompt" >>"$raw_output" 2>>"$raw_error"
+    turn_exit=$?
+    if ((turn_exit != 0)); then
+      exit "$turn_exit"
+    fi
+  done
 )
 client_exit=$?
 set -e
@@ -201,7 +376,7 @@ if jq -r -s --arg public_model "$NEW_API_PUBLIC_MODEL" \
 fi
 
 parse_ok=true
-event_metrics='{"event_count":0,"assistant_event_count":0,"result_event":false,"result_is_error":false,"result_subtypes":[],"turn_count":0,"api_retry_count":0,"api_retry_statuses":[],"api_retry_classes":[]}'
+event_metrics='{"event_count":0,"assistant_event_count":0,"result_event":false,"result_event_count":0,"successful_result_count":0,"result_is_error":false,"result_subtypes":[],"turn_count":0,"api_retry_count":0,"api_retry_statuses":[],"api_retry_classes":[],"session_id_count":0,"same_session":false}'
 if [[ "$output_format" == "stream-json" ]]; then
   if ! jq -e -s '.' "$raw_output" >/dev/null 2>&1; then
     parse_ok=false
@@ -217,7 +392,13 @@ fi
 status="pass"
 if ((client_exit != 0)) || [[ "$parse_ok" != true || "$model_leak" == true ]]; then
   status="fail"
-elif [[ "$output_format" == "stream-json" ]] && ! jq -e '.result_event == true and .result_is_error == false' <<<"$event_metrics" >/dev/null; then
+elif [[ "$output_format" == "stream-json" ]] && ! jq -e \
+    --argjson requested_turns "$turns" \
+    '.result_event_count == $requested_turns and
+     .successful_result_count == $requested_turns and
+     .result_is_error == false and
+     .session_id_count == 1 and
+     .same_session == true' <<<"$event_metrics" >/dev/null; then
   status="fail"
 fi
 
@@ -238,6 +419,11 @@ summary="$(jq -n \
   --arg router_image "$E2E_ROUTER_IMAGE" \
   --arg router_config_hash "$E2E_ROUTER_CONFIG_HASH" \
   --arg router_threshold "$E2E_ROUTER_THRESHOLD" \
+  --arg session_mode "$session_mode" \
+  --arg thinking_mode "$thinking_mode" \
+  --arg cache_expectation "$cache_expectation" \
+  --arg cache_workload_generator "$cache_workload_generator" \
+  --arg cache_workload_prefix_sha256 "$cache_workload_prefix_sha256" \
   --arg taxonomy_version "${E2E_TAXONOMY_VERSION:-coding-v1}" \
   --arg prompt_sha256 "$prompt_sha256" \
   --arg settings_sha256 "$settings_sha256" \
@@ -249,6 +435,8 @@ summary="$(jq -n \
   --argjson timed_out "$timed_out" \
   --argjson event_metrics "$event_metrics" \
   --argjson physical_model_leak "$model_leak" \
+  --argjson requested_turns "$turns" \
+  --argjson cache_workload_prefix_bytes "$cache_workload_prefix_bytes" \
   '{
     status: $status,
     client: $client,
@@ -261,6 +449,15 @@ summary="$(jq -n \
     router_image: $router_image,
     router_config_hash: $router_config_hash,
     router_threshold: $router_threshold,
+    requested_turns: $requested_turns,
+    completed_turns: $event_metrics.successful_result_count,
+    session_mode: $session_mode,
+    thinking_mode: $thinking_mode,
+    builtins_mode: "disabled",
+    cache_expectation: (if $cache_expectation == "" then null else $cache_expectation end),
+    cache_workload_prefix_bytes: $cache_workload_prefix_bytes,
+    cache_workload_generator: (if $cache_workload_generator == "" then null else $cache_workload_generator end),
+    cache_workload_prefix_sha256: (if $cache_workload_prefix_sha256 == "" then null else $cache_workload_prefix_sha256 end),
     taxonomy_version: $taxonomy_version,
     prompt_sha256: $prompt_sha256,
     settings_sha256: $settings_sha256,
@@ -271,6 +468,7 @@ summary="$(jq -n \
     parse_ok: $parse_ok,
     timed_out: $timed_out,
     physical_model_leak: $physical_model_leak,
+    network_attempted: true,
     request_id_observable: false,
     transcript_saved: false
   } + $event_metrics')"

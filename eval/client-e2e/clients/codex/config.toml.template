@@ -16,3 +16,4 @@ requires_openai_auth = false
 request_max_retries = 0
 stream_max_retries = 0
 supports_websockets = false
+env_http_headers = { "X-New-API-Eval-Experiment-Id" = "E2E_EXPERIMENT_ID" }

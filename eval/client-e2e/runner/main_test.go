@@ -201,6 +201,7 @@ func TestRunScenarioPreservesEquivalentContinuationAcrossInboundProtocols(t *tes
 			client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 				sentPath = request.URL.Path
 				require.NoError(t, common.DecodeJson(request.Body, &sent))
+				assert.Equal(t, "experiment", request.Header.Get(common.EvaluationExperimentIdKey))
 				if item.protocol == "anthropic-messages" {
 					assert.Equal(t, "2023-06-01", request.Header.Get("anthropic-version"))
 					assert.Equal(t, "token", request.Header.Get("x-api-key"))

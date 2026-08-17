@@ -244,6 +244,7 @@ A3.1、A3.2、A3.3 可并行。
 - [x] Applied/Control 已分别输出 Router classifier latency；只有同步 Canary 接管计入 critical-path latency/share，异步 Shadow 不伪装成客户延迟。上下文预留、可信实际 input/output、context/output limit violation 和利用率已按虚拟模型 contract 汇总。
 - [x] Applied/Control 已按有效 thinking、effort、入口协议、tools、structured output 和 cache requirement 输出有界 segment；每段包含成功率、p50/p95 总耗时与 TTFT、fallback 和 transport retry，未知值归并为 other，禁止自由文本和物理候选成为维度。
 - [ ] 完成 Claude Code、Codex、OpenCode 的固定模型 / deterministic Auto / Semantic Auto 对照测试。
+  固定模型 Gate C 只证明客户端到虚拟模型、canonical session/cache/protocol、账单和审计闭环；它不证明 Semantic Auto 的质量或多模型收益。
 - [ ] 输出 availability、TTFT、总延迟、fallback、工具/schema、cache preserve/hit、context utilization 和成本对照报告。
 
 2026-08-15 已完成 HumanEval 20 题 × 五臂真实 smoke：Opus 4.8 / Opus 4.6 /
@@ -338,6 +339,7 @@ TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五�
 - [x] 隔离栈已实测 Responses 状态链：同一 `conversation_id` 跨 VSR/Envoy 重建后可继续，Redis 中间状态保留，错误 scope 返回 HTTP 400；RouterDC 在完整上下文中完成 `deepseekv4-flash → opus48 → deepseekv4-flash` 逐轮切模。
 - [x] RouterDC exact embedding 已实现进程内 L1 + Redis L2；按 embedding revision、dimension 和 `user + virtual model` HMAC scope 隔离，不缓存 winner。冷 context ladder 路由 p50/p95 为 8549/126431ms；保留 Redis 重建 VSR 后为 6/11ms。Redis 实际停机时 turn ladder 仍 12/12 成功，路由 p50/p95 为 670/2125ms。
 - [ ] 三个客户端运行真实长会话并核对 cache_control 和账单。
+  Gate C 已部分完成：Codex 10/50 轮真实 DeepSeek 闭环 PASS（分别 1 miss + 9 hits、1 miss + 49 hits）；OpenCode 10/50 轮 PASS，Chat 不请求缓存且审计明确为 zero/skipped；Claude Code 真实长会话仍 FAIL，暂不继续消耗其额度。Codex 100 轮在第 67 轮因测试 token/供应商额度终止，不能视为通过。
 - [ ] 量化模型切换对 cache hit、成本和 TTFT 的影响。
 - [ ] 定义 managed-session 亲和、失效和 fallback。
 - [x] 本地真实 Redis 的多 OS process、进程重启和 tenant isolation 已通过，Redis 不可用、AOF stop/start、client 重建也保持 fail closed/可恢复。

@@ -412,6 +412,7 @@ func runScenarioContext(ctx context.Context, client *http.Client, baseURL string
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(common.EvaluationExperimentIdKey, experimentID)
 	if item.Protocol == "anthropic-messages" {
 		req.Header.Set("anthropic-version", "2023-06-01")
 		req.Header.Set("x-api-key", token)

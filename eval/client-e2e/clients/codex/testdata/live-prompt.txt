@@ -1,0 +1,1 @@
+This is a synthetic continuity test. Do not inspect or modify files. Reply with exactly CODEX_E2E_CONTINUE_OK on every turn.
