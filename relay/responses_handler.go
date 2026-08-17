@@ -76,6 +76,16 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
+	if attempt := info.CurrentRequestAttempt(); info.RelayMode == relayconstant.RelayModeResponses &&
+		attempt != nil && attempt.PlannedTargetProtocol == dto.AutoTargetOpenAIChat {
+		usage, newAPIError := responsesViaChatCompletions(c, info, adaptor, request)
+		if newAPIError != nil {
+			return newAPIError
+		}
+		info.MarkCurrentRequestAttemptSuccess(1)
+		service.PostTextConsumeQuota(c, info, usage, nil)
+		return nil
+	}
 	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 	if err != nil {
 		return newAPIErrorFromRequestConversion(info, err)

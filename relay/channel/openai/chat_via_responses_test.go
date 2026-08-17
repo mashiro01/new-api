@@ -193,6 +193,7 @@ func TestOaiChatToResponsesStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 
 	c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info.OriginModelName = "coding-auto"
 
 	usage, err := OaiChatToResponsesStreamHandler(c, info, resp)
 	require.Nil(t, err)
@@ -209,6 +210,8 @@ func TestOaiChatToResponsesStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 	require.Contains(t, got, `event: response.function_call_arguments.delta`)
 	require.Contains(t, got, `"delta":"{\"q\":\"x\"}"`)
 	require.Contains(t, got, `event: response.completed`)
+	require.Contains(t, got, `"model":"coding-auto"`)
+	require.NotContains(t, got, `"model":"gpt-test"`)
 	require.Contains(t, got, `"input_tokens":2`)
 	require.Contains(t, got, `"output_tokens":3`)
 	requireOrderedSubstrings(t, got,

@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -69,6 +71,62 @@ func TestResponsesMaxOutputTokensReachClaudeWireBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(maxOutputTokens), gjson.GetBytes(wireBody, "max_tokens").Uint())
 	assert.False(t, gjson.GetBytes(wireBody, "max_output_tokens").Exists())
+}
+
+func TestConvertOpenAIResponsesRequestProjectsCanonicalHistoryBeforeClaudeConversion(t *testing.T) {
+	maxOutputTokens := uint(2048)
+	request := dto.OpenAIResponsesRequest{
+		Model: "coding-auto",
+		Input: mustResponsesRaw(t, []map[string]any{
+			{"type": "reasoning", "id": "rs_1", "summary": []map[string]any{{"type": "summary_text", "text": "inspect"}}, "encrypted_content": "opaque"},
+			{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "continue"}}},
+		}),
+		MaxOutputTokens: &maxOutputTokens,
+	}
+	state, err := canonical.Parse(&request)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:    types.RelayFormatOpenAIResponses,
+		CanonicalState: &state,
+		ChannelMeta:    &relaycommon.ChannelMeta{},
+	}
+
+	converted, err := (&Adaptor{}).ConvertOpenAIResponsesRequest(nil, info, request)
+	require.NoError(t, err)
+	claudeRequest, ok := converted.(*dto.ClaudeRequest)
+	require.True(t, ok)
+	assert.Contains(t, fmt.Sprint(claudeRequest.Messages), "continue")
+	assert.NotContains(t, fmt.Sprint(claudeRequest.Messages), "opaque")
+}
+
+func TestConvertOpenAIRequestProjectsCanonicalHistoryBeforeClaudeConversion(t *testing.T) {
+	maxTokens := uint(2048)
+	canonicalRequest := &dto.ClaudeRequest{
+		Model:     "claude",
+		MaxTokens: &maxTokens,
+		Messages: []dto.ClaudeMessage{
+			{Role: "assistant", Content: []any{map[string]any{"type": "thinking", "thinking": "inspect", "signature": "opaque"}}},
+			{Role: "user", Content: "continue"},
+		},
+	}
+	state, err := canonical.Parse(canonicalRequest)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		RelayFormat:    types.RelayFormatOpenAI,
+		CanonicalState: &state,
+		ChannelMeta:    &relaycommon.ChannelMeta{},
+	}
+	request := &dto.GeneralOpenAIRequest{
+		Model:     "coding-auto",
+		MaxTokens: &maxTokens,
+		Messages:  []dto.Message{{Role: "user", Content: "continue"}},
+	}
+
+	converted, err := (&Adaptor{}).ConvertOpenAIRequest(nil, info, request)
+	require.NoError(t, err)
+	claudeRequest, ok := converted.(*dto.ClaudeRequest)
+	require.True(t, ok)
+	assert.Contains(t, fmt.Sprint(claudeRequest.Messages), "opaque")
 }
 
 func TestHandleClaudeResponseDataWritesOpenAIResponsesToolCall(t *testing.T) {
