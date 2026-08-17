@@ -357,18 +357,107 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 			assert.Equal(t, 499, canceledAttempt.HttpStatus)
 
 			var evaluation model.AutoRouteEvaluation
-			require.NoError(t, auditDB.Where("request_id = ?", canceledAttempt.RequestId).First(&evaluation).Error)
+			var ledger model.BillingLedger
+			var consumeLogs int64
+			require.EventuallyWithT(t, func(collected *assert.CollectT) {
+				assert.NoError(collected, auditDB.Where("request_id = ?", canceledAttempt.RequestId).First(&evaluation).Error)
+				assert.NoError(collected, auditDB.Where("request_id = ?", canceledAttempt.RequestId).First(&ledger).Error)
+				assert.NoError(collected, auditDB.Table("logs").Where("request_id = ? AND type = ?", canceledAttempt.RequestId, model.LogTypeConsume).Count(&consumeLogs).Error)
+			}, 5*time.Second, 25*time.Millisecond)
 			assert.Equal(t, "canceled", evaluation.GatewayOutcome)
 			assert.Equal(t, "client_canceled", evaluation.ErrorCode)
 			assert.Equal(t, 499, evaluation.HttpStatus)
-			var ledger model.BillingLedger
-			require.NoError(t, auditDB.Where("request_id = ?", canceledAttempt.RequestId).First(&ledger).Error)
 			assert.Equal(t, model.BillingLedgerStatusRefunded, ledger.Status)
 			assert.Zero(t, ledger.ActualQuota)
-			var consumeLogs int64
-			require.NoError(t, auditDB.Table("logs").Where("request_id = ? AND type = ?", canceledAttempt.RequestId, model.LogTypeConsume).Count(&consumeLogs).Error)
 			assert.Zero(t, consumeLogs)
 		})
+	})
+
+	t.Run("bounded multi-tenant concurrency", func(t *testing.T) {
+		upstream.SetFallbackMode("")
+		auditDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+		require.NoError(t, err)
+		sqlAuditDB, err := auditDB.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlAuditDB.Close() })
+		var attemptBaseline int64
+		var ledgerBaseline int64
+		require.NoError(t, auditDB.Model(&model.SupplierRequestAttempt{}).Count(&attemptBaseline).Error)
+		require.NoError(t, auditDB.Model(&model.BillingLedger{}).Count(&ledgerBaseline).Error)
+
+		tokens := []string{
+			"sk-gatewaymatrixtoken",
+			"sk-gatewaytenant1token",
+			"sk-gatewaytenant2token",
+			"sk-gatewaytenant3token",
+		}
+		const requestCount = 16
+		start := make(chan struct{})
+		results := make(chan gatewayHTTPResult, requestCount)
+		var workers sync.WaitGroup
+		for index := 0; index < requestCount; index++ {
+			workers.Add(1)
+			go func(index int) {
+				defer workers.Done()
+				<-start
+				body := fmt.Sprintf(`{"model":"auto-fallback-public","messages":[{"role":"user","content":"tenant concurrency %d"}]}`, index)
+				results <- gatewayRequest(t.Context(), client, gatewayURL+"/v1/chat/completions", body, tokens[index%len(tokens)])
+			}(index)
+		}
+		close(start)
+		workers.Wait()
+		close(results)
+
+		for result := range results {
+			require.NoError(t, result.err)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.Contains(t, result.body, "fallback success")
+			assert.Contains(t, result.body, `"model":"auto-fallback-public"`)
+			assert.NotContains(t, result.body, `"model":"fallback-model"`)
+		}
+
+		var attempts []model.SupplierRequestAttempt
+		var ledgers []model.BillingLedger
+		require.EventuallyWithT(t, func(collected *assert.CollectT) {
+			attempts = nil
+			ledgers = nil
+			assert.NoError(collected, auditDB.Order("id ASC").Offset(int(attemptBaseline)).Find(&attempts).Error)
+			assert.NoError(collected, auditDB.Order("id ASC").Offset(int(ledgerBaseline)).Find(&ledgers).Error)
+			assert.Len(collected, attempts, requestCount)
+			assert.Len(collected, ledgers, requestCount)
+			for _, attempt := range attempts {
+				assert.Equal(collected, model.SupplierAttemptStatusSucceeded, attempt.Status, attempt.RequestId)
+			}
+			for _, ledger := range ledgers {
+				assert.Equal(collected, model.BillingLedgerStatusSettled, ledger.Status, ledger.RequestId)
+			}
+		}, 10*time.Second, 25*time.Millisecond)
+
+		requestIDs := make(map[string]struct{}, requestCount)
+		for _, attempt := range attempts {
+			assert.Equal(t, 1005, attempt.ChannelId)
+			assert.True(t, attempt.WasDispatched)
+			requestIDs[attempt.RequestId] = struct{}{}
+		}
+		assert.Len(t, requestIDs, requestCount)
+		requestIDList := make([]string, 0, len(requestIDs))
+		for requestID := range requestIDs {
+			requestIDList = append(requestIDList, requestID)
+		}
+		var consumeLogs int64
+		var pendingOutbox int64
+		require.NoError(t, auditDB.Table("logs").Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDList).Count(&consumeLogs).Error)
+		require.NoError(t, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDList, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
+		assert.EqualValues(t, requestCount, consumeLogs+pendingOutbox)
+
+		_, err = model.DeliverBillingLogOutbox(requestCount)
+		require.NoError(t, err)
+		require.EventuallyWithT(t, func(collected *assert.CollectT) {
+			assert.NoError(collected, auditDB.Table("logs").Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDList).Count(&consumeLogs).Error)
+			assert.NoError(collected, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDList, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
+			assert.EqualValues(collected, requestCount, consumeLogs)
+			assert.Zero(collected, pendingOutbox)
+		}, 5*time.Second, 25*time.Millisecond)
 	})
 
 	t.Run("explicit auto canonical and virtual cache", func(t *testing.T) {
@@ -680,9 +769,12 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
 	require.NoError(t, err)
 	originalDB := model.DB
+	originalLogDB := model.LOG_DB
 	model.DB = db
+	model.LOG_DB = db
 	t.Cleanup(func() {
 		model.DB = originalDB
+		model.LOG_DB = originalLogDB
 		sqlDB, dbErr := db.DB()
 		if dbErr == nil {
 			_ = sqlDB.Close()
@@ -693,6 +785,13 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "gatewaymatrixtoken", Name: "gateway-matrix", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1_000_000_000, Group: "default"}
 	require.NoError(t, db.Create(&token).Error)
+	for index := 1; index <= 3; index++ {
+		tenantName := fmt.Sprintf("gateway-tenant-%d", index)
+		tenant := model.User{Username: tenantName, Password: "unused-password", DisplayName: tenantName, Status: common.UserStatusEnabled, Group: "default", AffCode: tenantName, Quota: 1_000_000_000}
+		require.NoError(t, db.Create(&tenant).Error)
+		tenantToken := model.Token{UserId: tenant.Id, Key: fmt.Sprintf("gatewaytenant%dtoken", index), Name: tenantName, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1_000_000_000, Group: "default"}
+		require.NoError(t, db.Create(&tenantToken).Error)
+	}
 
 	priorityHigh := int64(10)
 	priorityLow := int64(1)
@@ -846,6 +945,22 @@ func gatewayJSON(t *testing.T, client *http.Client, url, body, accept string) (s
 		t.Logf("gateway %s returned %d: %s", url, resp.StatusCode, responseBody)
 	}
 	return string(responseBody), resp.StatusCode
+}
+
+func gatewayRequest(ctx context.Context, client *http.Client, url, body, token string) gatewayHTTPResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBufferString(body))
+	if err != nil {
+		return gatewayHTTPResult{err: err}
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return gatewayHTTPResult{err: err}
+	}
+	defer resp.Body.Close()
+	responseBody, err := io.ReadAll(resp.Body)
+	return gatewayHTTPResult{body: string(responseBody), status: resp.StatusCode, err: err}
 }
 
 func startGatewayRequest(client *http.Client, url, body, accept string) <-chan gatewayHTTPResult {

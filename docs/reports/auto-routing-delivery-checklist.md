@@ -201,7 +201,7 @@ A3.1、A3.2、A3.3 可并行。
 - [x] 全候选耗尽统一返回虚拟模型 503；最多尝试候选数量与 Auto 三次硬上限的较小值，最后一个物理供应商的 429/5xx 不直接泄漏为虚拟模型最终状态。请求错误、内部错误、客户端取消和已输出响应不被错误改写。
 - [x] conversion-ineligible 只跳当前候选且 transport call 为 0；route-scoped 转换失败映射为 `no_compatible_channel`，request/internal scope 不参与跨候选重试。
 - [x] 管理统计已增加 gateway samples/success、fallback success、failure after output 与 retry_after_output；无 Semantic 配置的确定性 Auto 也进入效果账本。
-- [x] fake-upstream gateway process matrix 已完成 25 个场景 × 3 次，并通过对应 race 检查；进程/测试状态清理已纳入门禁。该证据限定为本地 deterministic/fake-upstream，不代表真实供应商质量、发票或生产拓扑。
+- [x] fake-upstream gateway process matrix 已完成 26 个场景 × 3 次，并通过对应 race 检查；进程/测试状态清理已纳入门禁。该证据限定为本地 deterministic/fake-upstream，不代表真实供应商质量、发票或生产拓扑。
 
 #### A3.2 计费对账（BLOCKER）
 
@@ -331,6 +331,12 @@ Gate 2 后，B1、B2、B3 并行。
 - [x] 增加 Router circuit breaker、bulkhead、独立连接池和并发上限。
 - [ ] 测长上下文、64 KiB 截断、超长工具结果、慢客户端、取消和长 SSE。
 - [ ] 定义容量 SLO、告警和自动回滚阈值。
+
+2026-08-17 本地并发预检已使用 4 个独立用户/token 同时发起 16 个虚拟模型请求并连续运行
+三次；每轮 16/16 HTTP 成功、supplier request ID 唯一、ledger 全部 settled，consume log 与
+durable outbox 守恒且可完整 drain。该测试发现并修复了 modernc SQLite DSN 沿用旧
+`_busy_timeout` 参数以及 billing transaction 的 SQLite writer 重试窗口不足；它只是正式
+1/4/8/16 阶梯、10-200 并发和长稳/soak 前的 deterministic smoke，不关闭上述 B1 门禁。
 
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30

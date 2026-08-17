@@ -146,7 +146,7 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 		}
 		if strings.HasPrefix(dsn, "local") {
 			common.SysLog("SQL_DSN not set, using SQLite as database")
-			db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
+			db, err := gorm.Open(sqlite.Open(normalizeSQLiteDSN(common.SQLitePath)), newGormConfig(true))
 			return db, common.DatabaseTypeSQLite, err
 		}
 		// Use MySQL
@@ -164,7 +164,7 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 	}
 	// Use SQLite
 	common.SysLog("SQL_DSN not set, using SQLite as database")
-	db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
+	db, err := gorm.Open(sqlite.Open(normalizeSQLiteDSN(common.SQLitePath)), newGormConfig(true))
 	return db, common.DatabaseTypeSQLite, err
 }
 
@@ -207,6 +207,17 @@ func InitDB() (err error) {
 		common.FatalLog(err)
 	}
 	return err
+}
+
+func normalizeSQLiteDSN(dsn string) string {
+	if strings.Contains(strings.ToLower(dsn), "_pragma=busy_timeout") {
+		return dsn
+	}
+	separator := "?"
+	if strings.Contains(dsn, "?") {
+		separator = "&"
+	}
+	return dsn + separator + "_pragma=busy_timeout(30000)"
 }
 
 func InitLogDB() (err error) {

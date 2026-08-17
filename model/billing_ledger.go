@@ -681,13 +681,24 @@ func prepareBillingCacheFences(userId, tokenId int, playground bool) error {
 // can abort one participant in a valid concurrent lock race with a deadlock or
 // serialization error; those errors explicitly require retrying the transaction.
 func billingLedgerTransaction(fn func(*gorm.DB) error) error {
-	const maxAttempts = 5
+	maxAttempts := 5
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		// SQLite deferred transactions can fail immediately while upgrading a
+		// read snapshot to the single writer lock. The busy timeout does not wait
+		// for that deadlock-avoidance path, so allow the writers to queue through
+		// bounded whole-transaction retries.
+		maxAttempts = 32
+	}
 	for attempt := 0; ; attempt++ {
 		err := DB.Transaction(fn)
 		if err == nil || !isRetryableBillingTransactionError(err) || attempt == maxAttempts-1 {
 			return err
 		}
-		time.Sleep(time.Duration(attempt+1) * time.Millisecond)
+		delay := attempt + 1
+		if delay > 10 {
+			delay = 10
+		}
+		time.Sleep(time.Duration(delay) * time.Millisecond)
 	}
 }
 
