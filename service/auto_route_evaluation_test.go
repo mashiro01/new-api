@@ -22,6 +22,7 @@ func TestRecordAutoRouteEvaluationUsesActualFallback(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.AutoRouteEvaluation{}))
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	ctx.Request.Header.Set(common.EvaluationExperimentIdKey, "gate-c.codex:10-rounds")
 	common.SetContextKey(ctx, constant.ContextKeyAutoRoutePlan, routeplan.AuditRecord{Plan: routeplan.Plan{
 		VirtualModel: "coding-auto", Planner: routeplan.DeterministicPlannerVersion,
 		Selected:  routeplan.Target{CandidateID: "primary"},
@@ -40,6 +41,7 @@ func TestRecordAutoRouteEvaluationUsesActualFallback(t *testing.T) {
 	var stored model.AutoRouteEvaluation
 	require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&stored).Error)
 	assert.Equal(t, "primary", stored.PlannedCandidate)
+	assert.Equal(t, "gate-c.codex:10-rounds", stored.ExperimentId)
 	assert.Equal(t, "fallback", stored.ActualCandidate)
 	require.NotNil(t, stored.SuccessfulAttemptIndex)
 	assert.Equal(t, 1, *stored.SuccessfulAttemptIndex)
@@ -47,6 +49,27 @@ func TestRecordAutoRouteEvaluationUsesActualFallback(t *testing.T) {
 	assert.True(t, stored.OutputStarted)
 	require.NotNil(t, stored.FirstResponseMs)
 	assert.Equal(t, int64(500), *stored.FirstResponseMs)
+}
+
+func TestRecordAutoRouteEvaluationIgnoresInvalidExperimentId(t *testing.T) {
+	db := setupAutoChannelTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.AutoRouteEvaluation{}))
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	ctx.Request.Header.Set(common.EvaluationExperimentIdKey, "invalid experiment\nmetadata")
+	common.SetContextKey(ctx, constant.ContextKeyAutoRoutePlan, routeplan.AuditRecord{Plan: routeplan.Plan{
+		VirtualModel: "coding-auto", Planner: routeplan.DeterministicPlannerVersion,
+		Selected: routeplan.Target{CandidateID: "primary"},
+	}})
+	info := &relaycommon.RelayInfo{
+		RequestId: "evaluation-invalid-experiment", RelayFormat: relaytypes.RelayFormatOpenAIResponses,
+		StartTime: time.Now(),
+	}
+
+	require.NoError(t, RecordAutoRouteEvaluation(ctx, info, nil))
+	var stored model.AutoRouteEvaluation
+	require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&stored).Error)
+	assert.Empty(t, stored.ExperimentId)
 }
 
 func TestRecordAutoRouteEvaluationKeepsSemanticChoiceSeparateFromFallbackResult(t *testing.T) {

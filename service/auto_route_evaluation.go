@@ -2,6 +2,8 @@ package service
 
 import (
 	"math"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,6 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/service/routeplan"
 	"github.com/gin-gonic/gin"
 )
+
+var evaluationExperimentIdPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 
 func RecordAutoRouteEvaluation(c *gin.Context, info *relaycommon.RelayInfo, relayErr *types.NewAPIError) error {
 	if c == nil || info == nil {
@@ -53,7 +57,8 @@ func RecordAutoRouteEvaluation(c *gin.Context, info *relaycommon.RelayInfo, rela
 		durationMS = 0
 	}
 	evaluation := model.AutoRouteEvaluation{
-		RequestId: info.RequestId, VirtualModel: record.Plan.VirtualModel, IngressProtocol: string(info.RelayFormat),
+		RequestId: info.RequestId, ExperimentId: evaluationExperimentId(c),
+		VirtualModel: record.Plan.VirtualModel, IngressProtocol: string(info.RelayFormat),
 		PlannerVersion: record.Plan.Planner, CandidateConfigHash: record.Plan.ConfigHash,
 		RouterConfigHash: record.Plan.SemanticConfigHash,
 		Requirements:     string(requirements), PlannedCandidate: record.Plan.Selected.CandidateID,
@@ -117,6 +122,17 @@ func RecordAutoRouteEvaluation(c *gin.Context, info *relaycommon.RelayInfo, rela
 		FirstResponse:    firstResponse, StartedAt: info.StartTime,
 	})
 	return nil
+}
+
+func evaluationExperimentId(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	experimentId := strings.TrimSpace(c.GetHeader(common.EvaluationExperimentIdKey))
+	if !evaluationExperimentIdPattern.MatchString(experimentId) {
+		return ""
+	}
+	return experimentId
 }
 
 func applySemanticShadowToEvaluation(evaluation *model.AutoRouteEvaluation, semantic routeplan.SemanticShadow) error {
