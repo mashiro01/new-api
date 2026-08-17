@@ -2,6 +2,7 @@ package routeplan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -57,4 +58,38 @@ func IsVirtualEffort(value string) bool {
 		}
 	}
 	return false
+}
+
+// ContractProfileRequirements returns every thinking profile promised by a
+// virtual model contract in canonical order. Empty mode or effort lists mean
+// unrestricted support, matching contract validation at request time.
+func ContractProfileRequirements(contract *VirtualModelContract) ([]Requirements, error) {
+	if contract == nil {
+		return nil, fmt.Errorf("virtual model contract is required")
+	}
+	thinkingModes := contract.ThinkingModes
+	if len(thinkingModes) == 0 {
+		thinkingModes = []string{ThinkingDisabled, ThinkingEnabled}
+	}
+	effortLevels := contract.EffortLevels
+	if len(effortLevels) == 0 {
+		effortLevels = VirtualEffortLevels
+	}
+	profiles := make([]Requirements, 0, 1+len(effortLevels))
+	if slices.Contains(thinkingModes, ThinkingDisabled) {
+		profiles = append(profiles, Requirements{ThinkingMode: ThinkingDisabled})
+	}
+	if slices.Contains(thinkingModes, ThinkingEnabled) {
+		for _, effort := range VirtualEffortLevels {
+			if slices.Contains(effortLevels, effort) {
+				profiles = append(profiles, Requirements{
+					ThinkingMode: ThinkingEnabled, ResolvedEffort: effort, Reasoning: true,
+				})
+			}
+		}
+	}
+	if len(profiles) == 0 {
+		return nil, fmt.Errorf("virtual model contract has no thinking profiles")
+	}
+	return profiles, nil
 }

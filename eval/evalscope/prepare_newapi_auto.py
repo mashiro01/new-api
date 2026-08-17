@@ -48,6 +48,13 @@ def validate_identity(identity_path: Path) -> tuple[dict[str, Any], Path]:
     if not source_path.is_file() or artifact_sha256(source_path) != source_spec.get("sha256"):
         raise ValueError("baseline task-structure source does not match its frozen hash")
     suite = runner.load_suite(suite_path)
+    fixed_candidates = [
+        str(arm.get("candidate") or "").strip()
+        for arm in suite["arms"] if arm["mode"] == "fixed"
+    ]
+    if (not fixed_candidates or any(not candidate for candidate in fixed_candidates)
+            or len(fixed_candidates) != len(set(fixed_candidates))):
+        raise ValueError("newapi-auto suite has an invalid fixed candidate set")
     semantic_models = [arm["model"] for arm in suite["arms"] if arm["mode"] == "semantic-auto"]
     if semantic_models != [identity["public_model"]]:
         raise ValueError("newapi-auto suite semantic model differs from holdout identity")
@@ -62,6 +69,7 @@ def prepare(
 ) -> dict[str, Any]:
     identity, suite_path = validate_identity(identity_path)
     suite = runner.load_suite(suite_path)
+    fixed_candidates = [arm["candidate"].strip() for arm in suite["arms"] if arm["mode"] == "fixed"]
     api_urls = {
         "fixed": "https://fixed-gateway.invalid/v1/chat/completions",
         "semantic-auto": "https://newapi-auto.invalid/v1/chat/completions",
@@ -95,14 +103,15 @@ def prepare(
         "public_model": identity["public_model"],
         "holdout_identity_sha256": artifact_sha256(identity_path),
         "generation_authorized": False,
+        "fixed_candidates": fixed_candidates,
     })
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     blockers = [
         {"code": "fresh_evalscope_reviews_missing", "required": "execute every fixed arm and newapi-auto on the newly frozen samples"},
         {"code": "fresh_routes_missing", "required": "capture newapi-auto routing decisions for the same frozen requests"},
-        {"code": "profile_certification_evidence_missing", "required": "export fresh eligible exact-profile evidence for every fixed candidate"},
-        {"code": "context_capacity_evidence_missing", "required": "export fresh claimed_window evidence covering the advertised contract for every fixed candidate"},
+        {"code": "profile_certification_evidence_missing", "required": "export the exact fixed candidate set and enough fresh eligible evidence for every advertised thinking/effort profile"},
+        {"code": "context_capacity_evidence_missing", "required": "export enough fresh claimed_window evidence for each advertised profile to satisfy minimum_ready_candidates after output-capacity intersection"},
     ]
     if dataset_evidence_path is None:
         blockers.insert(0, {

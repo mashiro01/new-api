@@ -45,13 +45,19 @@ def write_snapshot(output: Path, snapshot: dict[str, Any]) -> None:
         "schema_version", "public_model", "evaluation_time", "ready", "blockers",
         "profile_evidence", "capacity_evidence",
     }
-    if snapshot.keys() < required or snapshot.get("schema_version") != 1:
+    if snapshot.keys() < required or snapshot.get("schema_version") != 2:
         raise ValueError("candidate evidence snapshot is incomplete")
     contract = {
         "public_model": snapshot.get("public_model"),
         "advertised_context_tokens": snapshot.get("advertised_context_tokens"),
         "advertised_max_output_tokens": snapshot.get("advertised_max_output_tokens"),
         "minimum_ready_candidates": snapshot.get("minimum_ready_candidates"),
+        "advertised_thinking_modes": snapshot.get("advertised_thinking_modes"),
+        "advertised_effort_levels": snapshot.get("advertised_effort_levels"),
+        "default_thinking_mode": snapshot.get("default_thinking_mode"),
+        "default_effort": snapshot.get("default_effort"),
+        "evaluation_time": snapshot.get("evaluation_time"),
+        "fixed_candidates": snapshot.get("fixed_candidates"),
     }
     if (
         not isinstance(contract["public_model"], str)
@@ -66,14 +72,61 @@ def write_snapshot(output: Path, snapshot: dict[str, Any]) -> None:
         or not isinstance(contract["minimum_ready_candidates"], int)
         or isinstance(contract["minimum_ready_candidates"], bool)
         or contract["minimum_ready_candidates"] <= 0
+        or not isinstance(contract["advertised_thinking_modes"], list)
+        or not contract["advertised_thinking_modes"]
+        or any(not isinstance(value, str) for value in contract["advertised_thinking_modes"])
+        or len(contract["advertised_thinking_modes"]) != len(set(contract["advertised_thinking_modes"]))
+        or any(value not in {"enabled", "disabled"} for value in contract["advertised_thinking_modes"])
+        or not isinstance(contract["advertised_effort_levels"], list)
+        or any(not isinstance(value, str) for value in contract["advertised_effort_levels"])
+        or len(contract["advertised_effort_levels"]) != len(set(contract["advertised_effort_levels"]))
+        or any(value not in {"low", "medium", "high", "xhigh", "max"} for value in contract["advertised_effort_levels"])
+        or contract["default_thinking_mode"] not in contract["advertised_thinking_modes"]
+        or not isinstance(contract["default_effort"], str)
+        or not isinstance(contract["evaluation_time"], int)
+        or isinstance(contract["evaluation_time"], bool)
+        or contract["evaluation_time"] <= 0
+        or not isinstance(contract["fixed_candidates"], list)
+        or not contract["fixed_candidates"]
+        or any(not isinstance(value, str) or not value.strip() for value in contract["fixed_candidates"])
+        or len(contract["fixed_candidates"]) != len(set(contract["fixed_candidates"]))
     ):
         raise ValueError("candidate evidence snapshot has an invalid advertised contract")
+    if "enabled" in contract["advertised_thinking_modes"]:
+        if (not contract["advertised_effort_levels"]
+                or contract["default_effort"] not in contract["advertised_effort_levels"]):
+            raise ValueError("candidate evidence snapshot has invalid enabled-thinking defaults")
+    elif contract["advertised_effort_levels"] or contract["default_effort"] != "":
+        raise ValueError("candidate evidence snapshot advertises effort without enabled thinking")
     for label in ("profile_evidence", "capacity_evidence"):
         evidence = snapshot.get(label)
         if not isinstance(evidence, dict) or any(
             evidence.get(key) != value for key, value in contract.items()
         ):
             raise ValueError(f"{label} does not match the snapshot contract")
+    profiles = snapshot["profile_evidence"].get("profiles")
+    expected_profiles = ({("disabled", "")} if "disabled" in contract["advertised_thinking_modes"] else set()) | (
+        {("enabled", effort) for effort in contract["advertised_effort_levels"]}
+        if "enabled" in contract["advertised_thinking_modes"] else set()
+    )
+    if not isinstance(profiles, list):
+        raise ValueError("profile_evidence has no public profile matrix")
+    if any(not isinstance(profile, dict) for profile in profiles):
+        raise ValueError("profile_evidence contains a non-object profile")
+    actual_profiles = [(profile.get("thinking_mode"), profile.get("resolved_effort")) for profile in profiles]
+    if len(actual_profiles) != len(set(actual_profiles)) or set(actual_profiles) != expected_profiles:
+        raise ValueError("profile_evidence public profile matrix differs from the advertised contract")
+    if any(not isinstance(profile.get("candidates"), list)
+           or not isinstance(profile.get("ready_candidates"), list) for profile in profiles):
+        raise ValueError("profile_evidence contains incomplete profile records")
+    for profile in profiles:
+        key = (profile["thinking_mode"], profile["resolved_effort"])
+        if any(not isinstance(record, dict)
+               or (record.get("thinking_mode"), record.get("resolved_effort")) != key
+               for record in profile["candidates"]):
+            raise ValueError("profile_evidence candidate identity differs from its public profile")
+    if not isinstance(snapshot["capacity_evidence"].get("candidates"), list):
+        raise ValueError("capacity_evidence has no candidate records")
     write_private_json(output / "candidate-evidence-snapshot.json", snapshot)
     write_private_json(output / "profile-evidence.json", snapshot["profile_evidence"])
     write_private_json(output / "capacity-evidence.json", snapshot["capacity_evidence"])

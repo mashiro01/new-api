@@ -11,28 +11,41 @@ from export_candidate_evidence import validate_url, write_snapshot
 class ExportCandidateEvidenceTest(unittest.TestCase):
     def test_writes_private_gate_artifacts(self):
         snapshot = {
-            "schema_version": 1,
+            "schema_version": 2,
             "public_model": "newapi-auto",
             "evaluation_time": 100,
             "advertised_context_tokens": 262144,
             "advertised_max_output_tokens": 131072,
             "minimum_ready_candidates": 1,
+            "advertised_thinking_modes": ["disabled"],
+            "advertised_effort_levels": [],
+            "default_thinking_mode": "disabled",
+            "default_effort": "",
+            "fixed_candidates": ["a"],
             "ready": True,
             "blockers": [],
             "profile_evidence": {
-                "schema_version": 1,
+                "schema_version": 2,
                 "public_model": "newapi-auto",
                 "advertised_context_tokens": 262144,
                 "advertised_max_output_tokens": 131072,
                 "minimum_ready_candidates": 1,
-                "candidates": [{"candidate": "a"}],
+                "advertised_thinking_modes": ["disabled"],
+                "advertised_effort_levels": [],
+                "default_thinking_mode": "disabled", "default_effort": "",
+                "evaluation_time": 100, "fixed_candidates": ["a"],
+                "profiles": [{"thinking_mode": "disabled", "resolved_effort": "", "candidates": [{"candidate": "a", "thinking_mode": "disabled", "resolved_effort": ""}], "ready_candidates": ["a"]}],
             },
             "capacity_evidence": {
-                "schema_version": 1,
+                "schema_version": 2,
                 "public_model": "newapi-auto",
                 "advertised_context_tokens": 262144,
                 "advertised_max_output_tokens": 131072,
                 "minimum_ready_candidates": 1,
+                "advertised_thinking_modes": ["disabled"],
+                "advertised_effort_levels": [],
+                "default_thinking_mode": "disabled", "default_effort": "",
+                "evaluation_time": 100, "fixed_candidates": ["a"],
                 "candidates": [{"candidate": "a"}],
             },
         }
@@ -56,12 +69,14 @@ class ExportCandidateEvidenceTest(unittest.TestCase):
 
     def test_rejects_split_evidence_for_a_different_contract(self):
         snapshot = {
-            "schema_version": 1,
+            "schema_version": 2,
             "public_model": "newapi-auto",
             "evaluation_time": 100,
             "advertised_context_tokens": 262144,
             "advertised_max_output_tokens": 131072,
             "minimum_ready_candidates": 1,
+            "advertised_thinking_modes": ["disabled"], "advertised_effort_levels": [],
+            "default_thinking_mode": "disabled", "default_effort": "", "fixed_candidates": ["a"],
             "ready": False,
             "blockers": [],
             "profile_evidence": {
@@ -69,12 +84,19 @@ class ExportCandidateEvidenceTest(unittest.TestCase):
                 "advertised_context_tokens": 262144,
                 "advertised_max_output_tokens": 8192,
                 "minimum_ready_candidates": 1,
+                "advertised_thinking_modes": ["disabled"], "advertised_effort_levels": [],
+                "default_thinking_mode": "disabled", "default_effort": "",
+                "evaluation_time": 100, "fixed_candidates": ["a"],
+                "profiles": [{"thinking_mode": "disabled", "resolved_effort": "", "candidates": [], "ready_candidates": []}],
             },
             "capacity_evidence": {
                 "public_model": "newapi-auto",
                 "advertised_context_tokens": 262144,
                 "advertised_max_output_tokens": 131072,
                 "minimum_ready_candidates": 1,
+                "advertised_thinking_modes": ["disabled"], "advertised_effort_levels": [],
+                "default_thinking_mode": "disabled", "default_effort": "",
+                "evaluation_time": 100, "fixed_candidates": ["a"], "candidates": [],
             },
         }
         with tempfile.TemporaryDirectory() as directory:

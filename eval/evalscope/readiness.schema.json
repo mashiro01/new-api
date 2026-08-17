@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://new-api.local/schemas/evalscope-readiness-manifest-v1.json",
+  "$id": "https://new-api.local/schemas/evalscope-readiness-manifest-v2.json",
   "title": "EvalScope immutable verifier holdout readiness manifest",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "evaluation_time", "data_classification", "advertised_contract", "artifacts", "calibration_artifact_sha256"],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {"const": 2},
     "evaluation_time": {"type": "integer", "minimum": 1},
     "data_classification": {
       "type": "object",
@@ -23,12 +23,25 @@
     "advertised_contract": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["public_model", "context_window_tokens", "max_output_tokens", "minimum_ready_candidates"],
+      "required": ["public_model", "context_window_tokens", "max_output_tokens", "minimum_ready_candidates", "thinking_modes", "effort_levels", "default_thinking_mode", "default_effort"],
       "properties": {
         "public_model": {"type": "string", "minLength": 1},
         "context_window_tokens": {"type": "integer", "minimum": 1},
         "max_output_tokens": {"type": "integer", "minimum": 1},
-        "minimum_ready_candidates": {"type": "integer", "minimum": 1}
+        "minimum_ready_candidates": {"type": "integer", "minimum": 1},
+        "thinking_modes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["enabled", "disabled"]}
+        },
+        "effort_levels": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["low", "medium", "high", "xhigh", "max"]}
+        },
+        "default_thinking_mode": {"enum": ["enabled", "disabled"]},
+        "default_effort": {"enum": ["", "low", "medium", "high", "xhigh", "max"]}
       }
     },
     "artifacts": {

@@ -133,25 +133,27 @@ The runner accepts that artifact through `--dataset-evidence`; a live
 `newapi-auto` run cannot start without ready evidence. A local Arrow hash under an `@master` source is useful
 content evidence but is not immutable upstream revision evidence.
 
-Profile evidence is a JSON object with `schema_version: 1` and a `candidates`
-array. Each fixed candidate must occur exactly once with an eligible positive
-`profile_id`/`profile_revision`, SHA-256 `identity_hash`/`revision_hash`, and a
-valid `checked_at <= evaluation_time < expires_at` window. `evaluation_time` is
-stored in the readiness manifest rather than read from the wall clock, making
-the preflight deterministic and reproducible.
+Profile evidence uses `schema_version: 2` and binds the complete advertised
+thinking/effort contract, defaults, frozen evaluation time, and exact fixed
+candidate set. Its `profiles` matrix contains disabled thinking and every
+advertised enabled-effort combination. Eligible candidate records carry positive
+`profile_id`/`profile_revision`, SHA-256 `identity_hash`/`revision_hash`, output
+capacity, and a valid `checked_at <= evaluation_time < expires_at` window.
 
-Capacity evidence is a separate schema-versioned JSON artifact with exactly one
-record per fixed candidate. Each record carries `capacity_identity_hash`,
+Capacity evidence is a separate schema-versioned JSON artifact bound to the same
+contract, evaluation time, and fixed candidate set. Ready records carry `capacity_identity_hash`,
 `capacity_revision_hash`, positive `claimed_context_tokens` and
 `verified_context_tokens`, `verification_level` (`lower_bound` or
 `claimed_window`), and its own validity window. The readiness manifest's
 `advertised_contract` explicitly names the target `public_model`, required
-`context_window_tokens`, `max_output_tokens`, and `minimum_ready_candidates`.
-The candidate set must cover the output limit at the configured minimum readiness.
-Live readiness also requires every candidate to have fresh
-`claimed_window` evidence whose claimed and verified token counts cover that
-advertised window; a lower-bound probe can inform planning but cannot authorize
-the public contract.
+`context_window_tokens`, `max_output_tokens`, `minimum_ready_candidates`, thinking
+modes, effort levels, and defaults. For every public thinking/effort profile, the
+gate independently recomputes the intersection of fresh eligible profile
+evidence, sufficient output capacity, and fresh full-window capacity evidence.
+That exact intersection must match `ready_candidates` and contain at least the
+configured minimum. A `claimed_window` measurement may exceed the claim slightly
+because of tokenizer boundary overshoot, but may never be below it; lower-bound
+evidence cannot authorize the public contract.
 
 Trigger the existing root-managed channel test task until its certification
 summary reports no deferred profiles, then export the current exact snapshot:
@@ -166,9 +168,8 @@ rtk python3 eval/evalscope/export_candidate_evidence.py \
 
 The API is root-only. The token is read from the environment and never placed in
 the command line. Exit code `3` writes a diagnostic snapshot but means at least
-one current candidate lacks fresh eligible profile evidence or full
-`claimed_window` coverage of the public contract; those partial files cannot
-pass the readiness gate.
+one advertised profile lacks the minimum full-contract candidate intersection;
+those partial files cannot pass the readiness gate.
 
 Run the offline gate with no API credentials present:
 
@@ -181,8 +182,8 @@ env -u AUTO_EVAL_FIXED_API_KEY -u AUTO_EVAL_AUTO_API_KEY \
 
 The gate fails closed unless all declared hashes match, the completed review set
 is exact, routes form a complete zero-tolerance verifier matrix, all candidate
-profiles are eligible and fresh at the frozen evaluation time, and the checked
-capacity evidence covers the advertised claimed window, and the checked
+profile matrix and exact fixed candidate set match the advertised contract,
+every profile has enough fresh full-contract candidates, and the checked
 production config has `operational_tie_break_margin` absent (default zero) or
 explicitly zero. A successful result records `generation_invoked: false` and
 prints the subsequent live command containing the frozen `--suite`, explicit

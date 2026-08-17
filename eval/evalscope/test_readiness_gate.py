@@ -25,7 +25,7 @@ class ReadinessGateTest(unittest.TestCase):
     def fixture(self, root):
         suite = self.write_json(root / "suite.json", {
             "arms": [
-                {"id": "fixed", "mode": "fixed", "candidate": "candidate-a"},
+                {"id": "fixed", "mode": "fixed", "model": "fixed-a", "candidate": "candidate-a"},
                 {"id": "semantic-auto", "mode": "semantic-auto", "model": "newapi-auto"},
             ]
         })
@@ -100,24 +100,41 @@ class ReadinessGateTest(unittest.TestCase):
             }],
         })
         profiles = self.write_json(root / "profiles.json", {
-            "schema_version": 1,
+            "schema_version": 2,
             "public_model": "newapi-auto",
             "advertised_context_tokens": 200000,
             "advertised_max_output_tokens": 100000,
             "minimum_ready_candidates": 1,
-            "candidates": [{
-                "candidate": "candidate-a", "profile_id": 1, "profile_revision": 1,
-                "status": "eligible", "identity_hash": "a" * 64, "revision_hash": "b" * 64,
-                "declared_max_output_tokens": 100000,
-                "checked_at": 900, "expires_at": 1100,
+            "advertised_thinking_modes": ["disabled"],
+            "advertised_effort_levels": [],
+            "default_thinking_mode": "disabled",
+            "default_effort": "",
+            "evaluation_time": 1000,
+            "fixed_candidates": ["candidate-a"],
+            "profiles": [{
+                "thinking_mode": "disabled", "resolved_effort": "",
+                "ready_candidates": ["candidate-a"],
+                "candidates": [{
+                    "candidate": "candidate-a", "profile_id": 1, "profile_revision": 1,
+                    "thinking_mode": "disabled", "resolved_effort": "",
+                    "status": "eligible", "identity_hash": "a" * 64, "revision_hash": "b" * 64,
+                    "declared_max_output_tokens": 100000,
+                    "checked_at": 900, "expires_at": 1100,
+                }],
             }],
         })
         capacity = self.write_json(root / "capacity.json", {
-            "schema_version": 1,
+            "schema_version": 2,
             "public_model": "newapi-auto",
             "advertised_context_tokens": 200000,
             "advertised_max_output_tokens": 100000,
             "minimum_ready_candidates": 1,
+            "advertised_thinking_modes": ["disabled"],
+            "advertised_effort_levels": [],
+            "default_thinking_mode": "disabled",
+            "default_effort": "",
+            "evaluation_time": 1000,
+            "fixed_candidates": ["candidate-a"],
             "candidates": [{
                 "candidate": "candidate-a",
                 "capacity_identity_hash": "c" * 64,
@@ -149,7 +166,7 @@ class ReadinessGateTest(unittest.TestCase):
             ]
         self.write_json(manifest, manifest_value)
         gate = {
-            "schema_version": 1,
+            "schema_version": 2,
             "evaluation_time": 1000,
             "data_classification": {
                 "role": "immutable_verifier_holdout", "holdout_id": "holdout-v2",
@@ -160,6 +177,8 @@ class ReadinessGateTest(unittest.TestCase):
                 "public_model": "newapi-auto", "context_window_tokens": 200000,
                 "max_output_tokens": 100000,
                 "minimum_ready_candidates": 1,
+                "thinking_modes": ["disabled"], "effort_levels": [],
+                "default_thinking_mode": "disabled", "default_effort": "",
             },
             "artifacts": {
                 "suite": self.artifact(suite), "manifest": self.artifact(manifest),
@@ -185,8 +204,8 @@ class ReadinessGateTest(unittest.TestCase):
             self.assertEqual(0.0, result["checks"]["production_operational_margin"])
             self.assertFalse(result["checks"]["generation_invoked"])
             self.assertEqual(1, result["checks"]["dataset_evidence_records"])
-            self.assertEqual(1, result["checks"]["profile_evidence_candidates"])
-            self.assertEqual(1, result["checks"]["capacity_evidence_candidates"])
+            self.assertEqual(1, result["checks"]["advertised_profiles"])
+            self.assertEqual(1, result["checks"]["fixed_candidates"])
             self.assertIn("--allow-generation", result["live_command"])
             self.assertIn("--public-model newapi-auto", result["live_command"])
             self.assertIn("--suite", result["live_command"])
@@ -227,12 +246,26 @@ class ReadinessGateTest(unittest.TestCase):
             gate_path, gate = self.fixture(root)
             profile_path = Path(gate["artifacts"]["profile_evidence"]["path"])
             profile = json.loads(profile_path.read_text(encoding="utf-8"))
-            profile["candidates"][0]["expires_at"] = 1000
+            profile["profiles"][0]["candidates"][0]["expires_at"] = 1000
             self.write_json(profile_path, profile)
             gate["artifacts"]["profile_evidence"] = self.artifact(profile_path)
             self.write_json(gate_path, gate)
 
             with self.assertRaisesRegex(ValueError, "stale or future-dated"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_candidate_record_moved_to_a_different_public_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            profile_path = Path(gate["artifacts"]["profile_evidence"]["path"])
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile["profiles"][0]["candidates"][0]["thinking_mode"] = "enabled"
+            self.write_json(profile_path, profile)
+            gate["artifacts"]["profile_evidence"] = self.artifact(profile_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "identity differs from its public profile"):
                 readiness_gate.evaluate(gate_path)
 
     def test_rejects_candidate_below_advertised_max_output(self):
@@ -241,26 +274,36 @@ class ReadinessGateTest(unittest.TestCase):
             gate_path, gate = self.fixture(root)
             profile_path = Path(gate["artifacts"]["profile_evidence"]["path"])
             profile = json.loads(profile_path.read_text(encoding="utf-8"))
-            profile["candidates"][0]["declared_max_output_tokens"] = 8192
+            profile["profiles"][0]["candidates"][0]["declared_max_output_tokens"] = 8192
             self.write_json(profile_path, profile)
             gate["artifacts"]["profile_evidence"] = self.artifact(profile_path)
             self.write_json(gate_path, gate)
 
-            with self.assertRaisesRegex(ValueError, "advertised max output"):
+            with self.assertRaisesRegex(ValueError, "declared ready candidates differ"):
                 readiness_gate.evaluate(gate_path)
 
     def test_output_contract_uses_minimum_ready_candidate_count(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "profiles.json"
             self.write_json(path, {
-                "schema_version": 1,
+                "schema_version": 2,
                 "public_model": "newapi-auto",
                 "advertised_context_tokens": 262144,
                 "advertised_max_output_tokens": 131072,
                 "minimum_ready_candidates": 1,
-                "candidates": [
+                "advertised_thinking_modes": ["disabled"],
+                "advertised_effort_levels": [],
+                "default_thinking_mode": "disabled",
+                "default_effort": "",
+                "evaluation_time": 1000,
+                "fixed_candidates": ["claude", "deepseek"],
+                "profiles": [{
+                    "thinking_mode": "disabled", "resolved_effort": "",
+                    "ready_candidates": ["deepseek"],
+                    "candidates": [
                     {
                         "candidate": "claude",
+                        "thinking_mode": "disabled", "resolved_effort": "",
                         "profile_id": 1,
                         "profile_revision": 1,
                         "status": "eligible",
@@ -272,6 +315,7 @@ class ReadinessGateTest(unittest.TestCase):
                     },
                     {
                         "candidate": "deepseek",
+                        "thinking_mode": "disabled", "resolved_effort": "",
                         "profile_id": 2,
                         "profile_revision": 1,
                         "status": "eligible",
@@ -281,10 +325,11 @@ class ReadinessGateTest(unittest.TestCase):
                         "checked_at": 900,
                         "expires_at": 1100,
                     },
-                ],
+                    ],
+                }],
             })
 
-            count = readiness_gate.validate_profile_evidence(
+            profiles = readiness_gate.validate_profile_evidence(
                 path,
                 {"claude", "deepseek"},
                 1000,
@@ -292,9 +337,10 @@ class ReadinessGateTest(unittest.TestCase):
                 262144,
                 131072,
                 1,
+                ["disabled"], [], "disabled", "",
             )
 
-            self.assertEqual(2, count)
+            self.assertEqual({"deepseek"}, profiles[("disabled", "")]["declared_ready"])
 
     def test_rejects_nonzero_production_margin(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -349,6 +395,81 @@ class ReadinessGateTest(unittest.TestCase):
             self.write_json(gate_path, gate)
 
             with self.assertRaisesRegex(ValueError, "verify the complete claimed window"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_accepts_claimed_window_tokenizer_overshoot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            capacity_path = Path(gate["artifacts"]["capacity_evidence"]["path"])
+            capacity = json.loads(capacity_path.read_text(encoding="utf-8"))
+            capacity["candidates"][0]["verified_context_tokens"] = 200003
+            self.write_json(capacity_path, capacity)
+            gate["artifacts"]["capacity_evidence"] = self.artifact(capacity_path)
+            self.write_json(gate_path, gate)
+
+            self.assertTrue(readiness_gate.evaluate(gate_path)["ready"])
+
+    def test_rejects_missing_advertised_effort_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            gate["advertised_contract"].update({
+                "thinking_modes": ["enabled", "disabled"],
+                "effort_levels": ["low", "high"],
+                "default_thinking_mode": "enabled",
+                "default_effort": "high",
+            })
+            for artifact_name in ("profile_evidence", "capacity_evidence"):
+                path = Path(gate["artifacts"][artifact_name]["path"])
+                evidence = json.loads(path.read_text(encoding="utf-8"))
+                evidence.update({
+                    "advertised_thinking_modes": ["enabled", "disabled"],
+                    "advertised_effort_levels": ["low", "high"],
+                    "default_thinking_mode": "enabled",
+                    "default_effort": "high",
+                })
+                self.write_json(path, evidence)
+                gate["artifacts"][artifact_name] = self.artifact(path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "public profile set differs"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_declared_ready_set_not_equal_to_full_evidence_intersection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            capacity_path = Path(gate["artifacts"]["capacity_evidence"]["path"])
+            capacity = json.loads(capacity_path.read_text(encoding="utf-8"))
+            capacity["candidates"] = []
+            self.write_json(capacity_path, capacity)
+            gate["artifacts"]["capacity_evidence"] = self.artifact(capacity_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "declared ready candidates differ"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_duplicate_fixed_candidate_arms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            suite_path = Path(gate["artifacts"]["suite"]["path"])
+            suite = json.loads(suite_path.read_text(encoding="utf-8"))
+            suite["arms"].insert(1, {
+                "id": "fixed-copy", "mode": "fixed", "model": "fixed-copy",
+                "candidate": "candidate-a",
+            })
+            self.write_json(suite_path, suite)
+            manifest_path = Path(gate["artifacts"]["manifest"]["path"])
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["suite_sha256"] = self.sha(suite_path)
+            self.write_json(manifest_path, manifest)
+            gate["artifacts"]["suite"] = self.artifact(suite_path)
+            gate["artifacts"]["manifest"] = self.artifact(manifest_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "complete fixed candidate set"):
                 readiness_gate.evaluate(gate_path)
 
 

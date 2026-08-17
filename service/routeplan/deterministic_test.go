@@ -108,6 +108,52 @@ func TestResolveContractDefaultsDoesNotInventControlsWithoutContract(t *testing.
 	assert.False(t, resolved.Reasoning)
 }
 
+func TestContractProfileRequirements(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		contract VirtualModelContract
+		expected []Requirements
+	}{
+		{
+			name:     "disabled only",
+			contract: VirtualModelContract{ThinkingModes: []string{ThinkingDisabled}},
+			expected: []Requirements{{ThinkingMode: ThinkingDisabled}},
+		},
+		{
+			name: "enabled selected efforts in canonical order",
+			contract: VirtualModelContract{
+				ThinkingModes: []string{ThinkingEnabled},
+				EffortLevels:  []string{EffortHigh, EffortLow},
+			},
+			expected: []Requirements{
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortLow, Reasoning: true},
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortHigh, Reasoning: true},
+			},
+		},
+		{
+			name:     "unrestricted contract expands complete matrix",
+			contract: VirtualModelContract{},
+			expected: []Requirements{
+				{ThinkingMode: ThinkingDisabled},
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortLow, Reasoning: true},
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortMedium, Reasoning: true},
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortHigh, Reasoning: true},
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortXHigh, Reasoning: true},
+				{ThinkingMode: ThinkingEnabled, ResolvedEffort: EffortMax, Reasoning: true},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			profiles, err := ContractProfileRequirements(&test.contract)
+
+			require.NoError(t, err)
+			assert.Equal(t, test.expected, profiles)
+		})
+	}
+}
+
 func TestDeterministicPlannerRejectsMissingContract(t *testing.T) {
 	plan, err := NewDeterministicPlanner().Plan(context.Background(), Request{
 		Route:       validRoute(),
