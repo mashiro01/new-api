@@ -228,6 +228,13 @@ cache usage、累计客户费用、supplier attempts 和 fixture Git tree hash�
 | P5-04 | 8 路同 key cold burst | bounded singleflight；无 winner cache |
 | P5-05 | 多 gateway process | 状态与 quota exact-once |
 | P5-06 | Redis Sentinel/Cluster failover | 无跨租户、无静默新会话 |
+| P5-07 | Claude Code、OpenCode、Codex 混合并发 | 协议状态、SSE 事件和工具结果不串线 |
+| P5-08 | 同一用户多客户端、多会话并发 | conversation/head 按会话隔离；用户额度原子更新 |
+| P5-09 | 多用户使用相同 prompt、工具和 response ID 形状 | tenant、cache、账本和日志 0 交叉 |
+| P5-10 | 并发请求中混合取消、重试和 compact | 无旧 revision 覆盖、重复工具副作用或重复结算 |
+
+并发一致性属于零容忍项：任何会话串线、跨租户 cache 命中、跨用户状态读取、重复扣费或
+已发布输出后的 fallback 均直接判定 Gate C 失败，不以低发生率豁免。
 
 ### P6. 缓存冷热与模型切换
 
@@ -269,12 +276,46 @@ customer charge、conversation commit 和 error envelope。`retry_after_output` 
 
 ### P9. 性能、容量与稳定性
 
-1. 并发 1/4/8/16，短会话与 50 轮会话各运行。
-2. Router off、warm、cold、timeout、circuit-open 对照。
-3. context 25/60/85/95% 阶梯；不超出已认证窗口。
-4. 记录 gateway CPU/RSS/FD/goroutine、Redis、VSR embedding backend、连接池和 upstream 并发。
-5. 指标：availability、TTFT、TPOT、E2E p50/p95/p99、吞吐、fallback、cache hit、成本。
-6. 24 小时 soak：固定并发、周期性 compact/重启/供应商限流；内存、goroutine 和连接数无持续增长。
+#### P9.1 负载模型
+
+所有档位混合 Claude Code、OpenCode、Codex，初始比例为 40%/30%/30%；同时覆盖 40% 短请求、
+35% 10-50 轮活跃会话、15% 工具密集请求和 10% 大上下文请求。每个虚拟用户维持独立 tenant、
+token、conversation 和工具工作目录，禁止用同一会话复制流量伪装多用户。
+
+| 阶段 | 并发 | 持续时间 | 目的 |
+| --- | ---: | ---: | --- |
+| 基线 | 1/4/8/16 | 每档 10 分钟 | 固定模型与 Auto 的单机开销曲线 |
+| 正常负载 | 10/25/50 | 每档 30 分钟 | 模拟日常多用户、多客户端请求 |
+| 峰值阶梯 | 100/200 | 每档 10 分钟 | 找到排队、限流和 backpressure 边界 |
+| 长稳预跑 | 25-50 | 4-8 小时 | 提前发现资源增长和状态漂移 |
+| 正式 soak | 冻结在安全容量的 60-70% | 24 小时 | 生产稳定性门禁 |
+
+峰值阶段允许受控的 429/503，但必须具有正确 `Retry-After` 或可解释错误，不能通过无限排队、
+静默丢请求或错误 fallback 维持表面成功率。
+
+#### P9.2 场景与故障注入
+
+1. Router off、warm、cold、timeout、circuit-open 对照。
+2. context 25/60/85/95% 阶梯；不超出已认证窗口。
+3. 每 15-30 分钟注入一项：供应商 429/5xx、慢首包、慢 SSE、客户端取消、Redis 短时不可用、
+   gateway 单实例重启、连接池饱和和 embedding backend cold start。
+4. 正式 soak 周期性执行 compact、候选切换、Redis failover 和 gateway 滚动重启。
+5. 故障恢复后继续使用原 conversation，验证 committed head、tool result 和账本终态，而不是新建会话绕过恢复。
+
+#### P9.3 观测和验收
+
+记录 gateway CPU/RSS/FD/goroutine、GC、数据库/Redis/HTTP 连接池、队列深度、VSR embedding backend、
+upstream 并发和各候选限流。请求指标包括 availability、TTFT、TPOT、E2E p50/p95/p99、吞吐、
+排队时间、route latency、fallback、cache hit、候选分布、客户费用和供应商成本。
+
+正常负载的初始验收线：
+
+1. 非注入故障请求成功率不低于 99.9%。
+2. Auto 额外 route latency p95 小于 100ms；端到端 p99 不超过同任务固定模型基线的 1.25 倍。
+3. 会话串线、跨租户 cache 命中、重复工具副作用和账本差异均为 0。
+4. 非策略预期的单候选占比不高于 70%；超过时必须有 eligibility、质量或容量证据解释。
+5. 停止加压并等待两个最长请求超时周期后，goroutine、FD、连接池和队列回到基线容差范围。
+6. 4-8 小时预跑和 24 小时 soak 中 RSS、goroutine、FD、连接数不存在与完成请求数单调相关的增长趋势。
 
 容量门槛必须在正式运行前冻结；未冻结时结果为 INCONCLUSIVE，不得临时降低门槛宣布通过。
 
@@ -354,4 +395,5 @@ HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
 4. 目标生产 Redis failover 和多 gateway instance。
 5. DeepSeek 更大 context 的真实认证证据。
 6. 供应商 invoice reconciliation。
-7. 正式性能/soak 与大样本 Agent EvalScope。
+7. 多用户、多客户端 10-200 并发阶梯与 24 小时 soak。
+8. 大样本 Agent EvalScope。
