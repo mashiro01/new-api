@@ -130,6 +130,8 @@ func TestBuildAutoCandidateEvidenceSnapshotRequiresEveryContractProfile(t *testi
 	assert.Empty(t, snapshot.ProfileEvidence.Profiles[2].ReadyCandidates)
 	require.Len(t, snapshot.Blockers, 2)
 	assert.Equal(t, routeplan.EffortLow, snapshot.Blockers[0].ResolvedEffort)
+	assert.Empty(t, snapshot.Blockers[0].ReadyCandidates)
+	assert.NotNil(t, snapshot.Blockers[0].ReadyCandidates)
 	assert.Equal(t, routeplan.EffortHigh, snapshot.Blockers[1].ResolvedEffort)
 }
 

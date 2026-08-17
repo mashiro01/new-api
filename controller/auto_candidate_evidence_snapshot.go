@@ -325,7 +325,7 @@ func buildAutoCandidateEvidenceSnapshot(
 				Evidence: "profile_coverage", Reason: "insufficient_ready_candidates",
 				ThinkingMode: requirements.ThinkingMode, ResolvedEffort: requirements.ResolvedEffort,
 				MinimumReadyCandidates: config.Contract.MinimumReadyCandidates,
-				ReadyCandidates:        append([]string(nil), group.ReadyCandidates...),
+				ReadyCandidates:        append([]string{}, group.ReadyCandidates...),
 			})
 		}
 		snapshot.ProfileEvidence.Profiles = append(snapshot.ProfileEvidence.Profiles, group)
