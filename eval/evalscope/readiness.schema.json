@@ -23,10 +23,12 @@
     "advertised_contract": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["public_model", "context_window_tokens"],
+      "required": ["public_model", "context_window_tokens", "max_output_tokens", "minimum_ready_candidates"],
       "properties": {
         "public_model": {"type": "string", "minLength": 1},
-        "context_window_tokens": {"type": "integer", "minimum": 1}
+        "context_window_tokens": {"type": "integer", "minimum": 1},
+        "max_output_tokens": {"type": "integer", "minimum": 1},
+        "minimum_ready_candidates": {"type": "integer", "minimum": 1}
       }
     },
     "artifacts": {

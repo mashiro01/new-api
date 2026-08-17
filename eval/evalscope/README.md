@@ -81,12 +81,15 @@ Prepare the offline execution manifest and auditable blocker report with:
 ```bash
 rtk python3 eval/evalscope/prepare_newapi_auto.py \
   --profile smoke \
+  --dataset-evidence /tmp/newapi-auto-all-dataset-evidence.json \
   --output /tmp/newapi-auto-verifier-v1
 ```
 
 Exit code `3` means preparation succeeded but live readiness is blocked. The
 generated manifest contains only planned commands with `.invalid` endpoints,
-sets `generation_authorized=false`, and carries no credentials. The blocked
+sets `generation_authorized=false`, and carries no credentials. Supplying ready
+dataset evidence binds every scoring command and the manifest to its exact
+content hash, and removes only the immutable-dataset blocker. The blocked
 result conforms to [preparation.schema.json](preparation.schema.json) and names
 the outstanding evidence without fabricating it: exact upstream dataset
 revision/sample IDs, new reviews, matching routes, eligible profile
@@ -142,11 +145,30 @@ record per fixed candidate. Each record carries `capacity_identity_hash`,
 `capacity_revision_hash`, positive `claimed_context_tokens` and
 `verified_context_tokens`, `verification_level` (`lower_bound` or
 `claimed_window`), and its own validity window. The readiness manifest's
-`advertised_contract` explicitly names the target `public_model` and required
-`context_window_tokens`. Live readiness requires every candidate to have fresh
+`advertised_contract` explicitly names the target `public_model`, required
+`context_window_tokens`, `max_output_tokens`, and `minimum_ready_candidates`.
+The candidate set must cover the output limit at the configured minimum readiness.
+Live readiness also requires every candidate to have fresh
 `claimed_window` evidence whose claimed and verified token counts cover that
 advertised window; a lower-bound probe can inform planning but cannot authorize
 the public contract.
+
+Trigger the existing root-managed channel test task until its certification
+summary reports no deferred profiles, then export the current exact snapshot:
+
+```bash
+export AUTO_EVAL_ADMIN_TOKEN='root-access-token'
+rtk python3 eval/evalscope/export_candidate_evidence.py \
+  --api-url http://127.0.0.1:3002/api/channel/auto-evidence \
+  --public-model newapi-auto \
+  --output /tmp/newapi-auto-candidate-evidence
+```
+
+The API is root-only. The token is read from the environment and never placed in
+the command line. Exit code `3` writes a diagnostic snapshot but means at least
+one current candidate lacks fresh eligible profile evidence or full
+`claimed_window` coverage of the public contract; those partial files cannot
+pass the readiness gate.
 
 Run the offline gate with no API credentials present:
 

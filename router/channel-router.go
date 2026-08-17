@@ -27,6 +27,11 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 		middleware.SecureVerificationRequired(),
 		controller.GetChannelKey,
 	)
+	channelRoute.GET("/auto-evidence",
+		middleware.RootAuth(),
+		middleware.DisableCache(),
+		controller.GetAutoCandidateEvidenceSnapshot,
+	)
 
 	for _, route := range channelPermissionRoutes {
 		channelRoute.Handle(route.method, route.path,

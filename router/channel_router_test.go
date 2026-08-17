@@ -2,14 +2,19 @@ package router
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestChannelStatusRoutesUseOperatePermission(t *testing.T) {
@@ -35,6 +40,48 @@ func TestChannelStatusRoutesRegisterWithoutConflict(t *testing.T) {
 	require.NotPanics(t, func() {
 		registerChannelRoutes(api)
 	})
+}
+
+func TestAutoEvidenceRouteRequiresRoot(t *testing.T) {
+	previousDB := model.DB
+	previousDatabaseType := common.MainDatabaseType()
+	previousMemoryCache := common.MemoryCacheEnabled
+	previousRedis := common.RedisEnabled
+	db, err := gorm.Open(sqlite.Open("file:channel_auto_evidence_auth?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.MemoryCacheEnabled = false
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousDatabaseType)
+		common.MemoryCacheEnabled = previousMemoryCache
+		common.RedisEnabled = previousRedis
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+
+	token := "channel-auto-evidence-admin"
+	require.NoError(t, db.Create(&model.User{
+		Username: "auto-evidence-admin", Password: "password-placeholder",
+		Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default",
+		AccessToken: &token, AuthVersion: 1, AffCode: "auto-evidence-admin-aff",
+	}).Error)
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	registerChannelRoutes(engine.Group("/api"))
+	request := httptest.NewRequest(http.MethodGet, "/api/channel/auto-evidence?model=newapi-auto", nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+
+	engine.ServeHTTP(response, request)
+
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), "AUTH_INSUFFICIENT_PRIVILEGE")
 }
 
 func assertChannelRoutePermission(t *testing.T, method string, path string, permission authz.Permission, handler any) {

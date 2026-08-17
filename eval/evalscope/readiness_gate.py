@@ -50,14 +50,29 @@ def production_margin(path: Path) -> float:
     return 0.0
 
 
-def validate_profile_evidence(path: Path, candidates: set[str], evaluation_time: int) -> int:
+def validate_profile_evidence(
+    path: Path,
+    candidates: set[str],
+    evaluation_time: int,
+    public_model: str,
+    required_context_tokens: int,
+    required_max_output_tokens: int,
+    minimum_ready_candidates: int,
+) -> int:
     evidence = read_json(path)
-    if evidence.get("schema_version") != 1:
-        raise ValueError("profile evidence schema_version must be 1")
+    if (
+        evidence.get("schema_version") != 1
+        or evidence.get("public_model") != public_model
+        or evidence.get("advertised_context_tokens") != required_context_tokens
+        or evidence.get("advertised_max_output_tokens") != required_max_output_tokens
+        or evidence.get("minimum_ready_candidates") != minimum_ready_candidates
+    ):
+        raise ValueError("profile evidence does not match the advertised contract")
     records = evidence.get("candidates")
     if not isinstance(records, list) or not records:
         raise ValueError("profile evidence must contain candidate records")
     observed = set()
+    output_ready = 0
     for record in records:
         candidate = str(record.get("candidate") or "").strip()
         if not candidate or candidate in observed:
@@ -73,6 +88,15 @@ def validate_profile_evidence(path: Path, candidates: set[str], evaluation_time:
             raise ValueError(f"candidate {candidate!r} has invalid identity_hash")
         if not SHA256.fullmatch(str(record.get("revision_hash") or "")):
             raise ValueError(f"candidate {candidate!r} has invalid revision_hash")
+        declared_max_output = record.get("declared_max_output_tokens")
+        if (
+            not isinstance(declared_max_output, int)
+            or isinstance(declared_max_output, bool)
+            or declared_max_output <= 0
+        ):
+            raise ValueError(f"candidate {candidate!r} has invalid declared max output")
+        if declared_max_output >= required_max_output_tokens:
+            output_ready += 1
         checked_at = record.get("checked_at")
         expires_at = record.get("expires_at")
         if (
@@ -88,6 +112,10 @@ def validate_profile_evidence(path: Path, candidates: set[str], evaluation_time:
             "profile evidence candidate set differs from frozen suite: "
             f"missing={sorted(candidates - observed)}, extra={sorted(observed - candidates)}"
         )
+    if output_ready < minimum_ready_candidates:
+        raise ValueError(
+            "candidate set cannot satisfy the advertised max output at minimum readiness"
+        )
     return len(records)
 
 
@@ -96,10 +124,19 @@ def validate_capacity_evidence(
     candidates: set[str],
     evaluation_time: int,
     required_context_tokens: int,
+    public_model: str,
+    required_max_output_tokens: int,
+    minimum_ready_candidates: int,
 ) -> int:
     evidence = read_json(path)
-    if evidence.get("schema_version") != 1:
-        raise ValueError("capacity evidence schema_version must be 1")
+    if (
+        evidence.get("schema_version") != 1
+        or evidence.get("public_model") != public_model
+        or evidence.get("advertised_context_tokens") != required_context_tokens
+        or evidence.get("advertised_max_output_tokens") != required_max_output_tokens
+        or evidence.get("minimum_ready_candidates") != minimum_ready_candidates
+    ):
+        raise ValueError("capacity evidence does not match the advertised contract")
     records = evidence.get("candidates")
     if not isinstance(records, list) or not records:
         raise ValueError("capacity evidence must contain candidate records")
@@ -340,13 +377,22 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
     contract = gate.get("advertised_contract") or {}
     public_model = str(contract.get("public_model") or "").strip()
     required_context_tokens = contract.get("context_window_tokens")
+    required_max_output_tokens = contract.get("max_output_tokens")
+    minimum_ready_candidates = contract.get("minimum_ready_candidates")
     if (
         not public_model
         or not isinstance(required_context_tokens, int)
         or isinstance(required_context_tokens, bool)
         or required_context_tokens <= 0
+        or not isinstance(required_max_output_tokens, int)
+        or isinstance(required_max_output_tokens, bool)
+        or required_max_output_tokens <= 0
+        or required_max_output_tokens > required_context_tokens
+        or not isinstance(minimum_ready_candidates, int)
+        or isinstance(minimum_ready_candidates, bool)
+        or minimum_ready_candidates <= 0
     ):
-        raise ValueError("advertised_contract requires public_model and positive context_window_tokens")
+        raise ValueError("advertised_contract requires valid model context and output limits")
 
     artifacts = gate.get("artifacts") or {}
     suite_path = artifact_path(artifacts.get("suite") or {}, "suite")
@@ -413,9 +459,23 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
     ]
     if semantic_models != [public_model]:
         raise ValueError("advertised public_model must exactly match the suite semantic-auto model")
-    profile_count = validate_profile_evidence(profile_path, fixed_candidates, evaluation_time)
+    profile_count = validate_profile_evidence(
+        profile_path,
+        fixed_candidates,
+        evaluation_time,
+        public_model,
+        required_context_tokens,
+        required_max_output_tokens,
+        minimum_ready_candidates,
+    )
     capacity_count = validate_capacity_evidence(
-        capacity_path, fixed_candidates, evaluation_time, required_context_tokens
+        capacity_path,
+        fixed_candidates,
+        evaluation_time,
+        required_context_tokens,
+        public_model,
+        required_max_output_tokens,
+        minimum_ready_candidates,
     )
     report = build_report(suite, manifest, load_routes(routes_path), 0.0)
     if report["overall"]["samples"] <= 0 or report["overall"]["unscored_reasons"]:
@@ -436,6 +496,8 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
             "profile_evidence_candidates": profile_count,
             "capacity_evidence_candidates": capacity_count,
             "advertised_context_window_tokens": required_context_tokens,
+            "advertised_max_output_tokens": required_max_output_tokens,
+            "minimum_ready_candidates": minimum_ready_candidates,
             "production_operational_margin": margin,
             "generation_invoked": False,
             "dataset_evidence_records": dataset_count,

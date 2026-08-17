@@ -54,19 +54,39 @@ def validate_identity(identity_path: Path) -> tuple[dict[str, Any], Path]:
     return identity, suite_path
 
 
-def prepare(identity_path: Path, output: Path, profile: str) -> dict[str, Any]:
+def prepare(
+    identity_path: Path,
+    output: Path,
+    profile: str,
+    dataset_evidence_path: Path | None = None,
+) -> dict[str, Any]:
     identity, suite_path = validate_identity(identity_path)
     suite = runner.load_suite(suite_path)
     api_urls = {
         "fixed": "https://fixed-gateway.invalid/v1/chat/completions",
         "semantic-auto": "https://newapi-auto.invalid/v1/chat/completions",
     }
+    dataset_records = None
+    if dataset_evidence_path is not None:
+        dataset_evidence = read_json(dataset_evidence_path)
+        if (
+            dataset_evidence.get("schema_version") != 1
+            or dataset_evidence.get("ready") is not True
+            or dataset_evidence.get("holdout_id") != identity["holdout_id"]
+        ):
+            raise ValueError("dataset evidence is not ready for this holdout")
+        records = dataset_evidence.get("datasets")
+        if not isinstance(records, list):
+            raise ValueError("dataset evidence has no dataset records")
+        dataset_records = {record["benchmark_id"]: record for record in records}
     plan = runner.build_plan(
         suite, profile, api_urls, "TOKENIZER_REQUIRED_AFTER_READINESS",
-        output, set(), set(),
+        output, set(), set(), dataset_records,
     )
     manifest_path = output / f"manifest-{profile}.json"
-    runner.write_manifest(manifest_path, suite_path, suite, profile, plan)
+    runner.write_manifest(
+        manifest_path, suite_path, suite, profile, plan, dataset_evidence_path
+    )
     manifest = read_json(manifest_path)
     manifest.update({
         "experiment_id": f"{identity['holdout_id']}-{profile}",
@@ -78,6 +98,17 @@ def prepare(identity_path: Path, output: Path, profile: str) -> dict[str, Any]:
     })
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+    blockers = [
+        {"code": "fresh_evalscope_reviews_missing", "required": "execute every fixed arm and newapi-auto on the newly frozen samples"},
+        {"code": "fresh_routes_missing", "required": "capture newapi-auto routing decisions for the same frozen requests"},
+        {"code": "profile_certification_evidence_missing", "required": "export fresh eligible exact-profile evidence for every fixed candidate"},
+        {"code": "context_capacity_evidence_missing", "required": "export fresh claimed_window evidence covering the advertised contract for every fixed candidate"},
+    ]
+    if dataset_evidence_path is None:
+        blockers.insert(0, {
+            "code": "immutable_dataset_revision_evidence_missing",
+            "required": "freeze exact upstream dataset revisions/sample IDs before first verifier execution",
+        })
     blocked = {
         "schema_version": 1,
         "ready": False,
@@ -91,16 +122,14 @@ def prepare(identity_path: Path, output: Path, profile: str) -> dict[str, Any]:
             "path": str(manifest_path), "sha256": artifact_sha256(manifest_path),
             "planned_runs": len(plan),
         },
-        "blockers": [
-            {"code": "immutable_dataset_revision_evidence_missing", "required": "freeze exact upstream dataset revisions/sample IDs before first verifier execution"},
-            {"code": "fresh_evalscope_reviews_missing", "required": "execute every fixed arm and newapi-auto on the newly frozen samples"},
-            {"code": "fresh_routes_missing", "required": "capture newapi-auto routing decisions for the same frozen requests"},
-            {"code": "profile_certification_evidence_missing", "required": "export fresh eligible exact-profile evidence for every fixed candidate"},
-            {"code": "context_capacity_evidence_missing", "required": "export fresh claimed_window evidence covering the advertised contract for every fixed candidate"},
-        ],
+        "blockers": blockers,
         "live_command_after_readiness": (
             f"eval/evalscope/run.sh run --profile {profile} --suite {suite_path} "
-            f"--public-model {identity['public_model']} --allow-generation"
+            + (
+                f"--dataset-evidence {dataset_evidence_path} "
+                if dataset_evidence_path is not None else ""
+            )
+            + f"--public-model {identity['public_model']} --allow-generation"
         ),
     }
     blocked_path = output / f"readiness-blocked-{profile}.json"
@@ -114,9 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--identity", type=Path, default=DEFAULT_IDENTITY)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--profile", choices=sorted(runner.PROFILES), default="smoke")
+    parser.add_argument("--dataset-evidence", type=Path)
     arguments = parser.parse_args(argv or sys.argv[1:])
     try:
-        result = prepare(arguments.identity, arguments.output, arguments.profile)
+        result = prepare(
+            arguments.identity, arguments.output, arguments.profile, arguments.dataset_evidence
+        )
         print(json.dumps(result, sort_keys=True))
         return 3
     except (OSError, ValueError, json.JSONDecodeError) as error:

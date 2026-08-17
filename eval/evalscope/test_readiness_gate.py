@@ -101,14 +101,23 @@ class ReadinessGateTest(unittest.TestCase):
         })
         profiles = self.write_json(root / "profiles.json", {
             "schema_version": 1,
+            "public_model": "newapi-auto",
+            "advertised_context_tokens": 200000,
+            "advertised_max_output_tokens": 100000,
+            "minimum_ready_candidates": 1,
             "candidates": [{
                 "candidate": "candidate-a", "profile_id": 1, "profile_revision": 1,
                 "status": "eligible", "identity_hash": "a" * 64, "revision_hash": "b" * 64,
+                "declared_max_output_tokens": 100000,
                 "checked_at": 900, "expires_at": 1100,
             }],
         })
         capacity = self.write_json(root / "capacity.json", {
             "schema_version": 1,
+            "public_model": "newapi-auto",
+            "advertised_context_tokens": 200000,
+            "advertised_max_output_tokens": 100000,
+            "minimum_ready_candidates": 1,
             "candidates": [{
                 "candidate": "candidate-a",
                 "capacity_identity_hash": "c" * 64,
@@ -149,6 +158,8 @@ class ReadinessGateTest(unittest.TestCase):
             },
             "advertised_contract": {
                 "public_model": "newapi-auto", "context_window_tokens": 200000,
+                "max_output_tokens": 100000,
+                "minimum_ready_candidates": 1,
             },
             "artifacts": {
                 "suite": self.artifact(suite), "manifest": self.artifact(manifest),
@@ -223,6 +234,67 @@ class ReadinessGateTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "stale or future-dated"):
                 readiness_gate.evaluate(gate_path)
+
+    def test_rejects_candidate_below_advertised_max_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            profile_path = Path(gate["artifacts"]["profile_evidence"]["path"])
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile["candidates"][0]["declared_max_output_tokens"] = 8192
+            self.write_json(profile_path, profile)
+            gate["artifacts"]["profile_evidence"] = self.artifact(profile_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "advertised max output"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_output_contract_uses_minimum_ready_candidate_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.json"
+            self.write_json(path, {
+                "schema_version": 1,
+                "public_model": "newapi-auto",
+                "advertised_context_tokens": 262144,
+                "advertised_max_output_tokens": 131072,
+                "minimum_ready_candidates": 1,
+                "candidates": [
+                    {
+                        "candidate": "claude",
+                        "profile_id": 1,
+                        "profile_revision": 1,
+                        "status": "eligible",
+                        "identity_hash": "a" * 64,
+                        "revision_hash": "b" * 64,
+                        "declared_max_output_tokens": 128000,
+                        "checked_at": 900,
+                        "expires_at": 1100,
+                    },
+                    {
+                        "candidate": "deepseek",
+                        "profile_id": 2,
+                        "profile_revision": 1,
+                        "status": "eligible",
+                        "identity_hash": "c" * 64,
+                        "revision_hash": "d" * 64,
+                        "declared_max_output_tokens": 384000,
+                        "checked_at": 900,
+                        "expires_at": 1100,
+                    },
+                ],
+            })
+
+            count = readiness_gate.validate_profile_evidence(
+                path,
+                {"claude", "deepseek"},
+                1000,
+                "newapi-auto",
+                262144,
+                131072,
+                1,
+            )
+
+            self.assertEqual(2, count)
 
     def test_rejects_nonzero_production_margin(self):
         with tempfile.TemporaryDirectory() as directory:
