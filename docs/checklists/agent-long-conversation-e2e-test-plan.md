@@ -387,6 +387,22 @@ observability、infrastructure。不得把余额不足、容量门禁或模型�
 本地 Redis 跨进程恢复、虚拟冷热 cache usage、首包前/后重试边界、billing ledger 核心回归、
 HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
 
+2026-08-17 本地固定 DeepSeek 臂增量证据：
+
+1. `client-e2e-v5` 的 `core` 类在 4 并发、3 个隔离 token 下连续执行三遍，45/45 通过；三协议
+   各 15 个请求，request ID 全部唯一，公开模型身份无泄漏。
+2. 45/45 请求均有唯一 consume log、Auto route、attempt chain 和非负 usage/quota；
+   `retry_after_output` 全部为 0。
+3. `supplier_request_attempts` 对 45/45 物理 attempt 提供 token usage，但本地 ledger 的 supplier cost
+   仍全为 0 且 reconciliation 为 pending，因此供应商成本对账保持 `INCONCLUSIVE`。
+4. 三协议超限请求的 `error` 类 3/3 通过，均在入站验证层结束。
+5. DeepSeek context 证据仅为约 4,112 tokens 的 `lower_bound`，不能认证声明的 262,144 token window；
+   当前模型能力也未声明 cache read/write，`context` 和 `cache` 类不得并入 core 通过率。
+6. `newapi-auto` EvalScope 离线 preparation 仍为 `reserved_blocked`，且确认未触发生成。缺少独立 holdout
+   数据 revision、新 review、对应 route、所有固定候选的 fresh eligible profile 和 claimed-window capacity。
+
+聚合证据见 `eval/client-e2e/core-fixed-deepseek-2026-08-17-summary.json`。
+
 仍需优先完成：
 
 1. 三个真实客户端的 50/100 轮主场景。

@@ -1,0 +1,48 @@
+{
+  "identity": {
+    "experiment_id": "core-c4-r3-20260817-v5",
+    "harness_version": "client-e2e-v5",
+    "public_model": "coding-auto-eval-deepseekv4-flash",
+    "candidate_config": "fixed-deepseek-v4-flash",
+    "scenario_class": "core"
+  },
+  "load": {
+    "status": "pass",
+    "total": 45,
+    "passed": 45,
+    "concurrency": 4,
+    "token_slots": 3,
+    "unique_request_ids": 45,
+    "duplicate_request_ids": 0,
+    "protocol_counts": {
+      "anthropic-messages": 15,
+      "openai-chat": 15,
+      "openai-responses": 15
+    },
+    "duration_ms": {"p50": 1345, "p95": 1811, "p99": 1924}
+  },
+  "billing_audit": {
+    "status": "pass",
+    "audited_requests": 45,
+    "single_consume_logs": 45,
+    "attempt_chains": 45,
+    "retry_after_output_nonzero": 0
+  },
+  "supplier_reconciliation": {
+    "status": "inconclusive",
+    "physical_transport_attempts": 45,
+    "attempts_with_supplier_usage": 45,
+    "attempts_with_supplier_cost": 0,
+    "missing_evidence": ["physical_attempt_supplier_cost_missing"]
+  },
+  "capacity": {
+    "claimed_context_tokens": 262144,
+    "verified_context_tokens": 4112,
+    "verification_level": "lower_bound",
+    "claimed_window_certified": false
+  },
+  "generation_policy": {
+    "claude_generation_invoked": false,
+    "evalscope_generation_invoked": false
+  }
+}
