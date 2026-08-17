@@ -17,6 +17,7 @@ const (
 	SupplierAttemptStatusPrepared   = "prepared"
 	SupplierAttemptStatusDispatched = "dispatched"
 	SupplierAttemptStatusSucceeded  = "succeeded"
+	SupplierAttemptStatusCanceled   = "canceled"
 	SupplierAttemptStatusFailed     = "failed"
 	SupplierAttemptStatusIneligible = "ineligible"
 
@@ -338,7 +339,7 @@ func ReconcileSupplierRequestAttempt(requestId string, attemptIndex int, costMic
 	}
 	updated := DB.Model(&SupplierRequestAttempt{}).
 		Where("request_id = ? AND attempt_index = ? AND status IN ? AND reconciliation_status = ?", requestId, attemptIndex,
-			[]string{SupplierAttemptStatusSucceeded, SupplierAttemptStatusFailed}, SupplierReconciliationPending).
+			[]string{SupplierAttemptStatusSucceeded, SupplierAttemptStatusCanceled, SupplierAttemptStatusFailed}, SupplierReconciliationPending).
 		Updates(map[string]interface{}{
 			"reconciled_cost_micros": costMicros, "currency": currency,
 			"reconciliation_status": reconciliationStatus, "reconciled_at": reconciledAt, "updated_at": common.GetTimestamp(),
@@ -361,7 +362,8 @@ func ReconcileSupplierRequestAttempt(requestId string, attemptIndex int, costMic
 }
 
 func supplierAttemptTerminalStatus(status string) bool {
-	return status == SupplierAttemptStatusSucceeded || status == SupplierAttemptStatusFailed || status == SupplierAttemptStatusIneligible
+	return status == SupplierAttemptStatusSucceeded || status == SupplierAttemptStatusCanceled ||
+		status == SupplierAttemptStatusFailed || status == SupplierAttemptStatusIneligible
 }
 
 func supplierAttemptIdentityMatches(left, right SupplierRequestAttempt) bool {

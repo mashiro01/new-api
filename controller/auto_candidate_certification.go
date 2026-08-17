@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/routeplan"
 	"golang.org/x/sync/singleflight"
@@ -32,6 +34,7 @@ func certifyAutoCandidateProfile(
 	configured dto.AutoChannelCandidate,
 	capabilities *model.ResolvedModelCapabilities,
 	requirements routeplan.Requirements,
+	requiredContextTokens int64,
 	testUserID int,
 	probeID string,
 	checkedAt int64,
@@ -43,11 +46,15 @@ func certifyAutoCandidateProfile(
 	if err != nil {
 		return nil, err
 	}
-	if _, err := ensureAutoCandidateContextCapacity(
+	capacity, err := ensureAutoCandidateContextCapacity(
 		ctx, autoChannelID, physical, configured, capabilities, requirements,
-		testUserID, probeID+"-ctx", checkedAt, expiresAt, startedSpec,
-	); err != nil {
+		requiredContextTokens, testUserID, probeID+"-ctx", checkedAt, expiresAt, startedSpec,
+	)
+	if err != nil {
 		return nil, err
+	}
+	if capacity == nil || capacity.VerifiedContextTokens < requiredContextTokens {
+		return nil, errors.New("auto candidate context capacity did not satisfy the required contract")
 	}
 	plan, err := buildAutoCandidateProbePlan(
 		configured.Model, configured.TargetProtocol, configured.TargetDialect, capabilities.Capabilities, requirements,
@@ -77,6 +84,7 @@ func ensureAutoCandidateContextCapacity(
 	configured dto.AutoChannelCandidate,
 	capabilities *model.ResolvedModelCapabilities,
 	requirements routeplan.Requirements,
+	requiredContextTokens int64,
 	testUserID int,
 	probeID string,
 	checkedAt int64,
@@ -84,67 +92,111 @@ func ensureAutoCandidateContextCapacity(
 	startedProfile service.AutoCandidateProfileSpec,
 ) (*model.AutoCandidateContextCapacity, error) {
 	claimedContextTokens := capabilities.Capabilities.ContextWindowTokens
+	if requiredContextTokens <= 0 || requiredContextTokens > claimedContextTokens {
+		return nil, errors.New("auto candidate required context tokens are out of bounds")
+	}
 	started, err := service.ResolveAutoCandidateContextCapacitySpec(
 		startedProfile, claimedContextTokens, autoCandidateContextProbeRevision,
 	)
 	if err != nil {
 		return nil, err
 	}
-	value, err, _ := autoCandidateContextProbeGroup.Do(started.RevisionHash, func() (any, error) {
+	probeKey := fmt.Sprintf("%s:%d", started.RevisionHash, requiredContextTokens)
+	value, err, _ := autoCandidateContextProbeGroup.Do(probeKey, func() (any, error) {
 		resolved, resolveErr := service.ResolveAutoCandidateContextCapacities(
 			ctx, []service.AutoCandidateContextCapacitySpec{started}, checkedAt,
 		)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		if resolved[0].Reason == "" && resolved[0].Evidence != nil {
+		if resolved[0].Reason == "" && resolved[0].Evidence != nil &&
+			resolved[0].Evidence.VerifiedContextTokens >= requiredContextTokens {
 			return resolved[0].Evidence, nil
 		}
-		targets, targetsErr := service.AutoCandidateContextCapacityProbeTargets(claimedContextTokens)
+		existingUsable := resolved[0].Reason == "" && resolved[0].Evidence != nil
+		targets, targetsErr := service.AutoCandidateContextCapacityProbeTargets(claimedContextTokens, requiredContextTokens)
 		if targetsErr != nil {
 			return nil, targetsErr
 		}
 		startIndex := 0
-		if resolved[0].Reason == routeplan.ReasonContextEvidenceStale && resolved[0].Evidence != nil {
+		if resolved[0].Evidence != nil &&
+			(existingUsable || resolved[0].Reason == routeplan.ReasonContextEvidenceStale) {
 			for index, target := range targets {
 				if target <= resolved[0].Evidence.VerifiedContextTokens {
-					startIndex = index
+					startIndex = index + 1
 				}
 			}
 		}
+		if startIndex == len(targets) && existingUsable && resolved[0].Evidence != nil {
+			return resolved[0].Evidence, nil
+		}
+		if startIndex == len(targets) {
+			startIndex--
+		}
 		var best *service.AutoCandidateContextCapacityObservation
 		for _, target := range targets[startIndex:] {
-			spec, buildErr := newAutoCandidateContextCapacityProbe(
-				configured.Model, configured.TargetProtocol, target, capabilities.Capabilities.MaxOutputTokens,
-			)
-			if buildErr != nil {
-				return nil, buildErr
-			}
-			result := testChannelWithProbe(ctx, physical, testUserID, configured.Model, spec.channelTestProbe())
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			outcome := evaluateAutoCandidateProbeEvidence(spec, configured.TargetProtocol, result)
-			if !outcome.Passed {
-				if best == nil {
-					return nil, fmt.Errorf("auto candidate context capacity probe failed: %s", outcome.ErrorCode)
+			promptTarget := target
+			var observation *service.AutoCandidateContextCapacityObservation
+			for calibrationAttempt := 0; calibrationAttempt < 3; calibrationAttempt++ {
+				spec, buildErr := newAutoCandidateContextCapacityProbe(
+					configured.Model, configured.TargetProtocol, target, promptTarget,
+					capabilities.Capabilities.MaxOutputTokens,
+				)
+				if buildErr != nil {
+					return nil, buildErr
 				}
-				break
-			}
-			observation, observationErr := autoCandidateContextCapacityObservation(
-				result, configured.TargetProtocol, spec.ProbeTargetTokens, spec.RequestedOutputTokens,
-			)
-			if observationErr == nil {
-				_, observationErr = observation.VerifiedContextTokens()
-			}
-			if observationErr != nil {
-				if best == nil {
+				result := testChannelWithProbe(ctx, physical, testUserID, configured.Model, spec.channelTestProbe())
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				outcome := evaluateAutoCandidateProbeEvidence(spec, configured.TargetProtocol, result)
+				if !outcome.Passed {
+					if result.newAPIError != nil &&
+						result.newAPIError.GetErrorCode() == types.ErrorCodeDoRequestFailed && calibrationAttempt < 2 {
+						continue
+					}
+					break
+				}
+				observed, observationErr := autoCandidateContextCapacityObservation(
+					result, configured.TargetProtocol, spec.ProbeTargetTokens, spec.RequestedOutputTokens,
+				)
+				if observationErr != nil {
 					return nil, observationErr
 				}
+				if _, observationErr = observed.VerifiedContextTokens(); observationErr == nil {
+					observation = &observed
+					break
+				}
+				if calibrationAttempt == 2 {
+					break
+				}
+				desiredInput := target - spec.RequestedOutputTokens
+				promptInput := promptTarget - spec.RequestedOutputTokens
+				if observed.InputTokens <= 0 || promptInput > math.MaxInt64/desiredInput {
+					return nil, observationErr
+				}
+				scaledInput := promptInput * desiredInput
+				if scaledInput > math.MaxInt64-(observed.InputTokens-1) {
+					return nil, observationErr
+				}
+				promptTarget = (scaledInput+observed.InputTokens-1)/observed.InputTokens + spec.RequestedOutputTokens
+				if target > math.MaxInt64/4 || promptTarget > target*4 {
+					if best != nil {
+						break
+					}
+					return nil, errors.New("auto candidate context capacity calibration exceeded the prompt limit")
+				}
+			}
+			if observation == nil {
+				if best == nil {
+					if existingUsable {
+						return resolved[0].Evidence, nil
+					}
+					return nil, errors.New("auto candidate context capacity probe did not reach the target")
+				}
 				break
 			}
-			observationCopy := observation
-			best = &observationCopy
+			best = observation
 		}
 		if best == nil {
 			return nil, errors.New("auto candidate context capacity probe produced no evidence")

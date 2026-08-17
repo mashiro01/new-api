@@ -16,13 +16,13 @@ import (
 
 const (
 	autoCandidateContextCapacitySchemaVersion = "auto-candidate-context-capacity-v2"
-	AutoCandidateContextCapacityProbeRevision = "auto-candidate-context-capacity-v5-ladder-32768-calibrated"
+	AutoCandidateContextCapacityProbeRevision = "auto-candidate-context-capacity-v7-contract-ladder-native-calibration"
 	AutoCandidateProviderProbeRevision        = "auto-candidate-provider-probe-v4"
 	AutoCandidateGatewayTransportRevision     = "gateway-transport-conformance-v1"
-	AutoCandidateProfileProbeSuiteRevision    = AutoCandidateProviderProbeRevision + "+" + AutoCandidateGatewayTransportRevision
+	AutoCandidateProfileProbeSuiteRevision    = AutoCandidateProviderProbeRevision + "+" + AutoCandidateGatewayTransportRevision + "+" + AutoCandidateContextCapacityProbeRevision
 )
 
-var autoCandidateContextCapacityProbeLadder = [...]int64{4_096, 8_192, 16_384, 32_768}
+const autoCandidateContextCapacityFirstProbeTarget int64 = 4_096
 
 const autoCandidateContextCapacityCalibrationTolerance int64 = 512
 
@@ -103,20 +103,23 @@ func ResolveAutoCandidateContextCapacitySpec(
 	}, nil
 }
 
-func AutoCandidateContextCapacityProbeTargets(claimedContextTokens int64) ([]int64, error) {
-	if claimedContextTokens <= 0 {
-		return nil, errors.New("auto candidate claimed context tokens must be positive")
+func AutoCandidateContextCapacityProbeTargets(claimedContextTokens, requiredContextTokens int64) ([]int64, error) {
+	if claimedContextTokens <= 0 || requiredContextTokens <= 0 || requiredContextTokens > claimedContextTokens {
+		return nil, errors.New("auto candidate context probe bounds are invalid")
 	}
-	targets := make([]int64, 0, len(autoCandidateContextCapacityProbeLadder)+1)
-	for _, target := range autoCandidateContextCapacityProbeLadder {
-		if target > claimedContextTokens {
+	if requiredContextTokens < autoCandidateContextCapacityFirstProbeTarget {
+		return []int64{requiredContextTokens}, nil
+	}
+
+	targets := make([]int64, 0, 8)
+	for target := autoCandidateContextCapacityFirstProbeTarget; target <= requiredContextTokens; target *= 2 {
+		targets = append(targets, target)
+		if target > math.MaxInt64/2 {
 			break
 		}
-		targets = append(targets, target)
 	}
-	maxAutomaticTarget := autoCandidateContextCapacityProbeLadder[len(autoCandidateContextCapacityProbeLadder)-1]
-	if claimedContextTokens <= maxAutomaticTarget && (len(targets) == 0 || targets[len(targets)-1] != claimedContextTokens) {
-		targets = append(targets, claimedContextTokens)
+	if targets[len(targets)-1] != requiredContextTokens {
+		targets = append(targets, requiredContextTokens)
 	}
 	return targets, nil
 }

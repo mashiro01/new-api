@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -198,6 +199,43 @@ func TestClientCancellationNeverRetriesOrSplicesCandidates(t *testing.T) {
 			assert.NotContains(t, recorder.Body.String(), "candidate-b")
 		})
 	}
+}
+
+func TestNormalizeRelayCancellationClassifiesCanceledRequest(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	requestContext, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(requestContext)
+	upstreamErr := types.NewErrorWithStatusCode(
+		errors.New("http2: response body closed"),
+		types.ErrorCodeBadResponse,
+		http.StatusInternalServerError,
+	)
+
+	result := normalizeRelayCancellation(ctx, upstreamErr)
+
+	require.NotNil(t, result)
+	assert.Equal(t, statusClientClosedRequest, result.StatusCode)
+	assert.Equal(t, types.ErrorCodeClientCanceled, result.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(result))
+}
+
+func TestNormalizeRelayCancellationPreservesDeadlineFailure(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	requestContext, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(requestContext)
+	upstreamErr := types.NewErrorWithStatusCode(
+		context.DeadlineExceeded,
+		types.ErrorCodeDoRequestFailed,
+		http.StatusGatewayTimeout,
+	)
+
+	result := normalizeRelayCancellation(ctx, upstreamErr)
+
+	assert.Same(t, upstreamErr, result)
 }
 
 func TestAutoRouteRemainingCandidatesAreIndependentOfGlobalRetryBudget(t *testing.T) {

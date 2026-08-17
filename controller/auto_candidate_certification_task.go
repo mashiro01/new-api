@@ -38,12 +38,13 @@ type autoCandidateCertificationSummary struct {
 }
 
 type autoCandidateCertificationWork struct {
-	autoChannelID int
-	candidate     dto.AutoChannelCandidate
-	physical      *model.Channel
-	capabilities  *model.ResolvedModelCapabilities
-	requirements  routeplan.Requirements
-	spec          service.AutoCandidateProfileSpec
+	autoChannelID         int
+	requiredContextTokens int64
+	candidate             dto.AutoChannelCandidate
+	physical              *model.Channel
+	capabilities          *model.ResolvedModelCapabilities
+	requirements          routeplan.Requirements
+	spec                  service.AutoCandidateProfileSpec
 }
 
 type autoCandidateCertificationResult struct {
@@ -138,7 +139,7 @@ func runAutoCandidateCertificationPhase(
 			probeID := "auto-cert-" + hex.EncodeToString(digest[:16])
 			evidence, certifyErr := certifyAutoCandidateProfile(
 				ctx, item.autoChannelID, item.physical, item.candidate, item.capabilities,
-				item.requirements, testUserID, probeID, checkedAt,
+				item.requirements, item.requiredContextTokens, testUserID, probeID, checkedAt,
 				checkedAt+int64(autoCandidateCertificationTTL/time.Second),
 			)
 			results <- autoCandidateCertificationResult{evidence: evidence, err: certifyErr}
@@ -163,6 +164,7 @@ func runAutoCandidateCertificationPhase(
 		inFlight--
 		processed++
 		if result.err != nil {
+			common.SysError("auto candidate certification failed: " + result.err.Error())
 			summary.Failed++
 		} else if result.evidence == nil {
 			summary.Failed++
@@ -233,7 +235,9 @@ func enumerateAutoCandidateCertificationWork(ctx context.Context) ([]autoCandida
 					return nil, fmt.Errorf("resolve auto channel %d candidate %q profile: %w", channel.Id, candidate.ID, err)
 				}
 				work = append(work, autoCandidateCertificationWork{
-					autoChannelID: channel.Id, candidate: candidate, physical: physical,
+					autoChannelID: channel.Id, requiredContextTokens: min(
+						settings.Auto.Contract.ContextWindowTokens, capabilities.Capabilities.ContextWindowTokens,
+					), candidate: candidate, physical: physical,
 					capabilities: capabilities, requirements: requirements, spec: spec,
 				})
 			}

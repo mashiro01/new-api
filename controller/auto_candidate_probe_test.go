@@ -440,7 +440,7 @@ func TestNewAutoCandidateContextCapacityProbeBoundsTargetAndOutput(t *testing.T)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			spec, err := newAutoCandidateContextCapacityProbe("probe-model", test.protocol, 4_096, test.maxOutput)
+			spec, err := newAutoCandidateContextCapacityProbe("probe-model", test.protocol, 4_096, 4_096, test.maxOutput)
 			require.NoError(t, err)
 			assert.Equal(t, int64(4_096), spec.ProbeTargetTokens)
 			assert.Equal(t, test.wantOutput, spec.RequestedOutputTokens)
@@ -451,10 +451,13 @@ func TestNewAutoCandidateContextCapacityProbeBoundsTargetAndOutput(t *testing.T)
 		})
 	}
 
-	_, err := newAutoCandidateContextCapacityProbe("probe-model", model.ModelProtocolOpenAIChat, 32_769, 16)
-	assert.ErrorContains(t, err, "target is out of bounds")
-	_, err = newAutoCandidateContextCapacityProbe("probe-model", model.ModelProtocolOpenAIChat, 16, 16)
+	probe, err := newAutoCandidateContextCapacityProbe("probe-model", model.ModelProtocolOpenAIChat, 32_769, 32_769, 16)
+	require.NoError(t, err)
+	assert.Equal(t, int64(32_769), probe.ProbeTargetTokens)
+	_, err = newAutoCandidateContextCapacityProbe("probe-model", model.ModelProtocolOpenAIChat, 16, 16, 16)
 	assert.ErrorContains(t, err, "output budget is out of bounds")
+	_, err = newAutoCandidateContextCapacityProbe("probe-model", model.ModelProtocolOpenAIChat, 6_000_000, 6_000_000, 16)
+	assert.ErrorContains(t, err, "allocation limit")
 }
 
 func probeCaseIDs(cases []autoCandidateProbeSpec) []string {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 
 const successfulAutoCandidateProbeResponse = `{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":32768,"completion_tokens":1,"total_tokens":32769,"prompt_tokens_details":{"cached_tokens":4,"cached_creation_tokens":4}}}`
 
+const successfulContractCapacityProbeResponse = `{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100000,"completion_tokens":1,"total_tokens":100001,"prompt_tokens_details":{"cached_tokens":4,"cached_creation_tokens":4}}}`
+
 const successfulFirstCapacityRungResponse = `{"id":"chatcmpl-capacity","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4080,"completion_tokens":1,"total_tokens":4081}}`
 
 type autoCandidateCertificationFixture struct {
@@ -37,21 +40,21 @@ func TestCertifyAutoCandidateProfilePublishesEligibleWithEmpiricalContextEvidenc
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successfulAutoCandidateProbeResponse))
+		_, _ = w.Write([]byte(successfulContractCapacityProbeResponse))
 	}))
 	t.Cleanup(upstream.Close)
 	fixture := setupAutoCandidateCertificationFixture(t, "auto_candidate_certification_eligible", &upstream.URL)
 
 	evidence, err := certifyAutoCandidateProfile(
 		t.Context(), fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
-		fixture.requirements, 1, "probe-deferred", 100, 200,
+		fixture.requirements, 100_000, 1, "probe-deferred", 100, 200,
 	)
 
 	require.NoError(t, err)
 	require.NotNil(t, evidence)
 	assert.Equal(t, model.AutoCandidateCertificationEligible, evidence.Status)
 	assert.Empty(t, evidence.ErrorCode)
-	assert.EqualValues(t, 6, requests.Load())
+	assert.EqualValues(t, 8, requests.Load())
 	var count int64
 	require.NoError(t, fixture.db.Model(&model.AutoCandidateCertification{}).Count(&count).Error)
 	assert.Equal(t, int64(1), count)
@@ -59,16 +62,104 @@ func TestCertifyAutoCandidateProfilePublishesEligibleWithEmpiricalContextEvidenc
 	assert.Equal(t, int64(1), count)
 }
 
+func TestCertifyAutoCandidateProfileRejectsInsufficientContextEvidence(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(successfulFirstCapacityRungResponse))
+			return
+		}
+		http.Error(w, "capacity unavailable", http.StatusBadRequest)
+	}))
+	t.Cleanup(upstream.Close)
+	fixture := setupAutoCandidateCertificationFixture(t, "auto_candidate_certification_insufficient_context", &upstream.URL)
+
+	evidence, err := certifyAutoCandidateProfile(
+		t.Context(), fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
+		fixture.requirements, 100_000, 1, "probe-insufficient-context", 100, 200,
+	)
+
+	assert.ErrorContains(t, err, "did not satisfy the required contract")
+	assert.Nil(t, evidence)
+	var certificationCount int64
+	require.NoError(t, fixture.db.Model(&model.AutoCandidateCertification{}).Count(&certificationCount).Error)
+	assert.Zero(t, certificationCount)
+	var capacity model.AutoCandidateContextCapacity
+	require.NoError(t, fixture.db.First(&capacity).Error)
+	assert.Less(t, capacity.VerifiedContextTokens, int64(100_000))
+}
+
+func TestEnsureAutoCandidateContextCapacityRefreshesExpiredFullEvidence(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(successfulContractCapacityProbeResponse))
+	}))
+	t.Cleanup(upstream.Close)
+	fixture := setupAutoCandidateCertificationFixture(t, "auto_candidate_capacity_refresh_stale", &upstream.URL)
+	profile, err := service.ResolveAutoCandidateProfileSpec(
+		fixture.physical, fixture.configured, fixture.requirements, fixture.capabilities, autoCandidateProbeSuiteRevision,
+	)
+	require.NoError(t, err)
+	capacitySpec, err := service.ResolveAutoCandidateContextCapacitySpec(profile, 100_000, autoCandidateContextProbeRevision)
+	require.NoError(t, err)
+	_, err = service.PublishAutoCandidateContextCapacity(t.Context(), "expired-full", capacitySpec, capacitySpec,
+		service.AutoCandidateContextCapacityObservation{
+			UsageSource: dto.BillingUsageSourceOAIChat, ProbeTargetTokens: 100_000, RequestedOutputTokens: 16,
+			InputTokens: 99_984, OutputTokens: 1, TotalTokens: 99_985,
+		}, 10, 20)
+	require.NoError(t, err)
+
+	refreshed, err := ensureAutoCandidateContextCapacity(
+		t.Context(), fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
+		fixture.requirements, 100_000, 1, "refresh-full", 100, 200, profile,
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, refreshed)
+	assert.EqualValues(t, 1, requests.Load())
+	assert.Equal(t, int64(200), refreshed.ExpiresAt)
+	assert.GreaterOrEqual(t, refreshed.VerifiedContextTokens, int64(100_000))
+}
+
+func TestEnsureAutoCandidateContextCapacityBoundsProviderUsageCalibration(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-invalid-usage","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	fixture := setupAutoCandidateCertificationFixture(t, "auto_candidate_capacity_calibration_bound", &upstream.URL)
+	profile, err := service.ResolveAutoCandidateProfileSpec(
+		fixture.physical, fixture.configured, fixture.requirements, fixture.capabilities, autoCandidateProbeSuiteRevision,
+	)
+	require.NoError(t, err)
+
+	evidence, err := ensureAutoCandidateContextCapacity(
+		t.Context(), fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
+		fixture.requirements, 100_000, 1, "bounded-calibration", 100, 200, profile,
+	)
+
+	assert.ErrorContains(t, err, "calibration exceeded the prompt limit")
+	assert.Nil(t, evidence)
+}
+
 func TestEnsureAutoCandidateContextCapacityStopsAndPublishesBestRung(t *testing.T) {
+	var calibrationResponses atomic.Int32
 	tests := []struct {
 		name          string
 		secondHandler func(http.ResponseWriter)
+		wantRequests  int32
+		wantTarget    int64
 	}{
 		{
 			name: "higher rung request fails",
 			secondHandler: func(w http.ResponseWriter) {
 				http.Error(w, "probe failed", http.StatusBadRequest)
 			},
+			wantRequests: 2,
+			wantTarget:   4_096,
 		},
 		{
 			name: "higher rung usage does not advance",
@@ -76,6 +167,21 @@ func TestEnsureAutoCandidateContextCapacityStopsAndPublishesBestRung(t *testing.
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"id":"chatcmpl-short","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5000,"completion_tokens":1,"total_tokens":5001}}`))
 			},
+			wantRequests: 4,
+			wantTarget:   4_096,
+		},
+		{
+			name: "higher rung calibrates from provider usage",
+			secondHandler: func(w http.ResponseWriter) {
+				promptTokens := 7_000
+				if calibrationResponses.Add(1) > 1 {
+					promptTokens = 8_176
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-calibrated","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":1,"total_tokens":%d}}`, promptTokens, promptTokens+1)
+			},
+			wantRequests: 5,
+			wantTarget:   8_192,
 		},
 	}
 	for _, test := range tests {
@@ -100,13 +206,13 @@ func TestEnsureAutoCandidateContextCapacityStopsAndPublishesBestRung(t *testing.
 
 			evidence, err := ensureAutoCandidateContextCapacity(
 				t.Context(), fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
-				fixture.requirements, 1, "capacity-ladder", 100, 200, started,
+				fixture.requirements, 32_768, 1, "capacity-ladder", 100, 200, started,
 			)
 
 			require.NoError(t, err)
-			assert.EqualValues(t, 2, requests.Load())
-			assert.Equal(t, int64(4_096), evidence.ProbeTargetTokens)
-			assert.Equal(t, int64(4_096), evidence.VerifiedContextTokens)
+			assert.Equal(t, test.wantRequests, requests.Load())
+			assert.Equal(t, test.wantTarget, evidence.ProbeTargetTokens)
+			assert.GreaterOrEqual(t, evidence.VerifiedContextTokens, test.wantTarget)
 			assert.Equal(t, model.AutoCandidateContextVerificationLowerBound, evidence.VerificationLevel)
 			var count int64
 			require.NoError(t, fixture.db.Model(&model.AutoCandidateContextCapacity{}).Count(&count).Error)
@@ -200,7 +306,7 @@ func TestCertifyAutoCandidateProfileParentCancellationPublishesNoEvidence(t *tes
 
 	evidence, err := certifyAutoCandidateProfile(
 		ctx, fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
-		fixture.requirements, 1, "probe-cancelled", 100, 200,
+		fixture.requirements, 100_000, 1, "probe-cancelled", 100, 200,
 	)
 
 	assert.ErrorIs(t, err, context.Canceled)

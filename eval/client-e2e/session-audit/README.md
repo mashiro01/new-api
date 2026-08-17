@@ -18,10 +18,15 @@ go run ./eval/client-e2e/session-audit \
 
 Both databases are opened in SQLite read-only/query-only mode. Use a dedicated
 experiment ID and isolated snapshots. A passing report requires the pinned
-client version and native-session continuity, one successful route evaluation
-per turn, one settled billing ledger and consume log per request, consistent
-supplier attempts, no retry after output, and auditable virtual/provider cache
-fields. Provider cache hits are not required.
+client version and native-session continuity, one successful primary route
+evaluation per turn, exact billing/consume-log cardinality, consistent supplier
+attempts, no retry after output, and auditable virtual/provider cache fields.
+Claude Code may emit one additional first-turn auxiliary request. The audit
+identifies it from the Anthropic request requirements, not from missing cache
+evidence. A successful auxiliary request must be independently settled and
+logged. Cancellation before output must be refunded with no consume log;
+cancellation after output starts must be settled and logged. Provider cache
+hits are not required.
 
 The client summary must declare `cache_expectation` as `required` or
 `not_requested`. `required` enforces an initial virtual-cache miss followed by

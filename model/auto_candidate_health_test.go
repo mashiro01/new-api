@@ -23,7 +23,7 @@ func TestAutoCandidateHealthCircuitLifecycle(t *testing.T) {
 
 	first, err := BeginAutoCandidateHealthAttempt(ctx, 17, "request-1:0", 30)
 	require.NoError(t, err)
-	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, first, false, true, "timeout", 2, 30))
+	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, first, false, false, true, "timeout", 2, 30))
 	state, err := GetAutoCandidateHealthState(ctx, 17)
 	require.NoError(t, err)
 	assert.Equal(t, AutoCandidateHealthClosed, state.State)
@@ -31,7 +31,7 @@ func TestAutoCandidateHealthCircuitLifecycle(t *testing.T) {
 
 	second, err := BeginAutoCandidateHealthAttempt(ctx, 17, "request-2:0", 30)
 	require.NoError(t, err)
-	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, second, false, true, "rate_limit", 2, 30))
+	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, second, false, false, true, "rate_limit", 2, 30))
 	state, err = GetAutoCandidateHealthState(ctx, 17)
 	require.NoError(t, err)
 	assert.Equal(t, AutoCandidateHealthOpen, state.State)
@@ -47,7 +47,7 @@ func TestAutoCandidateHealthCircuitLifecycle(t *testing.T) {
 	_, err = BeginAutoCandidateHealthAttempt(ctx, 17, "request-concurrent:0", 30)
 	assert.ErrorIs(t, err, ErrAutoCandidateCircuitOpen)
 
-	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, probe, true, false, "", 2, 30))
+	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, probe, true, false, false, "", 2, 30))
 	state, err = GetAutoCandidateHealthState(ctx, 17)
 	require.NoError(t, err)
 	assert.Equal(t, AutoCandidateHealthClosed, state.State)
@@ -73,11 +73,38 @@ func TestAutoCandidateHealthIgnoresStaleProbeCompletion(t *testing.T) {
 	}).Error)
 
 	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx,
-		AutoCandidateHealthLease{ChannelID: 19, ProbeOwner: "stale-owner"}, true, false, "", 3, 30))
+		AutoCandidateHealthLease{ChannelID: 19, ProbeOwner: "stale-owner"}, true, false, false, "", 3, 30))
 	state, err := GetAutoCandidateHealthState(ctx, 19)
 	require.NoError(t, err)
 	assert.Equal(t, AutoCandidateHealthHalfOpen, state.State)
 	assert.Equal(t, "new-owner", state.ProbeOwner)
+}
+
+func TestAutoCandidateHealthCanceledProbeAllowsImmediateRetry(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&AutoCandidateHealthState{}))
+	previous := DB
+	DB = db
+	t.Cleanup(func() { DB = previous })
+	ctx := context.Background()
+	now := common.GetTimestamp()
+	require.NoError(t, db.Create(&AutoCandidateHealthState{
+		ChannelId: 20, State: AutoCandidateHealthOpen, ConsecutiveFailures: 3,
+		OpenUntil: now - 1, CreatedAt: now, UpdatedAt: now,
+	}).Error)
+
+	probe, err := BeginAutoCandidateHealthAttempt(ctx, 20, "neutral-probe:0", 30)
+	require.NoError(t, err)
+	require.NoError(t, FinishAutoCandidateHealthAttempt(ctx, probe, false, true, false, "client_canceled", 3, 30))
+
+	next, err := BeginAutoCandidateHealthAttempt(ctx, 20, "next-probe:0", 30)
+	require.NoError(t, err)
+	assert.Equal(t, "next-probe:0", next.ProbeOwner)
+	state, err := GetAutoCandidateHealthState(ctx, 20)
+	require.NoError(t, err)
+	assert.Equal(t, 3, state.ConsecutiveFailures)
+	assert.Empty(t, state.LastErrorCode)
 }
 
 func TestAutoRouteWindowStoplineTripsOnFailureRate(t *testing.T) {

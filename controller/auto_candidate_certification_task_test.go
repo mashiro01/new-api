@@ -65,7 +65,7 @@ func TestAutoCandidateCertificationPhaseSharesContextLadderAcrossEffortProfiles(
 			contextRequests.Add(1)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successfulAutoCandidateProbeResponse))
+		_, _ = w.Write([]byte(successfulContractCapacityProbeResponse))
 	}))
 	t.Cleanup(upstream.Close)
 	physical := &model.Channel{
@@ -96,7 +96,7 @@ func TestAutoCandidateCertificationPhaseSharesContextLadderAcrossEffortProfiles(
 	assert.Equal(t, 3, summary.Attempted)
 	assert.Equal(t, 1, summary.Eligible)
 	assert.Equal(t, 2, summary.Ineligible)
-	assert.EqualValues(t, 4, contextRequests.Load())
+	assert.EqualValues(t, 6, contextRequests.Load())
 	var capacityRows int64
 	require.NoError(t, db.Model(&model.AutoCandidateContextCapacity{}).Count(&capacityRows).Error)
 	assert.Equal(t, int64(1), capacityRows)
@@ -264,7 +264,7 @@ func createAutoCandidateCertificationPair(
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(successfulAutoCandidateProbeResponse))
+		_, _ = w.Write([]byte(successfulContractCapacityProbeResponse))
 	}))
 	t.Cleanup(upstream.Close)
 	physical := &model.Channel{

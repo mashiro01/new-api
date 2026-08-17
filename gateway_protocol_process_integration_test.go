@@ -71,6 +71,7 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 			"SESSION_SECRET=gateway-protocol-process-secret",
 			"CRYPTO_SECRET=gateway-protocol-process-crypto-secret",
 			"BILLING_LEDGER_ENABLED=true",
+			"AUTO_SUPPLIER_ATTEMPT_LEDGER_ENABLED=true",
 			"BATCH_UPDATE_ENABLED=false",
 			"MEMORY_CACHE_ENABLED=false",
 			"NODE_TYPE=master",
@@ -247,7 +248,29 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 			requests := gatewayFallbackCandidateRequests(upstream.Requests())
 			assert.Len(t, requests, baseline+1)
 			assert.Equal(t, "Bearer fallback-primary-key", requests[baseline].Auth)
-			cancel()
+
+			auditDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+			require.NoError(t, err)
+			var canceledAttempt model.SupplierRequestAttempt
+			require.Eventually(t, func() bool {
+				queryErr := auditDB.Order("id DESC").First(&canceledAttempt).Error
+				return queryErr == nil && canceledAttempt.Status == model.SupplierAttemptStatusCanceled
+			}, 5*time.Second, 25*time.Millisecond)
+			assert.Equal(t, "client_canceled", canceledAttempt.ErrorCode)
+			assert.Equal(t, 499, canceledAttempt.HttpStatus)
+
+			var evaluation model.AutoRouteEvaluation
+			require.NoError(t, auditDB.Where("request_id = ?", canceledAttempt.RequestId).First(&evaluation).Error)
+			assert.Equal(t, "canceled", evaluation.GatewayOutcome)
+			assert.Equal(t, "client_canceled", evaluation.ErrorCode)
+			assert.Equal(t, 499, evaluation.HttpStatus)
+			var ledger model.BillingLedger
+			require.NoError(t, auditDB.Where("request_id = ?", canceledAttempt.RequestId).First(&ledger).Error)
+			assert.Equal(t, model.BillingLedgerStatusRefunded, ledger.Status)
+			assert.Zero(t, ledger.ActualQuota)
+			var consumeLogs int64
+			require.NoError(t, auditDB.Table("logs").Where("request_id = ? AND type = ?", canceledAttempt.RequestId, model.LogTypeConsume).Count(&consumeLogs).Error)
+			assert.Zero(t, consumeLogs)
 		})
 	})
 

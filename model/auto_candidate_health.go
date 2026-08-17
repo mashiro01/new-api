@@ -76,7 +76,7 @@ func BeginAutoCandidateHealthAttempt(ctx context.Context, channelID int, owner s
 	return lease, err
 }
 
-func FinishAutoCandidateHealthAttempt(ctx context.Context, lease AutoCandidateHealthLease, success, providerFailure bool, errorCode string, failureThreshold, openSeconds int) error {
+func FinishAutoCandidateHealthAttempt(ctx context.Context, lease AutoCandidateHealthLease, success, canceled, providerFailure bool, errorCode string, failureThreshold, openSeconds int) error {
 	if ctx == nil || lease.ChannelID <= 0 || failureThreshold < 1 || openSeconds < 1 {
 		return errors.New("invalid auto candidate health result")
 	}
@@ -101,6 +101,11 @@ func FinishAutoCandidateHealthAttempt(ctx context.Context, lease AutoCandidateHe
 				updates["probe_lease_until"] = 0
 				updates["last_error_code"] = ""
 			}
+		case canceled && isProbe:
+			updates["state"] = AutoCandidateHealthOpen
+			updates["open_until"] = now
+			updates["probe_owner"] = ""
+			updates["probe_lease_until"] = 0
 		case providerFailure:
 			failures := state.ConsecutiveFailures + 1
 			updates["consecutive_failures"] = failures

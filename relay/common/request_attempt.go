@@ -27,6 +27,7 @@ type RequestAttemptOutcome string
 
 const (
 	RequestAttemptOutcomeSuccess          RequestAttemptOutcome = "success"
+	RequestAttemptOutcomeCanceled         RequestAttemptOutcome = "canceled"
 	RequestAttemptOutcomeTransportFailure RequestAttemptOutcome = "transport_failure"
 	RequestAttemptOutcomeRouteIneligible  RequestAttemptOutcome = "route_ineligible"
 	RequestAttemptOutcomeRequestFailure   RequestAttemptOutcome = "request_failure"

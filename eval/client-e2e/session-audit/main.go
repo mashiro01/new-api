@@ -79,7 +79,9 @@ type evaluationRow struct {
 	Attempts               string `gorm:"column:attempts"`
 	GatewayOutcome         string `gorm:"column:gateway_outcome"`
 	SuccessfulAttemptIndex *int   `gorm:"column:successful_attempt_index"`
+	OutputStarted          bool   `gorm:"column:output_started"`
 	RetryAfterOutput       bool   `gorm:"column:retry_after_output"`
+	Requirements           string `gorm:"column:requirements"`
 	CreatedAt              int64  `gorm:"column:created_at"`
 }
 
@@ -133,6 +135,9 @@ type report struct {
 	Status             string                `json:"status"`
 	CacheExpectation   string                `json:"cache_expectation"`
 	ExpectedTurns      int                   `json:"expected_turns"`
+	PrimaryRequests    int                   `json:"primary_requests"`
+	AuxiliaryRequests  int                   `json:"auxiliary_requests"`
+	CanceledRequests   int                   `json:"canceled_requests"`
 	Evaluations        int                   `json:"evaluations"`
 	BillingLedgers     int                   `json:"billing_ledgers"`
 	SupplierAttempts   int                   `json:"supplier_attempts"`
@@ -274,12 +279,11 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 
 	var evaluations []evaluationRow
 	if err := mainDB.WithContext(ctx).Table("auto_route_evaluations").
-		Select("id, request_id, virtual_model, attempt_count, attempts, gateway_outcome, successful_attempt_index, retry_after_output, created_at").
+		Select("id, request_id, virtual_model, attempt_count, attempts, gateway_outcome, successful_attempt_index, output_started, retry_after_output, requirements, created_at").
 		Where("experiment_id = ?", experimentID).Order("created_at ASC, id ASC").Find(&evaluations).Error; err != nil {
 		return report{}, fmt.Errorf("query evaluations: %w", err)
 	}
 	r.Evaluations = len(evaluations)
-	failed["evaluation_count"] = len(evaluations) != expectedTurns
 	requestIDs := make([]string, 0, len(evaluations))
 	seenRequests := make(map[string]bool, len(evaluations))
 	for _, evaluation := range evaluations {
@@ -289,8 +293,12 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 		}
 		seenRequests[requestID] = true
 		requestIDs = append(requestIDs, requestID)
-		if evaluation.VirtualModel != publicModel || evaluation.GatewayOutcome != "succeeded" {
+		if evaluation.VirtualModel != publicModel ||
+			(evaluation.GatewayOutcome != "succeeded" && evaluation.GatewayOutcome != "canceled") {
 			failed["evaluation_outcomes"] = true
+		}
+		if evaluation.GatewayOutcome == "canceled" {
+			r.CanceledRequests++
 		}
 		if evaluation.RetryAfterOutput {
 			failed["retry_after_output"] = true
@@ -313,9 +321,10 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 	for _, ledger := range ledgers {
 		ledgerByRequest[ledger.RequestID] = append(ledgerByRequest[ledger.RequestID], ledger)
 	}
-	for index, evaluation := range evaluations {
+	seenSessionCacheRequest := false
+	for _, evaluation := range evaluations {
 		rows := ledgerByRequest[evaluation.RequestID]
-		if len(rows) != 1 || rows[0].Status != "settled" {
+		if len(rows) != 1 {
 			failed["billing_exact_once"] = true
 			failed["cache_evidence_independent"] = true
 			if summary.CacheExpectation == "required" {
@@ -324,6 +333,16 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 			continue
 		}
 		ledger := rows[0]
+		expectedBillingStatus := "settled"
+		if evaluation.GatewayOutcome == "canceled" && !evaluation.OutputStarted {
+			expectedBillingStatus = "refunded"
+		}
+		if ledger.Status != expectedBillingStatus {
+			failed["billing_exact_once"] = true
+		}
+		if evaluation.GatewayOutcome == "canceled" && !evaluation.OutputStarted && ledger.ActualQuota != 0 {
+			failed["billing_exact_once"] = true
+		}
 		if ledger.InitialReserved < 0 || ledger.FundingReserved < 0 || ledger.TokenReserved < 0 || ledger.ActualQuota < 0 {
 			failed["billing_non_negative"] = true
 		}
@@ -331,20 +350,30 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 		case "required":
 			validCache := strings.TrimSpace(ledger.CachePolicyRevision) != "" && strings.TrimSpace(ledger.TokenizerRevision) != "" &&
 				strings.TrimSpace(ledger.VirtualPrefixHash) != "" && (ledger.VirtualCacheStatus == "miss" || ledger.VirtualCacheStatus == "hit")
-			if !validCache || ledger.VirtualCacheReadTokens < 0 || ledger.VirtualCacheWriteTokens < 0 ||
+			if ledger.VirtualCacheReadTokens < 0 || ledger.VirtualCacheWriteTokens < 0 ||
 				ledger.ProviderCacheReadTokens < 0 || ledger.ProviderCacheWriteTokens < 0 {
 				failed["cache_evidence_independent"] = true
 			}
-			if ledger.VirtualCacheStatus == "miss" {
+			cacheRequested, claudeAuxiliary := classifyCacheRequirements(evaluation.Requirements, summary.Client)
+			if cacheRequested && validCache && evaluation.GatewayOutcome == "succeeded" {
+				r.PrimaryRequests++
+				if !seenSessionCacheRequest && ledger.VirtualCacheStatus != "miss" {
+					failed["virtual_cache_cold_warm"] = true
+				}
+				seenSessionCacheRequest = true
+			} else if claudeAuxiliary && cacheEvidenceEmpty(ledger) {
+				r.AuxiliaryRequests++
+			} else {
+				failed["cache_evidence_independent"] = true
+			}
+			if validCache && ledger.VirtualCacheStatus == "miss" {
 				r.VirtualCacheMisses++
 			}
-			if ledger.VirtualCacheStatus == "hit" {
+			if validCache && ledger.VirtualCacheStatus == "hit" {
 				r.VirtualCacheHits++
 			}
-			if index == 0 && ledger.VirtualCacheStatus != "miss" {
-				failed["virtual_cache_cold_warm"] = true
-			}
 		case "not_requested":
+			r.PrimaryRequests++
 			if ledger.VirtualCacheStatus != "" || ledger.VirtualCacheReadTokens != 0 || ledger.VirtualCacheWriteTokens != 0 ||
 				ledger.ProviderCacheReadTokens != 0 || ledger.ProviderCacheWriteTokens != 0 {
 				failed["cache_evidence_independent"] = true
@@ -353,6 +382,11 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 			failed["cache_evidence_independent"] = true
 			failed["virtual_cache_cold_warm"] = true
 		}
+	}
+	if r.PrimaryRequests != expectedTurns || r.PrimaryRequests+r.AuxiliaryRequests != len(evaluations) ||
+		(summary.Client == "claude-code" && r.AuxiliaryRequests > 1) ||
+		(summary.Client != "claude-code" && r.AuxiliaryRequests != 0) {
+		failed["evaluation_count"] = true
 	}
 	if summary.CacheExpectation == "required" && len(evaluations) > 1 && r.VirtualCacheHits == 0 {
 		failed["virtual_cache_cold_warm"] = true
@@ -373,7 +407,7 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 	}
 	for _, evaluation := range evaluations {
 		rows := attemptsByRequest[evaluation.RequestID]
-		if !validSupplierAttempts(rows, evaluation.AttemptCount) {
+		if !validSupplierAttempts(rows, evaluation.AttemptCount, evaluation.GatewayOutcome) {
 			failed["supplier_attempts"] = true
 		}
 		if hasRetryAfterOutput(rows) {
@@ -398,6 +432,12 @@ func audit(ctx context.Context, mainDB, logDB *gorm.DB, summary clientSummary, p
 	}
 	for _, evaluation := range evaluations {
 		rows := consumeByRequest[evaluation.RequestID]
+		if evaluation.GatewayOutcome == "canceled" && !evaluation.OutputStarted {
+			if len(rows) != 0 {
+				failed["consume_logs"] = true
+			}
+			continue
+		}
 		if len(rows) != 1 || rows[0].ModelName != publicModel || rows[0].Quota < 0 || rows[0].PromptTokens < 0 || rows[0].CompletionTokens < 0 {
 			failed["consume_logs"] = true
 		}
@@ -447,7 +487,14 @@ func boolValue(value *bool) bool {
 }
 
 func validEvaluationAttempts(evaluation evaluationRow) bool {
-	if evaluation.AttemptCount <= 0 || evaluation.SuccessfulAttemptIndex == nil || *evaluation.SuccessfulAttemptIndex < 0 || *evaluation.SuccessfulAttemptIndex >= evaluation.AttemptCount {
+	if evaluation.AttemptCount <= 0 {
+		return false
+	}
+	if evaluation.GatewayOutcome == "succeeded" && (evaluation.SuccessfulAttemptIndex == nil ||
+		*evaluation.SuccessfulAttemptIndex < 0 || *evaluation.SuccessfulAttemptIndex >= evaluation.AttemptCount) {
+		return false
+	}
+	if evaluation.GatewayOutcome == "canceled" && evaluation.SuccessfulAttemptIndex != nil {
 		return false
 	}
 	var attempts []evaluationAttempt
@@ -455,35 +502,64 @@ func validEvaluationAttempts(evaluation evaluationRow) bool {
 		return false
 	}
 	seen := make(map[int]bool, len(attempts))
-	success := false
+	matchedTerminalOutcome := false
 	for _, attempt := range attempts {
 		if attempt.Index < 0 || attempt.Index >= evaluation.AttemptCount || seen[attempt.Index] {
 			return false
 		}
 		seen[attempt.Index] = true
-		if attempt.Index == *evaluation.SuccessfulAttemptIndex && attempt.Outcome == "success" {
-			success = true
+		if evaluation.GatewayOutcome == "succeeded" && attempt.Index == *evaluation.SuccessfulAttemptIndex && attempt.Outcome == "success" {
+			matchedTerminalOutcome = true
+		}
+		if evaluation.GatewayOutcome == "canceled" && attempt.Outcome == "canceled" {
+			matchedTerminalOutcome = true
 		}
 	}
-	return success
+	return matchedTerminalOutcome
 }
 
-func validSupplierAttempts(attempts []supplierAttempt, expected int) bool {
+func validSupplierAttempts(attempts []supplierAttempt, expected int, gatewayOutcome string) bool {
 	if expected <= 0 || len(attempts) != expected {
 		return false
 	}
 	seen := make(map[int]bool, len(attempts))
-	succeeded := false
+	matchedTerminalOutcome := false
 	for _, attempt := range attempts {
 		if attempt.AttemptIndex < 0 || attempt.AttemptIndex >= expected || seen[attempt.AttemptIndex] {
 			return false
 		}
 		seen[attempt.AttemptIndex] = true
-		if attempt.WasDispatched && attempt.Status == "succeeded" {
-			succeeded = true
+		if attempt.WasDispatched && gatewayOutcome == "succeeded" && attempt.Status == "succeeded" {
+			matchedTerminalOutcome = true
+		}
+		if attempt.WasDispatched && gatewayOutcome == "canceled" && attempt.Status == "canceled" {
+			matchedTerminalOutcome = true
 		}
 	}
-	return succeeded
+	return matchedTerminalOutcome
+}
+
+func cacheEvidenceEmpty(ledger billingRow) bool {
+	return strings.TrimSpace(ledger.CachePolicyRevision) == "" && strings.TrimSpace(ledger.TokenizerRevision) == "" &&
+		strings.TrimSpace(ledger.VirtualPrefixHash) == "" && ledger.VirtualCacheStatus == "" &&
+		ledger.VirtualCacheReadTokens == 0 && ledger.VirtualCacheWriteTokens == 0 &&
+		ledger.ProviderCacheReadTokens == 0 && ledger.ProviderCacheWriteTokens == 0
+}
+
+func classifyCacheRequirements(raw, client string) (cacheRequested, claudeAuxiliary bool) {
+	var requirements struct {
+		IngressProtocol string
+		CacheRead       bool
+		CacheWrite5m    bool
+		CacheWrite1h    bool
+		VirtualCache    bool
+	}
+	if common.UnmarshalJsonStr(raw, &requirements) != nil || !requirements.VirtualCache {
+		return false, false
+	}
+	cacheRequested = requirements.CacheRead || requirements.CacheWrite5m || requirements.CacheWrite1h
+	claudeAuxiliary = client == "claude-code" && requirements.IngressProtocol == "anthropic-messages" && !cacheRequested
+	return cacheRequested, claudeAuxiliary
 }
 
 func hasRetryAfterOutput(attempts []supplierAttempt) bool {

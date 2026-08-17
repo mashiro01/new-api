@@ -137,6 +137,8 @@ func FinishSupplierAttempt(c *gin.Context, info *relaycommon.RelayInfo, outcome 
 		status := model.SupplierAttemptStatusFailed
 		if outcome == relaycommon.RequestAttemptOutcomeSuccess {
 			status = model.SupplierAttemptStatusSucceeded
+		} else if outcome == relaycommon.RequestAttemptOutcomeCanceled {
+			status = model.SupplierAttemptStatusCanceled
 		} else if outcome == relaycommon.RequestAttemptOutcomeRouteIneligible {
 			status = model.SupplierAttemptStatusIneligible
 		}
@@ -170,6 +172,7 @@ func FinishSupplierAttempt(c *gin.Context, info *relaycommon.RelayInfo, outcome 
 		context.Background(),
 		model.AutoCandidateHealthLease{ChannelID: attempt.ChannelID, ProbeOwner: attempt.HealthProbeOwner},
 		outcome == relaycommon.RequestAttemptOutcomeSuccess,
+		outcome == relaycommon.RequestAttemptOutcomeCanceled,
 		outcome == relaycommon.RequestAttemptOutcomeTransportFailure,
 		errorCode,
 		common.AutoCandidateFailureThreshold,

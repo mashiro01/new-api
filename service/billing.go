@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -179,4 +180,38 @@ func SettleBillingWithConsumeLog(ctx *gin.Context, relayInfo *relaycommon.RelayI
 	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, params)
 	return nil
+}
+
+func SettleCanceledBillingAfterOutput(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) error {
+	if ctx == nil || relayInfo == nil {
+		return fmt.Errorf("billing cancellation context and relayInfo are required")
+	}
+	actualQuota := relayInfo.FinalPreConsumedQuota
+	if relayInfo.Billing != nil {
+		actualQuota = relayInfo.Billing.GetPreConsumedQuota()
+	}
+	promptTokens := 0
+	completionTokens := 0
+	if attempt := relayInfo.CurrentRequestAttempt(); attempt != nil {
+		promptTokens = attempt.PromptTokens
+		completionTokens = attempt.CompletionTokens
+	}
+	useTimeSeconds := 0
+	if !relayInfo.StartTime.IsZero() {
+		useTimeSeconds = int(time.Since(relayInfo.StartTime).Seconds())
+	}
+	channelID := 0
+	if relayInfo.ChannelMeta != nil {
+		channelID = relayInfo.ChannelId
+	}
+	if ctx.GetString(common.RequestIdKey) == "" {
+		ctx.Set(common.RequestIdKey, relayInfo.RequestId)
+	}
+	return SettleBillingWithConsumeLog(ctx, relayInfo, actualQuota, true, model.RecordConsumeLogParams{
+		ChannelId: channelID, PromptTokens: promptTokens, CompletionTokens: completionTokens,
+		ModelName: relayInfo.OriginModelName, TokenName: ctx.GetString("token_name"), Quota: actualQuota,
+		Content: "client canceled after output started", TokenId: relayInfo.TokenId,
+		UseTimeSeconds: useTimeSeconds, IsStream: relayInfo.IsStream,
+		Group: relayInfo.UsingGroup, Other: map[string]any{"request_outcome": "canceled_after_output"},
+	})
 }

@@ -92,6 +92,23 @@ func TestAutoCandidateRuntimeFinishIsIdempotent(t *testing.T) {
 	require.Equal(t, int64(1), snapshot.Samples)
 }
 
+func TestAutoCandidateRuntimeCancellationReleasesInFlightWithoutSampling(t *testing.T) {
+	resetAutoCandidateRuntimeStoreForTest(t)
+	started := time.Unix(1_700_000_000, 0)
+	info := &relaycommon.RelayInfo{}
+	info.BeginRequestAttempt(0)
+	info.SetCurrentRequestAttemptRoute("fast", 42, "model-a", 9, 2, "", "openai-responses", "", 0)
+	beginAutoCandidateRuntimeAttempt(info.CurrentRequestAttempt(), true, started)
+
+	finishAutoCandidateRuntimeAttempt(info, relaycommon.RequestAttemptOutcomeCanceled,
+		types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeClientCanceled, 499), started.Add(time.Second))
+
+	snapshot := autoCandidateRuntimeSnapshot(42, "model-a", 9, 2, "openai-responses", "", started.Add(time.Second))
+	assert.Zero(t, snapshot.InFlight)
+	assert.Zero(t, snapshot.Samples)
+	assert.Zero(t, snapshot.ProviderFailureRateBPS)
+}
+
 func TestAutoCandidateRuntimeSnapshotsUseDurableShortAndLongWindows(t *testing.T) {
 	resetAutoCandidateRuntimeStoreForTest(t)
 	db := setupAutoChannelTestDB(t)

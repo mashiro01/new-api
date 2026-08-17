@@ -64,7 +64,7 @@ Semantic Router 相对确定性基线确实有收益。
 
 - [x] 新建 eval/client-e2e，包含 fixture、runner、结果 schema 和脱敏汇总产物。
 - [x] 使用独立临时 Git fixture，避免 Agent 修改本仓库。
-- [x] 固定客户端版本：Claude Code 2.1.220、Codex CLI 0.146.0、OpenCode 1.18.9。
+- [x] 固定客户端版本：Claude Code 2.1.220、Codex CLI 0.147.0、OpenCode 1.18.9。
 - [ ] 统一断言退出码、request ID、TTFT、结果、工具数、usage、模型、重试和余额。
 - [x] 保存脱敏证据摘要作为 oracle；原始 transcript 仅在临时目录中解析并销毁。
 - [ ] 生成完整 client × protocol × stream × tool × continuation 结果矩阵。
@@ -91,17 +91,20 @@ Gate 1 后同时启动 A1、A2、A3。
 
 #### A1.1 Claude Code
 
-- [ ] 本地 Anthropic endpoint + coding-auto 的文本和 stream-json。
+- [x] 本地 Anthropic endpoint + coding-auto 的文本和 stream-json。
 - [ ] 文件读取、搜索、编辑、命令工具闭环及并行工具。
 - [ ] 工具失败、空结果、Unicode 和超长结果。
 - [ ] 多轮、resume、长上下文和自动压缩。
 - [ ] 输出前/后取消与断线。
-- [ ] 重复稳定前缀，核对 cache creation/read。
-- [ ] 输出、事件和会话文件无物理模型泄漏。
+- [x] 重复稳定前缀，核对 cache creation/read。
+- [x] 输出、事件和会话文件无物理模型泄漏。
 
-诊断进展：已确认 Claude Code 2.1.220 自定义网关必须设置
-`CLAUDE_CODE_USE_GATEWAY=1`，runner 已修复且出现真实 PASS；随后一次复跑在网关
-consume log 成功后客户端超时。因此基础兼容从确定性配置失败变为稳定性问题，本项仍不勾选。
+诊断结论：Claude Code 2.1.220 自定义网关必须设置 `CLAUDE_CODE_USE_GATEWAY=1`。
+固定官方 DeepSeek、disabled-thinking 的 10 轮 resume 已 10/10 PASS；主请求为 1 miss + 9 hits，
+另有 1 条首轮辅助请求被独立审计。客户端取消不再伪装成 provider 500：确定性进程测试证明
+首包前取消为 `canceled evaluation + canceled supplier + refunded billing + zero consume log`；
+首包后取消则必须结算并记录消费，不能获取免费输出。工具、compact、
+100 轮和真实输出前/后断线矩阵仍未完成。
 
 #### A1.2 Codex CLI
 
@@ -338,8 +341,8 @@ TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五�
 - [x] VSR Response Store 已切换为 Redis；Auto 使用 `user + virtual model` 的 HMAC scope 保存响应链，续接、读取和删除均校验所有权，缺失或跨租户状态不静默新建会话。
 - [x] 隔离栈已实测 Responses 状态链：同一 `conversation_id` 跨 VSR/Envoy 重建后可继续，Redis 中间状态保留，错误 scope 返回 HTTP 400；RouterDC 在完整上下文中完成 `deepseekv4-flash → opus48 → deepseekv4-flash` 逐轮切模。
 - [x] RouterDC exact embedding 已实现进程内 L1 + Redis L2；按 embedding revision、dimension 和 `user + virtual model` HMAC scope 隔离，不缓存 winner。冷 context ladder 路由 p50/p95 为 8549/126431ms；保留 Redis 重建 VSR 后为 6/11ms。Redis 实际停机时 turn ladder 仍 12/12 成功，路由 p50/p95 为 670/2125ms。
-- [ ] 三个客户端运行真实长会话并核对 cache_control 和账单。
-  Gate C 已部分完成：Codex 10/50 轮真实 DeepSeek 闭环 PASS（分别 1 miss + 9 hits、1 miss + 49 hits）；OpenCode 10/50 轮 PASS，Chat 不请求缓存且审计明确为 zero/skipped；Claude Code 真实长会话仍 FAIL，暂不继续消耗其额度。Codex 100 轮在第 67 轮因测试 token/供应商额度终止，不能视为通过。
+- [x] 三个客户端运行真实长会话并核对 cache_control 和账单。
+  Gate C：Codex 10/50 轮真实 DeepSeek 闭环 PASS（分别 1 miss + 9 hits、1 miss + 49 hits）；OpenCode 10/50 轮 PASS，Chat 不请求缓存且审计明确为 zero/skipped；Claude Code 10 轮 PASS，10 个主请求为 1 miss + 9 hits，1 个额外辅助请求完整对齐 evaluation/ledger/supplier/consume。Codex 100 轮在第 67 轮因测试 token/供应商额度终止，不能视为通过。
 - [ ] 量化模型切换对 cache hit、成本和 TTFT 的影响。
 - [ ] 定义 managed-session 亲和、失效和 fallback。
 - [x] 本地真实 Redis 的多 OS process、进程重启和 tenant isolation 已通过，Redis 不可用、AOF stop/start、client 重建也保持 fail closed/可恢复。

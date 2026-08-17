@@ -396,8 +396,9 @@ HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
 3. `supplier_request_attempts` 对 45/45 物理 attempt 提供 token usage，但本地 ledger 的 supplier cost
    仍全为 0 且 reconciliation 为 pending，因此供应商成本对账保持 `INCONCLUSIVE`。
 4. 三协议超限请求的 `error` 类 3/3 通过，均在入站验证层结束。
-5. 本轮早期 DeepSeek context 证据仅为约 4,112 tokens 的 `lower_bound`，后续已由校准 ladder
-   提升为 32,330；仍不能认证声明的 262,144 token window。
+5. 本轮早期 DeepSeek context 证据仅为约 4,112 tokens 的 `lower_bound`，后续 contract ladder
+   已真实探测到 262,144 tokens；该证据覆盖公开 256K contract，但仍是 `lower_bound`，不能替代
+   EvalScope readiness 对所有固定候选要求的 `claimed_window` 证据。
    当前模型能力也未声明 cache read/write，`context` 和 `cache` 类不得并入 core 通过率。
 6. `newapi-auto` EvalScope 离线 preparation 仍为 `reserved_blocked`，且确认未触发生成。缺少独立 holdout
    数据 revision、新 review、对应 route、所有固定候选的 fresh eligible profile 和 claimed-window capacity。
@@ -419,10 +420,10 @@ HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
 4. 15/15 请求均有唯一 request ID、唯一 consume log、Auto route、attempt chain 和非负 usage/quota；
    `retry_after_output` 全部为 0。supplier attempt usage 为 15/15，supplier cost 为 0/15，成本对账
    仍为 `INCONCLUSIVE`。
-5. 修正 nominal rung 与实际构造 token 数偏差后，官方端点形成 32,330 tokens 的真实
-   `lower_bound`（证据 revision `auto-candidate-context-capacity-v5-ladder-32768-calibrated`）；该下界
-   足以覆盖当前 OpenCode/Codex Gate B envelope，但不能据此认证声明的 262,144 token window。
-   官方 Anthropic 兼容端点尚未建立独立物理协议臂。
+5. 容量探针已改为按 Auto contract 生成倍增阶梯，并按供应商原生 usage 校准构造 token 数；
+   官方端点形成 262,144 tokens 的真实 `lower_bound`（证据 revision
+   `auto-candidate-context-capacity-v7-contract-ladder-native-calibration`），覆盖当前 256K 虚拟
+   contract。官方 Anthropic 兼容端点已由 Claude Code 真实长会话验证，但仍不是独立物理模型。
 6. OpenCode 1.18.9 与 Codex CLI 0.147.0 真实客户端 Gate B 已通过。Codex 固定 profile 显式关闭
    无法等价投影到 DeepSeek Chat 的 web search 与 multi-agent namespace，仅保留 function tools；
    Responses `developer` role 按目标 Chat 模型归一为 `system`。真实 Codex 工具循环连续 3 个请求
@@ -431,17 +432,18 @@ HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
    provider cache-read usage 分开记录。开启 durable billing ledger 后，5 个连续成功请求均产生唯一
    `settled` ledger，第 6 个请求在 transport 前因隔离 token 额度不足 fail closed；独立 final-only
    probe 同时得到 runner PASS 和单 request/attempt/ledger PASS。
+8. Claude Code 2.1.220 通过官方 DeepSeek Anthropic-compatible 路径完成 10/10 同会话 resume，
+   `max_tokens=32000` 未被截断；10 个主请求为 1 miss + 9 hits。首轮额外辅助请求单独审计，
+   client cancellation 已有真实 gateway 进程回归覆盖，不再污染 provider failure、健康度或计费。
 
 聚合证据见 `eval/client-e2e/core-fixed-deepseek-official-2026-08-17-summary.json`。
 
 仍需优先完成：
 
-1. Claude Code 的 disabled-thinking 可移植 profile，以及三个真实客户端真正保持同一会话的 10 轮
-   固定官方 DeepSeek 基线；现有 HTTP `-repetitions` 只代表独立请求，不能冒充长会话。
-2. compact + 模型切换 + provider 私有状态边界。
-3. 100 轮逐请求与会话累计计费对账。
-4. 目标生产 Redis failover 和多 gateway instance。
-5. DeepSeek 更大 context 的真实认证证据。
-6. 供应商 invoice reconciliation。
-7. 多用户、多客户端 10-200 并发阶梯与 24 小时 soak。
-8. 大样本 Agent EvalScope。
+1. Claude Code 工具矩阵、compact + 模型切换 + provider 私有状态边界。
+2. 100 轮逐请求与会话累计计费对账。
+3. 目标生产 Redis failover 和多 gateway instance。
+4. 所有 EvalScope 固定候选的 `claimed_window` context 证据。
+5. 供应商 invoice reconciliation。
+6. 多用户、多客户端 10-200 并发阶梯与 24 小时 soak。
+7. 大样本 Agent EvalScope。

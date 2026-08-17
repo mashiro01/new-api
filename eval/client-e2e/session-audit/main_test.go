@@ -40,6 +40,105 @@ func TestAuditAcceptsCompleteNativeSessionEvidence(t *testing.T) {
 	assert.Equal(t, "required", got.CacheExpectation)
 }
 
+func TestAuditAcceptsSingleClaudeAuxiliaryRequest(t *testing.T) {
+	tests := []struct {
+		name           string
+		gatewayOutcome string
+		billingStatus  string
+		supplierStatus string
+		wantConsumeLog bool
+		wantCanceled   int
+		outputStarted  bool
+	}{
+		{
+			name: "successful auxiliary request", gatewayOutcome: "succeeded", billingStatus: "settled",
+			supplierStatus: "succeeded", wantConsumeLog: true,
+		},
+		{
+			name: "client canceled auxiliary request", gatewayOutcome: "canceled", billingStatus: "refunded",
+			supplierStatus: "canceled", wantCanceled: 1,
+		},
+		{
+			name: "client canceled after auxiliary output", gatewayOutcome: "canceled", billingStatus: "settled",
+			supplierStatus: "canceled", wantConsumeLog: true, wantCanceled: 1, outputStarted: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			mainDB, logDB := newAuditFixture(t, 10)
+			appendClaudeAuxiliaryFixture(t, mainDB, logDB, 11, tt.gatewayOutcome, tt.billingStatus, tt.supplierStatus, tt.wantConsumeLog, tt.outputStarted)
+			summary := validClientSummary()
+			summary.Client = "claude-code"
+			summary.ClientVersion = "2.1.220"
+			summary.RequestedTurns = 10
+			summary.CompletedTurns = 10
+			summary.TurnsRequested = 0
+			summary.TurnsCompleted = 0
+			summary.SessionIDObservable = nil
+			summary.SessionContinuity = nil
+			summary.SameSession = boolPtr(true)
+
+			got, err := audit(context.Background(), mainDB, logDB, summary, testModel, testExperiment, 10)
+
+			require.NoError(t, err)
+			assert.Equal(t, "pass", got.Status)
+			assert.Empty(t, got.FailedChecks)
+			assert.Equal(t, 11, got.Evaluations)
+			assert.Equal(t, 10, got.PrimaryRequests)
+			assert.Equal(t, 1, got.AuxiliaryRequests)
+			assert.Equal(t, tt.wantCanceled, got.CanceledRequests)
+		})
+	}
+}
+
+func TestAuditRejectsMultipleClaudeAuxiliaryRequests(t *testing.T) {
+	t.Parallel()
+	mainDB, logDB := newAuditFixture(t, 10)
+	appendClaudeAuxiliaryFixture(t, mainDB, logDB, 11, "succeeded", "settled", "succeeded", true, false)
+	appendClaudeAuxiliaryFixture(t, mainDB, logDB, 12, "succeeded", "settled", "succeeded", true, false)
+	summary := validClientSummary()
+	summary.Client = "claude-code"
+	summary.ClientVersion = "2.1.220"
+	summary.RequestedTurns = 10
+	summary.CompletedTurns = 10
+	summary.TurnsRequested = 0
+	summary.TurnsCompleted = 0
+	summary.SessionIDObservable = nil
+	summary.SessionContinuity = nil
+	summary.SameSession = boolPtr(true)
+
+	got, err := audit(context.Background(), mainDB, logDB, summary, testModel, testExperiment, 10)
+
+	require.NoError(t, err)
+	assert.Equal(t, "fail", got.Status)
+	assert.Equal(t, 2, got.AuxiliaryRequests)
+	assert.Contains(t, got.FailedChecks, "evaluation_count")
+}
+
+func TestAuditRejectsRefundedClaudeCancellationAfterOutput(t *testing.T) {
+	t.Parallel()
+	mainDB, logDB := newAuditFixture(t, 10)
+	appendClaudeAuxiliaryFixture(t, mainDB, logDB, 11, "canceled", "refunded", "canceled", false, true)
+	summary := validClientSummary()
+	summary.Client = "claude-code"
+	summary.ClientVersion = "2.1.220"
+	summary.RequestedTurns = 10
+	summary.CompletedTurns = 10
+	summary.TurnsRequested = 0
+	summary.TurnsCompleted = 0
+	summary.SessionIDObservable = nil
+	summary.SessionContinuity = nil
+	summary.SameSession = boolPtr(true)
+
+	got, err := audit(context.Background(), mainDB, logDB, summary, testModel, testExperiment, 10)
+
+	require.NoError(t, err)
+	assert.Equal(t, "fail", got.Status)
+	assert.Contains(t, got.FailedChecks, "billing_exact_once")
+	assert.Contains(t, got.FailedChecks, "consume_logs")
+}
+
 func TestAuditMarksCacheNotRequestedWithoutClaimingColdWarmPass(t *testing.T) {
 	t.Parallel()
 	mainDB, logDB := newAuditFixture(t, 10)
@@ -254,7 +353,7 @@ func openFixtureDatabases(t *testing.T, mainPath, logPath string) (*gorm.DB, *go
 		closeDBIfOpen(t, logDB)
 	})
 	statements := []string{
-		`CREATE TABLE auto_route_evaluations (id INTEGER PRIMARY KEY, request_id TEXT, experiment_id TEXT, virtual_model TEXT, attempt_count INTEGER, attempts TEXT, gateway_outcome TEXT, successful_attempt_index INTEGER, retry_after_output INTEGER, created_at INTEGER)`,
+		`CREATE TABLE auto_route_evaluations (id INTEGER PRIMARY KEY, request_id TEXT, experiment_id TEXT, virtual_model TEXT, attempt_count INTEGER, attempts TEXT, gateway_outcome TEXT, successful_attempt_index INTEGER, output_started INTEGER, retry_after_output INTEGER, requirements TEXT, created_at INTEGER)`,
 		`CREATE TABLE billing_ledgers (request_id TEXT, initial_reserved INTEGER, funding_reserved INTEGER, token_reserved INTEGER, actual_quota INTEGER, status TEXT, cache_policy_revision TEXT, tokenizer_revision TEXT, virtual_prefix_hash TEXT, virtual_cache_status TEXT, virtual_cache_read_tokens INTEGER, virtual_cache_write_tokens INTEGER, provider_cache_read_tokens INTEGER, provider_cache_write_tokens INTEGER)`,
 		`CREATE TABLE supplier_request_attempts (request_id TEXT, attempt_index INTEGER, status TEXT, was_dispatched INTEGER, output_started INTEGER)`,
 	}
@@ -272,8 +371,9 @@ func populateFixture(t *testing.T, mainDB, logDB *gorm.DB, turns int) {
 		attempts, err := common.Marshal([]evaluationAttempt{{Index: 0, Outcome: "success"}})
 		require.NoError(t, err)
 		require.NoError(t, mainDB.Exec(`INSERT INTO auto_route_evaluations
-			(id, request_id, experiment_id, virtual_model, attempt_count, attempts, gateway_outcome, successful_attempt_index, retry_after_output, created_at)
-			VALUES (?, ?, ?, ?, 1, ?, 'succeeded', 0, 0, ?)`, index+1, requestID, testExperiment, testModel, string(attempts), index+1).Error)
+				(id, request_id, experiment_id, virtual_model, attempt_count, attempts, gateway_outcome, successful_attempt_index, output_started, retry_after_output, requirements, created_at)
+				VALUES (?, ?, ?, ?, 1, ?, 'succeeded', 0, 1, 0, ?, ?)`, index+1, requestID, testExperiment, testModel, string(attempts),
+			`{"IngressProtocol":"openai-responses","CacheRead":true,"CacheWrite5m":true,"VirtualCache":true}`, index+1).Error)
 		cacheStatus := "hit"
 		cacheRead := 100
 		cacheWrite := 10
@@ -287,6 +387,34 @@ func populateFixture(t *testing.T, mainDB, logDB *gorm.DB, turns int) {
 			VALUES (?, 20, 20, 20, 15, 'settled', 'policy-v1', 'tokenizer-v1', ?, ?, ?, ?, 0, 0)`, requestID, fmt.Sprintf("private-prefix-%02d", index), cacheStatus, cacheRead, cacheWrite).Error)
 		require.NoError(t, mainDB.Exec(`INSERT INTO supplier_request_attempts (request_id, attempt_index, status, was_dispatched, output_started) VALUES (?, 0, 'succeeded', 1, 1)`, requestID).Error)
 		require.NoError(t, logDB.Exec(`INSERT INTO logs (request_id, type, model_name, quota, prompt_tokens, completion_tokens, content, channel_id) VALUES (?, 2, ?, 15, 100, 10, 'sensitive prompt', 99)`, requestID, testModel).Error)
+	}
+}
+
+func appendClaudeAuxiliaryFixture(t *testing.T, mainDB, logDB *gorm.DB, index int, gatewayOutcome, billingStatus, supplierStatus string, consumeLog, outputStarted bool) {
+	t.Helper()
+	requestID := fmt.Sprintf("sensitive-request-auxiliary-%02d", index)
+	attemptOutcome := "success"
+	var successfulAttemptIndex any = 0
+	if gatewayOutcome == "canceled" {
+		attemptOutcome = "canceled"
+		successfulAttemptIndex = nil
+	}
+	attempts, err := common.Marshal([]evaluationAttempt{{Index: 0, Outcome: attemptOutcome, OutputStarted: outputStarted}})
+	require.NoError(t, err)
+	require.NoError(t, mainDB.Exec(`INSERT INTO auto_route_evaluations
+			(id, request_id, experiment_id, virtual_model, attempt_count, attempts, gateway_outcome, successful_attempt_index, output_started, retry_after_output, requirements, created_at)
+			VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?)`, index, requestID, testExperiment, testModel, string(attempts), gatewayOutcome,
+		successfulAttemptIndex, outputStarted, `{"IngressProtocol":"anthropic-messages","VirtualCache":true}`, index).Error)
+	actualQuota := 0
+	if outputStarted {
+		actualQuota = 20
+	}
+	require.NoError(t, mainDB.Exec(`INSERT INTO billing_ledgers
+		(request_id, initial_reserved, funding_reserved, token_reserved, actual_quota, status, cache_policy_revision, tokenizer_revision, virtual_prefix_hash, virtual_cache_status, virtual_cache_read_tokens, virtual_cache_write_tokens, provider_cache_read_tokens, provider_cache_write_tokens)
+		VALUES (?, 20, 20, 20, ?, ?, '', '', '', '', 0, 0, 0, 0)`, requestID, actualQuota, billingStatus).Error)
+	require.NoError(t, mainDB.Exec(`INSERT INTO supplier_request_attempts (request_id, attempt_index, status, was_dispatched, output_started) VALUES (?, 0, ?, 1, ?)`, requestID, supplierStatus, outputStarted).Error)
+	if consumeLog {
+		require.NoError(t, logDB.Exec(`INSERT INTO logs (request_id, type, model_name, quota, prompt_tokens, completion_tokens, content, channel_id) VALUES (?, 2, ?, ?, 0, 0, '', 99)`, requestID, testModel, actualQuota).Error)
 	}
 }
 

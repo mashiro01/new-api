@@ -50,6 +50,7 @@ type ErrorCode string
 
 const (
 	ErrorCodeInvalidRequest         ErrorCode = "invalid_request"
+	ErrorCodeClientCanceled         ErrorCode = "client_canceled"
 	ErrorCodeNoCompatibleChannel    ErrorCode = "no_compatible_channel"
 	ErrorCodeAutoRouterUnavailable  ErrorCode = "auto_router_unavailable"
 	ErrorCodeSensitiveWordsDetected ErrorCode = "sensitive_words_detected"

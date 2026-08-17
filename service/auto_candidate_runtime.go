@@ -162,6 +162,9 @@ func finishAutoCandidateRuntimeAttempt(info *relaycommon.RelayInfo, outcome rela
 		entry.inFlight--
 	}
 	entry.lastUpdate = now
+	if outcome == relaycommon.RequestAttemptOutcomeCanceled {
+		return
+	}
 
 	window := now.UnixNano() / int64(autoCandidateRuntimeBucketDuration)
 	index := int(window % autoCandidateRuntimeBucketCount)

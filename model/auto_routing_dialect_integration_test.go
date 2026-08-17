@@ -100,7 +100,7 @@ func TestAutoRoutingLedgerDialectContract(t *testing.T) {
 
 			lease, err := BeginAutoCandidateHealthAttempt(context.Background(), 7, "dialect-health:0", 30)
 			require.NoError(t, err)
-			require.NoError(t, FinishAutoCandidateHealthAttempt(context.Background(), lease, false, true, "upstream_error", 1, 30))
+			require.NoError(t, FinishAutoCandidateHealthAttempt(context.Background(), lease, false, false, true, "upstream_error", 1, 30))
 			_, err = BeginAutoCandidateHealthAttempt(context.Background(), 7, "dialect-health:1", 30)
 			assert.ErrorIs(t, err, ErrAutoCandidateCircuitOpen)
 		})

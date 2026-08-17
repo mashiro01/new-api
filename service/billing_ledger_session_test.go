@@ -71,6 +71,38 @@ func TestBillingLedgerOrdinaryRelayFailureRefundsOnce(t *testing.T) {
 	assertBillingLedgerStatus(t, info.RequestId, model.BillingLedgerStatusRefunded, 100, 0)
 }
 
+func TestCanceledAfterOutputSettlesReservationAndWritesConsumeLog(t *testing.T) {
+	enableBillingLedgerForTest(t)
+	ctx, info := setupWalletBillingFixture(t, 847, 947, "ledger-canceled-after-output", 1_000)
+	require.NoError(t, model.DB.AutoMigrate(&model.BillingLogOutbox{}))
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	info.ForcePreConsume = false
+	info.RelayFormat = types.RelayFormatClaude
+	info.OriginModelName = "newapi-auto"
+	info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: 17}
+	info.UsingGroup = "default"
+	info.IsStream = true
+	info.BeginRequestAttempt(0)
+	attempt := info.CurrentRequestAttempt()
+	attempt.PromptTokens = 80
+	attempt.CompletionTokens = 20
+	attempt.OutputStarted = true
+
+	require.Nil(t, PreConsumeBilling(ctx, 100, info))
+	require.NoError(t, MarkBillingDispatched(info))
+	require.NoError(t, SettleCanceledBillingAfterOutput(ctx, info))
+	info.Billing.Refund(ctx)
+
+	assertWalletAndTokenQuota(t, info, 900, 900, 100)
+	assertBillingLedgerStatus(t, info.RequestId, model.BillingLedgerStatusSettled, 100, 100)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", info.RequestId, 2).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, 100, logs[0].Quota)
+	assert.Equal(t, 80, logs[0].PromptTokens)
+	assert.Equal(t, 20, logs[0].CompletionTokens)
+}
+
 func TestBillingLedgerOrdinaryRelayRetryLifecycle(t *testing.T) {
 	enableBillingLedgerForTest(t)
 	ctx, info := setupWalletBillingFixture(t, 846, 946, "ledger-retry", 1_000)

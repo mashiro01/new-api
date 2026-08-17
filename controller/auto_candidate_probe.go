@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/routeplan"
 )
+
+const autoCandidateContextProbeMaxPromptBytes = 16 << 20
 
 const (
 	maxAutoCandidateProbeCases              = 10
@@ -319,18 +322,23 @@ func newAutoCandidateContextCapacityProbe(
 	modelName string,
 	targetProtocol string,
 	probeTargetTokens int64,
+	promptTargetTokens int64,
 	maxOutputTokens int64,
 ) (autoCandidateProbeSpec, error) {
-	if probeTargetTokens <= 0 || probeTargetTokens > 32_768 {
+	if probeTargetTokens <= 0 || probeTargetTokens > math.MaxInt64/4 ||
+		promptTargetTokens < probeTargetTokens || promptTargetTokens > probeTargetTokens*4 {
 		return autoCandidateProbeSpec{}, errors.New("auto candidate context capacity probe target is out of bounds")
 	}
 	requestedOutputTokens := min(maxOutputTokens, int64(16))
-	if requestedOutputTokens <= 0 || requestedOutputTokens >= probeTargetTokens {
+	if requestedOutputTokens <= 0 || requestedOutputTokens >= probeTargetTokens || requestedOutputTokens >= promptTargetTokens {
 		return autoCandidateProbeSpec{}, errors.New("auto candidate context capacity output budget is out of bounds")
 	}
-	targetInputTokens := probeTargetTokens - requestedOutputTokens
+	targetInputTokens := promptTargetTokens - requestedOutputTokens
 	if targetInputTokens <= 0 {
 		return autoCandidateProbeSpec{}, fmt.Errorf("auto candidate context window is too small for a bounded capacity probe")
+	}
+	if targetInputTokens > autoCandidateContextProbeMaxPromptBytes/3 {
+		return autoCandidateProbeSpec{}, errors.New("auto candidate context capacity probe prompt exceeds the allocation limit")
 	}
 	unitCount := int(targetInputTokens)
 	prompt := strings.Repeat("x ", unitCount)

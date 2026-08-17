@@ -119,6 +119,34 @@ func TestRecordAutoRouteEvaluationPersistsPlanningFailure(t *testing.T) {
 	assert.Equal(t, 503, stored.HttpStatus)
 }
 
+func TestRecordAutoRouteEvaluationClassifiesClientCancellation(t *testing.T) {
+	db := setupAutoChannelTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.AutoRouteEvaluation{}))
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+	common.SetContextKey(ctx, constant.ContextKeyAutoRoutePlan, routeplan.AuditRecord{Plan: routeplan.Plan{
+		VirtualModel: "coding-auto", Planner: routeplan.DeterministicPlannerVersion,
+		Selected: routeplan.Target{CandidateID: "primary"},
+	}})
+	info := &relaycommon.RelayInfo{
+		RequestId: "evaluation-client-canceled", RelayFormat: relaytypes.RelayFormatClaude, StartTime: time.Now(),
+		RequestAttempts: []relaycommon.RequestAttempt{{
+			AttemptIndex: 0, CandidateID: "primary", Outcome: relaycommon.RequestAttemptOutcomeCanceled, TransportCalls: 1,
+		}},
+	}
+	relayErr := relaytypes.NewErrorWithStatusCode(context.Canceled, relaytypes.ErrorCodeClientCanceled, 499)
+
+	require.NoError(t, RecordAutoRouteEvaluation(ctx, info, relayErr))
+
+	var stored model.AutoRouteEvaluation
+	require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&stored).Error)
+	assert.Equal(t, "canceled", stored.GatewayOutcome)
+	assert.Equal(t, string(relaytypes.ErrorCodeClientCanceled), stored.ErrorCode)
+	assert.Equal(t, 499, stored.HttpStatus)
+	assert.Empty(t, stored.ActualCandidate)
+	assert.Nil(t, stored.SuccessfulAttemptIndex)
+}
+
 func TestRecordAutoRouteEvaluationCollectsConcurrentSemanticShadow(t *testing.T) {
 	db := setupAutoChannelTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.AutoRouteEvaluation{}))

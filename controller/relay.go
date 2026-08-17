@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -94,6 +95,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			if newAPIError.GetErrorCode() == types.ErrorCodeClientCanceled {
+				logger.LogInfo(c, "relay canceled by client")
+				return
+			}
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			switch relayFormat {
@@ -316,6 +321,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		default:
 			newAPIError = relayHandler(c, relayInfo)
 		}
+		newAPIError = normalizeRelayCancellation(c, newAPIError)
 		if newAPIError == nil {
 			if c.Writer.Written() {
 				relayInfo.MarkCurrentRequestAttemptOutputStarted()
@@ -335,6 +341,28 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			relayInfo.LastError = nil
 			return
+		}
+		if newAPIError.GetErrorCode() == types.ErrorCodeClientCanceled {
+			outputStarted := c.Writer.Written()
+			if outputStarted {
+				relayInfo.MarkCurrentRequestAttemptOutputStarted()
+				if billingErr := service.SettleCanceledBillingAfterOutput(c, relayInfo); billingErr != nil {
+					logger.LogError(c, "settle canceled request after output: "+billingErr.Error())
+				}
+			} else if billingErr := service.MarkBillingFailed(relayInfo); billingErr != nil {
+				newAPIError = types.NewError(billingErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+				if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, newAPIError); attemptErr != nil {
+					logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+				}
+				relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 1)
+				break
+			}
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeCanceled, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish canceled supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeCanceled, relaycommon.RequestFailureScopeNone, 1)
+			relayInfo.LastError = newAPIError
+			break
 		}
 		if billingErr := service.MarkBillingFailed(relayInfo); billingErr != nil {
 			newAPIError = types.NewError(billingErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
@@ -408,10 +436,27 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if !errorLogRecorded {
 			recordRelayErrorLog(c, relayInfo, newAPIError)
 		}
-		gopool.Go(func() {
-			perfmetrics.RecordRelaySample(relayInfo, false, 0)
-		})
+		if newAPIError.GetErrorCode() != types.ErrorCodeClientCanceled {
+			gopool.Go(func() {
+				perfmetrics.RecordRelaySample(relayInfo, false, 0)
+			})
+		}
 	}
+}
+
+const statusClientClosedRequest = 499
+
+func normalizeRelayCancellation(c *gin.Context, relayErr *types.NewAPIError) *types.NewAPIError {
+	if relayErr == nil || c == nil || c.Request == nil || !errors.Is(c.Request.Context().Err(), context.Canceled) {
+		return relayErr
+	}
+	return types.NewErrorWithStatusCode(
+		c.Request.Context().Err(),
+		types.ErrorCodeClientCanceled,
+		statusClientClosedRequest,
+		types.ErrOptionWithSkipRetry(),
+		types.ErrOptionWithNoRecordErrorLog(),
+	)
 }
 
 func autoRouteExhaustionError(c *gin.Context, info *relaycommon.RelayInfo, relayErr *types.NewAPIError) *types.NewAPIError {

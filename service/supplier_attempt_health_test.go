@@ -53,6 +53,27 @@ func TestSupplierAttemptDrivesAutoCandidateCircuit(t *testing.T) {
 	assert.False(t, stored.WasDispatched)
 }
 
+func TestCanceledSupplierAttemptHasNeutralTerminalStatus(t *testing.T) {
+	db := setupAutoChannelTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.SupplierRequestAttempt{}))
+	previousLedgerEnabled := common.AutoSupplierAttemptLedgerEnabled
+	common.AutoSupplierAttemptLedgerEnabled = true
+	t.Cleanup(func() { common.AutoSupplierAttemptLedgerEnabled = previousLedgerEnabled })
+
+	info := autoSupplierAttemptInfo("client-canceled", 41)
+	require.NoError(t, StartSupplierAttempt(info))
+	require.NoError(t, MarkSupplierAttemptDispatched(info))
+	relayErr := relaytypes.NewErrorWithStatusCode(context.Canceled, relaytypes.ErrorCodeClientCanceled, 499)
+	require.NoError(t, FinishSupplierAttempt(nil, info, relaycommon.RequestAttemptOutcomeCanceled, relayErr))
+
+	var stored model.SupplierRequestAttempt
+	require.NoError(t, db.Where("request_id = ?", info.RequestId).First(&stored).Error)
+	assert.Equal(t, model.SupplierAttemptStatusCanceled, stored.Status)
+	assert.True(t, stored.WasDispatched)
+	assert.Equal(t, string(relaytypes.ErrorCodeClientCanceled), stored.ErrorCode)
+	assert.Equal(t, 499, stored.HttpStatus)
+}
+
 func autoSupplierAttemptInfo(requestID string, channelID int) *relaycommon.RelayInfo {
 	info := &relaycommon.RelayInfo{RequestId: requestID, RelayFormat: relaytypes.RelayFormatOpenAIResponses}
 	info.BeginRequestAttempt(0)

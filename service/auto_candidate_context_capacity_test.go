@@ -17,24 +17,28 @@ import (
 func TestAutoCandidateContextCapacityProbeTargets(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name    string
-		claimed int64
-		want    []int64
+		name     string
+		claimed  int64
+		required int64
+		want     []int64
 	}{
-		{name: "below first rung", claimed: 3_000, want: []int64{3_000}},
-		{name: "exact claim after first rung", claimed: 6_000, want: []int64{4_096, 6_000}},
-		{name: "full bounded ladder", claimed: 32_768, want: []int64{4_096, 8_192, 16_384, 32_768}},
-		{name: "large claim stays partial", claimed: 100_000, want: []int64{4_096, 8_192, 16_384, 32_768}},
+		{name: "below first rung", claimed: 3_000, required: 3_000, want: []int64{3_000}},
+		{name: "exact contract after first rung", claimed: 100_000, required: 6_000, want: []int64{4_096, 6_000}},
+		{name: "32k contract", claimed: 100_000, required: 32_768, want: []int64{4_096, 8_192, 16_384, 32_768}},
+		{name: "256k contract", claimed: 1_000_000, required: 262_144, want: []int64{4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144}},
+		{name: "non power of two contract", claimed: 1_000_000, required: 100_000, want: []int64{4_096, 8_192, 16_384, 32_768, 65_536, 100_000}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := AutoCandidateContextCapacityProbeTargets(test.claimed)
+			got, err := AutoCandidateContextCapacityProbeTargets(test.claimed, test.required)
 			require.NoError(t, err)
 			assert.Equal(t, test.want, got)
 		})
 	}
-	_, err := AutoCandidateContextCapacityProbeTargets(0)
+	_, err := AutoCandidateContextCapacityProbeTargets(0, 1)
+	assert.Error(t, err)
+	_, err = AutoCandidateContextCapacityProbeTargets(100, 101)
 	assert.Error(t, err)
 }
 

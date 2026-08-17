@@ -91,6 +91,8 @@ func RecordAutoRouteEvaluation(c *gin.Context, info *relaycommon.RelayInfo, rela
 			evaluation.ActualCandidate = attempt.CandidateID
 			index := attempt.AttemptIndex
 			evaluation.SuccessfulAttemptIndex = &index
+		} else if attempt.Outcome == relaycommon.RequestAttemptOutcomeCanceled {
+			evaluation.GatewayOutcome = "canceled"
 		}
 	}
 	if relayErr != nil {
