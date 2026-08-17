@@ -467,7 +467,10 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 							"-repetitions", fmt.Sprint(requestsPerRung), "-out", resultsPath,
 						)
 						run.Env = append(os.Environ(), "NEW_API_E2E_TOKENS="+strings.Join(tokens, ","))
-						output, resources, err := runGatewayCommandWithResourceSampling(t.Context(), gateway.Process.Pid, run)
+						poolSampler := func(ctx context.Context) (gatewayDependencyPoolSnapshot, error) {
+							return readGatewayDependencyPoolStats(ctx, client, gatewayURL, "gateway-performance-root-token")
+						}
+						output, resources, err := runGatewayCommandWithResourceSampling(t.Context(), gateway.Process.Pid, run, poolSampler)
 						require.NoError(t, err, string(output))
 						report := exec.CommandContext(t.Context(), loadReportBinary,
 							"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
@@ -543,17 +546,37 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 							assert.EqualValues(t, expectedByUser[userID], int64(beforeQuota-user.Quota))
 						}
 						var recovered gatewayProcessResourceSnapshot
+						var recoveredPools gatewayDependencyPoolSnapshot
 						require.Eventually(t, func() bool {
 							var sampleErr error
 							recovered, sampleErr = readGatewayProcessResources(gateway.Process.Pid)
+							if sampleErr != nil {
+								return false
+							}
+							recoveredPools, sampleErr = poolSampler(t.Context())
 							return sampleErr == nil && recovered.FDs <= resources.Baseline.FDs+int32(concurrency) &&
 								recovered.TCPConnections <= resources.Baseline.TCPConnections+concurrency
 						}, 5*time.Second, 25*time.Millisecond)
+						require.NotNil(t, resources.PoolBaseline.Database)
+						require.NotNil(t, recoveredPools.Database)
+						assert.Zero(t, recoveredPools.Database.InUse)
+						assert.Equal(t, resources.PoolBaseline.Database.WaitCount, recoveredPools.Database.WaitCount)
+						assert.Equal(t, resources.PoolBaseline.Database.WaitDurationMS, recoveredPools.Database.WaitDurationMS)
+						require.NotNil(t, resources.PoolBaseline.VirtualCacheRedis)
+						require.NotNil(t, recoveredPools.VirtualCacheRedis)
+						assert.Equal(t, resources.PoolBaseline.VirtualCacheRedis.Timeouts, recoveredPools.VirtualCacheRedis.Timeouts)
 						t.Logf("gateway resources %s c%d: elapsed=%s throughput=%.2f req/s cpu_peak=%.2f%% rss_baseline=%d rss_peak=%d rss_post=%d fd=%d/%d/%d fd_estimated=%t tcp=%d/%d/%d samples=%d",
 							workload.name, concurrency, resources.Elapsed, float64(requestsPerRung)/resources.Elapsed.Seconds(), resources.Peak.CPUPercent,
 							resources.Baseline.RSSBytes, resources.Peak.RSSBytes, recovered.RSSBytes,
 							resources.Baseline.FDs, resources.Peak.FDs, recovered.FDs, resources.Baseline.FDsEstimated,
 							resources.Baseline.TCPConnections, resources.Peak.TCPConnections, recovered.TCPConnections, resources.Samples)
+						t.Logf("gateway pools %s c%d: db_in_use=%d/%d/%d db_wait_count=%d/%d db_wait_ms=%d/%d virtual_redis_connections=%d/%d/%d virtual_redis_timeouts=%d/%d",
+							workload.name, concurrency,
+							resources.PoolBaseline.Database.InUse, resources.PoolPeak.Database.InUse, recoveredPools.Database.InUse,
+							resources.PoolBaseline.Database.WaitCount, recoveredPools.Database.WaitCount,
+							resources.PoolBaseline.Database.WaitDurationMS, recoveredPools.Database.WaitDurationMS,
+							resources.PoolBaseline.VirtualCacheRedis.TotalConnections, resources.PoolPeak.VirtualCacheRedis.TotalConnections, recoveredPools.VirtualCacheRedis.TotalConnections,
+							resources.PoolBaseline.VirtualCacheRedis.Timeouts, recoveredPools.VirtualCacheRedis.Timeouts)
 					})
 				}
 			})
@@ -933,7 +956,8 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 		}
 	})
 
-	user := model.User{Username: "gateway-matrix", Password: "unused-password", DisplayName: "gateway-matrix", Status: common.UserStatusEnabled, Group: "default", AffCode: "gateway-matrix", Quota: 1_000_000_000}
+	rootAccessToken := "gateway-performance-root-token"
+	user := model.User{Username: "gateway-matrix", Password: "unused-password", DisplayName: "gateway-matrix", Status: common.UserStatusEnabled, Role: common.RoleRootUser, Group: "default", AffCode: "gateway-matrix", Quota: 1_000_000_000, AccessToken: &rootAccessToken}
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "gatewaymatrixtoken", Name: "gateway-matrix", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1_000_000_000, Group: "default"}
 	require.NoError(t, db.Create(&token).Error)
@@ -1199,16 +1223,112 @@ type gatewayProcessResourceSnapshot struct {
 }
 
 type gatewayProcessResourceSummary struct {
-	Baseline gatewayProcessResourceSnapshot
-	Peak     gatewayProcessResourceSnapshot
-	Elapsed  time.Duration
-	Samples  int
+	Baseline     gatewayProcessResourceSnapshot
+	Peak         gatewayProcessResourceSnapshot
+	PoolBaseline gatewayDependencyPoolSnapshot
+	PoolPeak     gatewayDependencyPoolSnapshot
+	Elapsed      time.Duration
+	Samples      int
 }
 
 type gatewayProcessSamplingResult struct {
-	peak    gatewayProcessResourceSnapshot
-	samples int
-	err     error
+	peak     gatewayProcessResourceSnapshot
+	poolPeak gatewayDependencyPoolSnapshot
+	samples  int
+	err      error
+}
+
+type gatewayDatabasePoolSnapshot struct {
+	InUse          int   `json:"in_use"`
+	WaitCount      int64 `json:"wait_count"`
+	WaitDurationMS int64 `json:"wait_duration_ms"`
+}
+
+type gatewayRedisPoolSnapshot struct {
+	Timeouts         uint32 `json:"timeouts"`
+	TotalConnections uint32 `json:"total_connections"`
+}
+
+type gatewayDependencyPoolSnapshot struct {
+	Database          *gatewayDatabasePoolSnapshot `json:"database_pool_stats"`
+	Redis             *gatewayRedisPoolSnapshot    `json:"redis_pool_stats"`
+	VirtualCacheRedis *gatewayRedisPoolSnapshot    `json:"virtual_cache_pool_stats"`
+}
+
+func readGatewayDependencyPoolStats(ctx context.Context, client *http.Client, baseURL, accessToken string) (gatewayDependencyPoolSnapshot, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/performance/stats", nil)
+	if err != nil {
+		return gatewayDependencyPoolSnapshot{}, err
+	}
+	request.Header.Set("Authorization", "Bearer "+accessToken)
+	response, err := client.Do(request)
+	if err != nil {
+		return gatewayDependencyPoolSnapshot{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		return gatewayDependencyPoolSnapshot{}, fmt.Errorf("read dependency pools: status %d: %s", response.StatusCode, body)
+	}
+	var payload struct {
+		Success bool                          `json:"success"`
+		Data    gatewayDependencyPoolSnapshot `json:"data"`
+	}
+	if err := common.DecodeJson(response.Body, &payload); err != nil {
+		return gatewayDependencyPoolSnapshot{}, fmt.Errorf("decode dependency pools: %w", err)
+	}
+	if !payload.Success {
+		return gatewayDependencyPoolSnapshot{}, errors.New("dependency pool endpoint reported failure")
+	}
+	return payload.Data, nil
+}
+
+func cloneGatewayDependencyPoolSnapshot(stats gatewayDependencyPoolSnapshot) gatewayDependencyPoolSnapshot {
+	clone := gatewayDependencyPoolSnapshot{}
+	if stats.Database != nil {
+		value := *stats.Database
+		clone.Database = &value
+	}
+	if stats.Redis != nil {
+		value := *stats.Redis
+		clone.Redis = &value
+	}
+	if stats.VirtualCacheRedis != nil {
+		value := *stats.VirtualCacheRedis
+		clone.VirtualCacheRedis = &value
+	}
+	return clone
+}
+
+func mergeGatewayDependencyPoolPeak(peak *gatewayDependencyPoolSnapshot, sample gatewayDependencyPoolSnapshot) {
+	if sample.Database != nil {
+		if peak.Database == nil {
+			value := *sample.Database
+			peak.Database = &value
+		} else {
+			peak.Database.InUse = max(peak.Database.InUse, sample.Database.InUse)
+			peak.Database.WaitCount = max(peak.Database.WaitCount, sample.Database.WaitCount)
+			peak.Database.WaitDurationMS = max(peak.Database.WaitDurationMS, sample.Database.WaitDurationMS)
+		}
+	}
+	if sample.Redis != nil {
+		if peak.Redis == nil {
+			value := *sample.Redis
+			peak.Redis = &value
+		} else {
+			peak.Redis.Timeouts = max(peak.Redis.Timeouts, sample.Redis.Timeouts)
+			peak.Redis.TotalConnections = max(peak.Redis.TotalConnections, sample.Redis.TotalConnections)
+		}
+	}
+	if sample.VirtualCacheRedis != nil {
+		if peak.VirtualCacheRedis == nil {
+			value := *sample.VirtualCacheRedis
+			peak.VirtualCacheRedis = &value
+		} else {
+			peak.VirtualCacheRedis.Timeouts = max(peak.VirtualCacheRedis.Timeouts, sample.VirtualCacheRedis.Timeouts)
+			peak.VirtualCacheRedis.TotalConnections = max(peak.VirtualCacheRedis.TotalConnections, sample.VirtualCacheRedis.TotalConnections)
+		}
+	}
 }
 
 func readGatewayProcessResources(pid int) (gatewayProcessResourceSnapshot, error) {
@@ -1264,8 +1384,12 @@ func gatewayLsofCounts(pid int) (int32, int, error) {
 	return int32(len(lines) - 1), tcpConnections, nil
 }
 
-func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command *exec.Cmd) ([]byte, gatewayProcessResourceSummary, error) {
+func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command *exec.Cmd, samplePools func(context.Context) (gatewayDependencyPoolSnapshot, error)) ([]byte, gatewayProcessResourceSummary, error) {
 	baseline, err := readGatewayProcessResources(pid)
+	if err != nil {
+		return nil, gatewayProcessResourceSummary{}, err
+	}
+	poolBaseline, err := samplePools(ctx)
 	if err != nil {
 		return nil, gatewayProcessResourceSummary{}, err
 	}
@@ -1275,16 +1399,22 @@ func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		peak := baseline
+		poolPeak := cloneGatewayDependencyPoolSnapshot(poolBaseline)
 		samples := 1
 		for {
 			select {
 			case <-sampleContext.Done():
-				result <- gatewayProcessSamplingResult{peak: peak, samples: samples}
+				result <- gatewayProcessSamplingResult{peak: peak, poolPeak: poolPeak, samples: samples}
 				return
 			case <-ticker.C:
 				sample, sampleErr := readGatewayProcessResources(pid)
 				if sampleErr != nil {
-					result <- gatewayProcessSamplingResult{peak: peak, samples: samples, err: sampleErr}
+					result <- gatewayProcessSamplingResult{peak: peak, poolPeak: poolPeak, samples: samples, err: sampleErr}
+					return
+				}
+				poolSample, sampleErr := samplePools(ctx)
+				if sampleErr != nil {
+					result <- gatewayProcessSamplingResult{peak: peak, poolPeak: poolPeak, samples: samples, err: sampleErr}
 					return
 				}
 				samples++
@@ -1292,6 +1422,7 @@ func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command
 				peak.RSSBytes = max(peak.RSSBytes, sample.RSSBytes)
 				peak.FDs = max(peak.FDs, sample.FDs)
 				peak.TCPConnections = max(peak.TCPConnections, sample.TCPConnections)
+				mergeGatewayDependencyPoolPeak(&poolPeak, poolSample)
 			}
 		}
 	}()
@@ -1300,7 +1431,10 @@ func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command
 	elapsed := time.Since(started)
 	cancel()
 	sampled := <-result
-	return output, gatewayProcessResourceSummary{Baseline: baseline, Peak: sampled.peak, Elapsed: elapsed, Samples: sampled.samples}, errors.Join(commandErr, sampled.err)
+	return output, gatewayProcessResourceSummary{
+		Baseline: baseline, Peak: sampled.peak, PoolBaseline: poolBaseline, PoolPeak: sampled.poolPeak,
+		Elapsed: elapsed, Samples: sampled.samples,
+	}, errors.Join(commandErr, sampled.err)
 }
 
 func jsonStringField(t *testing.T, body, path string) string {

@@ -62,6 +62,15 @@ func VirtualCacheEnabled() bool {
 	return virtualCacheRedis != nil
 }
 
+// VirtualCachePoolStats returns a snapshot of the virtual cache connection
+// pool without exposing its connection options.
+func VirtualCachePoolStats() *redis.PoolStats {
+	if virtualCacheRedis == nil {
+		return nil
+	}
+	return virtualCacheRedis.PoolStats()
+}
+
 func PrepareVirtualCacheQuote(ctx context.Context, info *relaycommon.RelayInfo, tenant, virtualModel string) error {
 	if virtualCacheRedis == nil || info == nil || info.CanonicalState == nil {
 		return nil

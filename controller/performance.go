@@ -13,7 +13,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
+	"gorm.io/gorm"
 )
 
 // PerformanceStats 性能统计信息
@@ -28,6 +32,35 @@ type PerformanceStats struct {
 	DiskSpaceInfo common.DiskSpaceInfo `json:"disk_space_info"`
 	// 配置信息
 	Config PerformanceConfig `json:"config"`
+	// 主数据库连接池统计
+	DatabasePoolStats *DatabasePoolStats `json:"database_pool_stats"`
+	// 独立日志数据库连接池统计；与主数据库共享连接池时为 null
+	LogDatabasePoolStats *DatabasePoolStats `json:"log_database_pool_stats"`
+	// 共享 Redis 连接池统计
+	RedisPoolStats *RedisPoolStats `json:"redis_pool_stats"`
+	// 虚拟缓存 Redis 连接池统计
+	VirtualCachePoolStats *RedisPoolStats `json:"virtual_cache_pool_stats"`
+}
+
+type DatabasePoolStats struct {
+	MaxOpenConnections int   `json:"max_open_connections"`
+	OpenConnections    int   `json:"open_connections"`
+	InUse              int   `json:"in_use"`
+	Idle               int   `json:"idle"`
+	WaitCount          int64 `json:"wait_count"`
+	WaitDurationMS     int64 `json:"wait_duration_ms"`
+	MaxIdleClosed      int64 `json:"max_idle_closed"`
+	MaxIdleTimeClosed  int64 `json:"max_idle_time_closed"`
+	MaxLifetimeClosed  int64 `json:"max_lifetime_closed"`
+}
+
+type RedisPoolStats struct {
+	Hits             uint32 `json:"hits"`
+	Misses           uint32 `json:"misses"`
+	Timeouts         uint32 `json:"timeouts"`
+	TotalConnections uint32 `json:"total_connections"`
+	IdleConnections  uint32 `json:"idle_connections"`
+	StaleConnections uint32 `json:"stale_connections"`
 }
 
 // MemoryStats 内存统计
@@ -118,6 +151,10 @@ func GetPerformanceStats(c *gin.Context) {
 	// 考虑到 GetPerformanceStats 是管理接口，频率较低，直接调用是可以接受的
 	// 但为了一致性，我们也可以考虑从 SystemStatus 中获取部分信息
 	diskSpaceInfo = common.GetDiskSpaceInfo()
+	var sharedRedisPoolStats *redis.PoolStats
+	if common.RedisEnabled && common.RDB != nil {
+		sharedRedisPoolStats = common.RDB.PoolStats()
+	}
 
 	stats := PerformanceStats{
 		CacheStats: cacheStats,
@@ -128,15 +165,58 @@ func GetPerformanceStats(c *gin.Context) {
 			NumGC:        memStats.NumGC,
 			NumGoroutine: runtime.NumGoroutine(),
 		},
-		DiskCacheInfo: diskCacheInfo,
-		DiskSpaceInfo: diskSpaceInfo,
-		Config:        config,
+		DiskCacheInfo:         diskCacheInfo,
+		DiskSpaceInfo:         diskSpaceInfo,
+		Config:                config,
+		DatabasePoolStats:     databasePoolStats(model.DB),
+		RedisPoolStats:        redisPoolStats(sharedRedisPoolStats),
+		VirtualCachePoolStats: redisPoolStats(service.VirtualCachePoolStats()),
+	}
+	if model.LOG_DB != model.DB {
+		stats.LogDatabasePoolStats = databasePoolStats(model.LOG_DB)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    stats,
 	})
+}
+
+func databasePoolStats(database *gorm.DB) *DatabasePoolStats {
+	if database == nil {
+		return nil
+	}
+	pool, err := database.DB()
+	if err != nil {
+		common.SysError("get database pool stats: " + err.Error())
+		return nil
+	}
+	stats := pool.Stats()
+	return &DatabasePoolStats{
+		MaxOpenConnections: stats.MaxOpenConnections,
+		OpenConnections:    stats.OpenConnections,
+		InUse:              stats.InUse,
+		Idle:               stats.Idle,
+		WaitCount:          stats.WaitCount,
+		WaitDurationMS:     stats.WaitDuration.Milliseconds(),
+		MaxIdleClosed:      stats.MaxIdleClosed,
+		MaxIdleTimeClosed:  stats.MaxIdleTimeClosed,
+		MaxLifetimeClosed:  stats.MaxLifetimeClosed,
+	}
+}
+
+func redisPoolStats(stats *redis.PoolStats) *RedisPoolStats {
+	if stats == nil {
+		return nil
+	}
+	return &RedisPoolStats{
+		Hits:             stats.Hits,
+		Misses:           stats.Misses,
+		Timeouts:         stats.Timeouts,
+		TotalConnections: stats.TotalConns,
+		IdleConnections:  stats.IdleConns,
+		StaleConnections: stats.StaleConns,
+	}
 }
 
 // ClearDiskCache 清理不活跃的磁盘缓存
