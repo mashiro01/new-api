@@ -331,8 +331,9 @@ Gate 2 后，B1、B2、B3 并行。
 - [x] 在显式 `NEW_API_RUN_SOAK=1` 门禁下完成非流式与 SSE 各 1024 次、并发 16 的本地稳定性 soak，核对 request ID、evaluation/attempt/ledger/log/outbox、余额守恒和资源恢复。
 - [x] 增加 Router circuit breaker、bulkhead、独立连接池和并发上限。
 - [x] gateway process 覆盖约 70 KiB 输入的三协议投影，确认内容尾部不丢失；Claude Messages 保留 `max_tokens=32000`，Chat/Responses 保留公开 `131072` 输出上限，且不出现 8K 特例降级。
+- [x] 约 70 KiB tool result 通过 Auto canonical 投影保持完整；relay scanner 已覆盖 128 KiB 单事件、1000 个连续 SSE chunk、慢上游 ping 和终态顺序。
 - [x] 首包前取消与首包后中断均已覆盖，核对不换模、attempt、退款/结算和 consume log 边界。
-- [ ] 测 Router 64 KiB semantic view 截断、超长工具结果、慢客户端和长 SSE。
+- [ ] 在 RouterDC 运行栈验证 semantic view 的 bounded compression/完整性，并压测持续连接但不读取响应的慢客户端；该证据不能由 gateway fake Router 或已覆盖的断线取消代替。
 - [ ] 定义容量 SLO、告警和自动回滚阈值。
 
 2026-08-17 本地无付费 1/4/8/16 阶梯已复用 `client-e2e/runner` 与 `load-report`，每档
@@ -377,7 +378,7 @@ p50/p95/p99 为 46/340/1104ms，SSE 总耗时为 59/527/1183ms、首包为 31/33
 
 最终本地回归再次通过：根模块 `go test ./... -count=1` 覆盖 99 个包共 1,960 项，
 `go test -race -tags=integration . -run '^TestGatewayProtocolMatrixWithExplicitAutoProcess$' -count=1`
-覆盖 44 项 gateway process 合同，`relaykit` 在 `GOWORK=off` 下独立构建通过。EvalScope
+覆盖 45 项 gateway process 合同，`relaykit` 在 `GOWORK=off` 下独立构建通过。EvalScope
 36 项离线测试、`newapi-auto` smoke 规划和 45-run verifier preparation 均通过；preparation
 按设计以退出码 3 保持 BLOCKED，`generation_invoked=false`，未消耗供应商额度。
 

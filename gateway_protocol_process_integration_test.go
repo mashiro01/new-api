@@ -940,6 +940,15 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 				outputField: `"max_tokens":131072`,
 			},
 			{
+				name: "openai chat tool result",
+				path: "/v1/chat/completions",
+				requestBody: fmt.Sprintf(`{"model":"auto-public","max_tokens":32000,"messages":[`+
+					`{"role":"user","content":"call lookup"},`+
+					`{"role":"assistant","tool_calls":[{"id":"tool-call-large","type":"function","function":{"name":"lookup","arguments":"{}"}}]},`+
+					`{"role":"tool","tool_call_id":"tool-call-large","content":%q}]}`, longInput),
+				outputField: `"max_tokens":32000`,
+			},
+			{
 				name:        "openai responses",
 				path:        "/v1/responses",
 				requestBody: fmt.Sprintf(`{"model":"auto-public","max_output_tokens":131072,"input":%q}`, longInput),
