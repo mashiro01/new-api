@@ -95,12 +95,40 @@ means the checked-in identity or one of its frozen hashes is invalid.
 
 Before a `newapi-auto` live verifier run, create a readiness manifest conforming
 to [readiness.schema.json](readiness.schema.json). It freezes the suite,
-execution manifest, routes, every completed EvalScope review, current candidate
-profile evidence, context-capacity evidence, and production semantic-router
-config by SHA-256. Its data
+execution manifest, routes, every completed EvalScope review, exact dataset
+evidence, current candidate profile evidence, context-capacity evidence, and
+production semantic-router config by SHA-256. Its data
 classification must explicitly attest `immutable_verifier_holdout`,
 `immutable=true`, and `used_for_calibration=false`; hashes listed as calibration
 artifacts may not overlap any verifier input.
+
+Dataset evidence conforms to
+[dataset-evidence.schema.json](dataset-evidence.schema.json) and is generated
+offline from a small JSON freeze specification:
+
+```bash
+rtk python3 eval/evalscope/freeze_dataset_evidence.py \
+  --spec /path/to/dataset-freeze-spec.json \
+  --dataset-root /path/to/frozen-evalscope-datasets \
+  --output /path/to/dataset-evidence.json
+```
+
+Each dataset entry in the input specification names `benchmark_id`, `dataset`,
+`config`, `split`, `source_path`, `sample_id_field`, `upstream_uri`, an exact
+`upstream_revision`, and whether that revision is immutable. It may also name
+explicit `verifier_sample_ids` and known `calibration_sample_ids`; omitting the
+verifier list freezes every source row in source order. Setting
+`exclude_calibration=true` freezes the remaining rows in source order. JSONL is supported with
+no extra dependency. Reading EvalScope's local Arrow caches requires `pyarrow`.
+The output freezes the source bytes, complete ordered sample IDs, verifier IDs,
+and both ID-list hashes. Exit code `3` means the artifact was written but is
+blocked because a revision is mutable or verifier IDs overlap calibration.
+The readiness gate independently rechecks the source hash, hashes and order,
+requires exact coverage of every executed scoring benchmark, and requires every
+manifest command to use the generated local dataset and frozen profile limit.
+The runner accepts that artifact through `--dataset-evidence`; a live
+`newapi-auto` run cannot start without ready evidence. A local Arrow hash under an `@master` source is useful
+content evidence but is not immutable upstream revision evidence.
 
 Profile evidence is a JSON object with `schema_version: 1` and a `candidates`
 array. Each fixed candidate must occur exactly once with an eligible positive

@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from freeze_dataset_evidence import load_records, logical_content_hash, stable_hash
 from quality_report import (
     artifact_sha256,
     build_report,
@@ -157,6 +158,136 @@ def validate_capacity_evidence(
     return len(records)
 
 
+def validate_dataset_evidence(
+    path: Path,
+    holdout_id: str,
+    suite: dict[str, Any],
+    manifest: dict[str, Any],
+) -> int:
+    evidence = read_json(path)
+    if (
+        evidence.get("schema_version") != 1
+        or evidence.get("holdout_id") != holdout_id
+        or evidence.get("ready") is not True
+        or evidence.get("status") != "ready"
+    ):
+        raise ValueError("dataset evidence is not ready for this immutable holdout")
+    records = evidence.get("datasets")
+    if not isinstance(records, list) or not records:
+        raise ValueError("dataset evidence must contain dataset records")
+
+    profile = str(manifest.get("profile") or "")
+    expected_limits = {}
+    executed_benchmarks = {
+        str(run.get("benchmark_id") or "")
+        for run in manifest.get("runs") or []
+        if run.get("kind") in {"quality", "tool_protocol", "agent"}
+    }
+    for benchmark in suite.get("benchmarks") or []:
+        benchmark_id = str(benchmark.get("id") or "")
+        if benchmark_id not in executed_benchmarks:
+            continue
+        limit = (benchmark.get("profiles") or {}).get(profile)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            raise ValueError(f"{benchmark_id!r} has no positive frozen limit for profile {profile!r}")
+        expected_limits[benchmark_id] = limit
+    if set(expected_limits) != executed_benchmarks:
+        raise ValueError("execution manifest benchmark set differs from frozen suite")
+
+    observed = set()
+    for record in records:
+        benchmark_id = str(record.get("benchmark_id") or "")
+        if not benchmark_id or benchmark_id in observed:
+            raise ValueError("dataset evidence benchmark IDs must be unique and non-empty")
+        observed.add(benchmark_id)
+        if (
+            record.get("upstream_revision_immutable") is not True
+            or not str(record.get("upstream_revision") or "").strip()
+            or record.get("eligible") is not True
+            or record.get("blockers") != []
+        ):
+            raise ValueError(f"{benchmark_id!r} lacks immutable eligible dataset evidence")
+        source = artifact_path(record.get("source") or {}, f"dataset source {benchmark_id!r}")
+        upstream_source = artifact_path(
+            record.get("upstream_source") or {}, f"upstream dataset source {benchmark_id!r}"
+        )
+        content_hash = record.get("logical_content_sha256")
+        if (
+            logical_content_hash(load_records(source, str(record.get("format") or "auto")))
+            != content_hash
+            or logical_content_hash(
+                load_records(upstream_source, str(record.get("upstream_format") or "auto"))
+            ) != content_hash
+        ):
+            raise ValueError(f"{benchmark_id!r} runtime and immutable upstream content differ")
+        evalscope_source = artifact_path(
+            record.get("evalscope_source") or {}, f"frozen EvalScope source {benchmark_id!r}"
+        )
+        verifier_records = load_records(evalscope_source, "jsonl")
+        if logical_content_hash(verifier_records) != record.get("verifier_content_sha256"):
+            raise ValueError(f"{benchmark_id!r} frozen EvalScope content hash is invalid")
+        ordered_ids = record.get("ordered_sample_ids")
+        verifier_ids = record.get("verifier_sample_ids")
+        calibration_ids = record.get("calibration_sample_ids")
+        overlap = record.get("calibration_overlap")
+        if (
+            not isinstance(ordered_ids, list)
+            or not ordered_ids
+            or len(ordered_ids) != len(set(ordered_ids))
+            or record.get("sample_count") != len(ordered_ids)
+            or record.get("ordered_sample_ids_sha256") != stable_hash(ordered_ids)
+        ):
+            raise ValueError(f"{benchmark_id!r} has invalid ordered sample identity evidence")
+        if (
+            not isinstance(verifier_ids, list)
+            or not verifier_ids
+            or len(verifier_ids) != len(set(verifier_ids))
+            or not set(verifier_ids).issubset(ordered_ids)
+            or record.get("verifier_sample_ids_sha256") != stable_hash(verifier_ids)
+        ):
+            raise ValueError(f"{benchmark_id!r} has invalid verifier sample identity evidence")
+        frozen_ids = [str(item.get(record.get("sample_id_field"))) for item in verifier_records]
+        if frozen_ids != verifier_ids:
+            raise ValueError(f"{benchmark_id!r} frozen EvalScope rows differ from verifier IDs")
+        limit = expected_limits.get(benchmark_id, 0)
+        if len(verifier_ids) < limit:
+            raise ValueError(
+                f"{benchmark_id!r} has fewer frozen verifier samples than the suite profile limit"
+            )
+        if (
+            not isinstance(calibration_ids, list)
+            or not isinstance(overlap, list)
+            or overlap
+            or set(verifier_ids) & set(calibration_ids)
+        ):
+            raise ValueError(f"{benchmark_id!r} reuses calibration sample IDs")
+        expected_args = {
+            "dataset_id": record.get("evalscope_dataset_id"),
+            "subset_list": [record.get("evalscope_subset")],
+        }
+        benchmark_runs = [
+            run for run in manifest.get("runs") or [] if run.get("benchmark_id") == benchmark_id
+        ]
+        for run in benchmark_runs:
+            command = run.get("command") or []
+            if "--dataset-args" not in command or "--limit" not in command:
+                raise ValueError(f"{benchmark_id!r} execution is not bound to frozen dataset evidence")
+            actual_args = json.loads(command[command.index("--dataset-args") + 1]).get(
+                record.get("dataset")
+            ) or {}
+            if any(actual_args.get(key) != value for key, value in expected_args.items()):
+                raise ValueError(f"{benchmark_id!r} execution uses a different frozen dataset")
+            if command[command.index("--limit") + 1] != str(limit):
+                raise ValueError(f"{benchmark_id!r} execution limit differs from frozen suite")
+    if observed != set(expected_limits):
+        raise ValueError(
+            "dataset evidence benchmark set differs from execution manifest: "
+            f"missing={sorted(set(expected_limits) - observed)}, "
+            f"extra={sorted(observed - set(expected_limits))}"
+        )
+    return len(records)
+
+
 def evaluate(gate_path: Path) -> dict[str, Any]:
     gate = read_json(gate_path)
     if gate.get("schema_version") != 1:
@@ -190,6 +321,7 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
     suite_path = artifact_path(artifacts.get("suite") or {}, "suite")
     manifest_path = artifact_path(artifacts.get("manifest") or {}, "manifest")
     routes_path = artifact_path(artifacts.get("routes") or {}, "routes")
+    dataset_path = artifact_path(artifacts.get("dataset_evidence") or {}, "dataset evidence")
     profile_path = artifact_path(artifacts.get("profile_evidence") or {}, "profile evidence")
     capacity_path = artifact_path(artifacts.get("capacity_evidence") or {}, "capacity evidence")
     production_config_path = artifact_path(
@@ -199,6 +331,11 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
     manifest = read_json(manifest_path)
     if manifest.get("suite_sha256") != artifact_sha256(suite_path):
         raise ValueError("execution manifest suite_sha256 does not match the frozen suite")
+    if manifest.get("dataset_evidence_sha256") != artifact_sha256(dataset_path):
+        raise ValueError("execution manifest is not bound to frozen dataset evidence")
+    dataset_count = validate_dataset_evidence(
+        dataset_path, classification["holdout_id"], suite, manifest
+    )
 
     expected_reviews = artifacts.get("reviews")
     if not isinstance(expected_reviews, list) or not expected_reviews:
@@ -218,7 +355,9 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
 
     frozen_hashes = {
         artifact_sha256(path)
-        for path in (suite_path, manifest_path, routes_path, profile_path, capacity_path)
+        for path in (
+            suite_path, manifest_path, routes_path, dataset_path, profile_path, capacity_path
+        )
     } | set(frozen_reviews.values())
     calibration_hashes = gate.get("calibration_artifact_sha256")
     if not isinstance(calibration_hashes, list) or any(
@@ -268,10 +407,12 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
             "advertised_context_window_tokens": required_context_tokens,
             "production_operational_margin": margin,
             "generation_invoked": False,
+            "dataset_evidence_records": dataset_count,
         },
         "live_command": shlex.join([
             "eval/evalscope/run.sh", "run", "--profile", profile,
-            "--suite", str(suite_path), "--public-model", public_model,
+            "--suite", str(suite_path), "--dataset-evidence", str(dataset_path),
+            "--public-model", public_model,
             "--allow-generation",
         ]),
     }

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from freeze_dataset_evidence import stable_hash
 import readiness_gate
 
 
@@ -50,6 +51,52 @@ class ReadinessGateTest(unittest.TestCase):
             "id": "bench/review/1", "selected_model": "candidate-a",
             "status": "routing_decision", "routing_latency_ms": 1,
         }) + "\n", encoding="utf-8")
+        dataset_source = root / "dataset.jsonl"
+        dataset_source.write_text(json.dumps({"sample_id": "1"}) + "\n", encoding="utf-8")
+        frozen_dataset_dir = root / "frozen" / "bench"
+        frozen_dataset_dir.mkdir(parents=True)
+        frozen_dataset_source = frozen_dataset_dir / "test.jsonl"
+        frozen_dataset_source.write_text(
+            json.dumps({"sample_id": "1"}) + "\n", encoding="utf-8"
+        )
+        dataset_evidence = self.write_json(root / "dataset-evidence.json", {
+            "schema_version": 1,
+            "holdout_id": "holdout-v2",
+            "ready": True,
+            "status": "ready",
+            "datasets": [{
+                "benchmark_id": "bench",
+                "dataset": "bench",
+                "config": "default",
+                "split": "test",
+                "upstream_uri": "hf://datasets/example/bench",
+                "upstream_revision": "a" * 40,
+                "upstream_revision_immutable": True,
+                "format": "jsonl",
+                "source": self.artifact(dataset_source),
+                "upstream_format": "jsonl",
+                "upstream_source": self.artifact(dataset_source),
+                "logical_content_sha256": readiness_gate.logical_content_hash([
+                    {"sample_id": "1"}
+                ]),
+                "evalscope_dataset_id": str(frozen_dataset_dir),
+                "evalscope_subset": "default",
+                "evalscope_source": self.artifact(frozen_dataset_source),
+                "verifier_content_sha256": readiness_gate.logical_content_hash([
+                    {"sample_id": "1"}
+                ]),
+                "sample_id_field": "sample_id",
+                "sample_count": 1,
+                "ordered_sample_ids": ["1"],
+                "ordered_sample_ids_sha256": stable_hash(["1"]),
+                "verifier_sample_ids": ["1"],
+                "verifier_sample_ids_sha256": stable_hash(["1"]),
+                "calibration_sample_ids": [],
+                "calibration_overlap": [],
+                "eligible": True,
+                "blockers": [],
+            }],
+        })
         profiles = self.write_json(root / "profiles.json", {
             "schema_version": 1,
             "candidates": [{
@@ -73,6 +120,23 @@ class ReadinessGateTest(unittest.TestCase):
         })
         production = root / "production.yaml"
         production.write_text("router_dc:\n  operational_tie_break_margin: 0\n", encoding="utf-8")
+        suite_value = json.loads(suite.read_text(encoding="utf-8"))
+        suite_value["benchmarks"] = [{"id": "bench", "profiles": {"smoke": 1}}]
+        self.write_json(suite, suite_value)
+        manifest_value = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest_value["suite_sha256"] = self.sha(suite)
+        manifest_value["dataset_evidence_sha256"] = self.sha(dataset_evidence)
+        for run in manifest_value["runs"]:
+            run["command"] = [
+                "evalscope", "eval", "--datasets", "bench", "--limit", "1",
+                "--dataset-args", json.dumps({
+                    "bench": {
+                        "dataset_id": str(frozen_dataset_dir),
+                        "subset_list": ["default"],
+                    }
+                }, separators=(",", ":")),
+            ]
+        self.write_json(manifest, manifest_value)
         gate = {
             "schema_version": 1,
             "evaluation_time": 1000,
@@ -88,6 +152,7 @@ class ReadinessGateTest(unittest.TestCase):
                 "suite": self.artifact(suite), "manifest": self.artifact(manifest),
                 "routes": self.artifact(routes),
                 "reviews": [self.artifact(fixed_review), self.artifact(auto_review)],
+                "dataset_evidence": self.artifact(dataset_evidence),
                 "profile_evidence": self.artifact(profiles),
                 "capacity_evidence": self.artifact(capacity),
                 "production_config": self.artifact(production),
@@ -106,6 +171,7 @@ class ReadinessGateTest(unittest.TestCase):
             self.assertTrue(result["ready"])
             self.assertEqual(0.0, result["checks"]["production_operational_margin"])
             self.assertFalse(result["checks"]["generation_invoked"])
+            self.assertEqual(1, result["checks"]["dataset_evidence_records"])
             self.assertEqual(1, result["checks"]["profile_evidence_candidates"])
             self.assertEqual(1, result["checks"]["capacity_evidence_candidates"])
             self.assertIn("--allow-generation", result["live_command"])
@@ -120,6 +186,26 @@ class ReadinessGateTest(unittest.TestCase):
             self.write_json(gate_path, gate)
 
             with self.assertRaisesRegex(ValueError, "reuses calibration artifacts"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_calibration_sample_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            evidence_path = Path(gate["artifacts"]["dataset_evidence"]["path"])
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            evidence["datasets"][0]["calibration_sample_ids"] = ["1"]
+            evidence["datasets"][0]["calibration_overlap"] = ["1"]
+            self.write_json(evidence_path, evidence)
+            gate["artifacts"]["dataset_evidence"] = self.artifact(evidence_path)
+            manifest_path = Path(gate["artifacts"]["manifest"]["path"])
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["dataset_evidence_sha256"] = self.sha(evidence_path)
+            self.write_json(manifest_path, manifest)
+            gate["artifacts"]["manifest"] = self.artifact(manifest_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "reuses calibration sample IDs"):
                 readiness_gate.evaluate(gate_path)
 
     def test_rejects_stale_profile_evidence(self):

@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 from pathlib import Path
 import sys
@@ -98,6 +99,30 @@ class RunnerTest(unittest.TestCase):
         runner.apply_sample_limit(plan, 1)
 
         self.assertEqual("1", plan[0]["command"][plan[0]["command"].index("--limit") + 1])
+
+    def test_dataset_evidence_binds_scoring_command_to_frozen_local_rows(self):
+        record = {
+            "benchmark_id": "humaneval",
+            "evalscope_dataset_id": "/tmp/frozen/humaneval",
+            "evalscope_subset": "default",
+            "verifier_sample_ids_sha256": "a" * 64,
+        }
+        plan = runner.build_plan(
+            self.suite,
+            "smoke",
+            {"fixed": "https://fixed.invalid/v1/chat/completions", "semantic-auto": "https://auto.invalid/v1/chat/completions"},
+            "tokenizer",
+            Path("/tmp/eval"),
+            {"semantic-auto"},
+            {"humaneval"},
+            {"humaneval": record},
+        )
+
+        command = plan[0]["command"]
+        dataset_args = json.loads(command[command.index("--dataset-args") + 1])
+        self.assertEqual("/tmp/frozen/humaneval", dataset_args["humaneval"]["dataset_id"])
+        self.assertEqual(["default"], dataset_args["humaneval"]["subset_list"])
+        self.assertEqual("a" * 64, plan[0]["dataset_sample_ids_sha256"])
 
     def test_plan_applies_same_benchmark_to_every_arm_without_secret(self):
         plan = runner.build_plan(

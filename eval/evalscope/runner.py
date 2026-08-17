@@ -109,7 +109,10 @@ def uv_prefix(version: str, python_version: str, packages: list[str]) -> list[st
     return command + ["python", str(HERE / "secure_cli.py")]
 
 
-def build_eval_command(suite: dict[str, Any], arm: dict[str, Any], benchmark: dict[str, Any], profile: str, api_url: str, output: Path) -> list[str]:
+def build_eval_command(
+    suite: dict[str, Any], arm: dict[str, Any], benchmark: dict[str, Any], profile: str,
+    api_url: str, output: Path, dataset_record: dict[str, Any] | None = None,
+) -> list[str]:
     if benchmark.get("api_url_style") == "openai_base":
         suffix = "/chat/completions"
         if not api_url.endswith(suffix):
@@ -128,8 +131,14 @@ def build_eval_command(suite: dict[str, Any], arm: dict[str, Any], benchmark: di
     limit = benchmark["profiles"][profile]
     if limit:
         command.extend(("--limit", str(limit)))
-    if benchmark.get("dataset_args"):
-        command.extend(("--dataset-args", stable_json({benchmark["dataset"]: benchmark["dataset_args"]})))
+    dataset_args = dict(benchmark.get("dataset_args") or {})
+    if dataset_record:
+        dataset_args.update({
+            "dataset_id": dataset_record["evalscope_dataset_id"],
+            "subset_list": [dataset_record["evalscope_subset"]],
+        })
+    if dataset_args:
+        command.extend(("--dataset-args", stable_json({benchmark["dataset"]: dataset_args})))
     if benchmark.get("sandbox"):
         command.extend(("--sandbox", stable_json(benchmark["sandbox"])))
     if suite["defaults"].get("collect_perf"):
@@ -146,7 +155,11 @@ def build_perf_command(suite: dict[str, Any], arm: dict[str, Any], benchmark: di
     ]
 
 
-def build_plan(suite: dict[str, Any], profile: str, api_urls: dict[str, str], tokenizer: str, output: Path, arm_ids: set[str], benchmark_ids: set[str]) -> list[dict[str, Any]]:
+def build_plan(
+    suite: dict[str, Any], profile: str, api_urls: dict[str, str], tokenizer: str,
+    output: Path, arm_ids: set[str], benchmark_ids: set[str],
+    dataset_records: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     arms = [arm for arm in suite["arms"] if not arm_ids or arm["id"] in arm_ids]
     known_arms = {arm["id"] for arm in suite["arms"]}
     if arm_ids - known_arms:
@@ -160,23 +173,34 @@ def build_plan(suite: dict[str, Any], profile: str, api_urls: dict[str, str], to
     for arm in arms:
         api_url = api_urls[arm["mode"]]
         for benchmark in selected:
-            command = (build_perf_command(suite, arm, benchmark, api_url, tokenizer, output) if benchmark["kind"] in {"performance", "cache"} else build_eval_command(suite, arm, benchmark, profile, api_url, output))
+            dataset_record = (dataset_records or {}).get(benchmark["id"])
+            command = (build_perf_command(suite, arm, benchmark, api_url, tokenizer, output) if benchmark["kind"] in {"performance", "cache"} else build_eval_command(suite, arm, benchmark, profile, api_url, output, dataset_record))
             plan.append({
                 "arm_id": arm["id"], "model": arm["model"], "mode": arm["mode"],
                 "benchmark_id": benchmark["id"], "kind": benchmark["kind"],
                 "metric": benchmark.get("metric"), "cache_pair": benchmark.get("cache_pair"),
                 "cache_phase": benchmark.get("cache_phase"), "command": command,
+                "dataset_sample_ids_sha256": (
+                    dataset_record.get("verifier_sample_ids_sha256") if dataset_record else None
+                ),
                 "status": "planned", "output_dir": command[command.index("--work-dir") + 1] if "--work-dir" in command else command[command.index("--outputs-dir") + 1],
             })
     return plan
 
 
-def write_manifest(path: Path, suite_path: Path, suite: dict[str, Any], profile: str, plan: list[dict[str, Any]]) -> None:
+def write_manifest(
+    path: Path, suite_path: Path, suite: dict[str, Any], profile: str,
+    plan: list[dict[str, Any]], dataset_evidence_path: Path | None = None,
+) -> None:
     config_bytes = suite_path.read_bytes()
     payload = {
         "schema_version": 1, "profile": profile, "evalscope_version": suite["evalscope_version"], "python_version": suite["python_version"],
         "suite_sha256": hashlib.sha256(config_bytes).hexdigest(), "result_schema": str(HERE / "result.schema.json"),
         "cache_semantics": "cold is the first pass; warm is its immediate exact replay; no upstream cache flush is implied",
+        "dataset_evidence_sha256": (
+            hashlib.sha256(dataset_evidence_path.read_bytes()).hexdigest()
+            if dataset_evidence_path else None
+        ),
         "runs": plan,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +260,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--arm", action="append", default=[])
     parser.add_argument("--benchmark", action="append", default=[])
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--dataset-evidence", type=Path)
     parser.add_argument(
         "--public-model",
         help="expected public model of the suite's semantic-auto arm",
@@ -276,13 +301,31 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("AUTO_EVAL_FIXED_API_KEY is required for a live run")
             if not os.getenv("AUTO_EVAL_AUTO_API_KEY", "").strip():
                 raise ValueError("AUTO_EVAL_AUTO_API_KEY is required for a live run")
-        plan = build_plan(suite, args.profile, api_urls, tokenizer, args.output, set(args.arm), set(args.benchmark))
+        dataset_records = None
+        if args.dataset_evidence:
+            evidence = json.loads(args.dataset_evidence.read_text(encoding="utf-8"))
+            if evidence.get("schema_version") != 1 or evidence.get("ready") is not True:
+                raise ValueError("dataset evidence must be schema v1 and ready")
+            records = evidence.get("datasets")
+            if not isinstance(records, list):
+                raise ValueError("dataset evidence has no dataset records")
+            dataset_records = {record["benchmark_id"]: record for record in records}
+            if len(dataset_records) != len(records):
+                raise ValueError("dataset evidence benchmark IDs must be unique")
+        if args.command == "run" and [
+            arm["model"] for arm in suite["arms"] if arm["mode"] == "semantic-auto"
+        ] == ["newapi-auto"] and not dataset_records:
+            raise ValueError("newapi-auto live run requires ready --dataset-evidence")
+        plan = build_plan(
+            suite, args.profile, api_urls, tokenizer, args.output, set(args.arm),
+            set(args.benchmark), dataset_records,
+        )
         apply_sample_limit(plan, args.limit)
         if args.command == "run" and any(item["kind"] in {"performance", "cache"} for item in plan) and not os.getenv("AUTO_EVAL_TOKENIZER_PATH", "").strip():
             raise ValueError("AUTO_EVAL_TOKENIZER_PATH is required for performance runs")
         manifest = args.output / f"manifest-{args.profile}.json"
         result_template = args.output / f"results-{args.profile}.json"
-        write_manifest(manifest, args.suite, suite, args.profile, plan)
+        write_manifest(manifest, args.suite, suite, args.profile, plan, args.dataset_evidence)
         write_result_template(result_template, args.suite, args.profile, plan)
         if args.command == "plan":
             for item in plan:
@@ -291,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         for item in plan:
             item["status"] = "running"
-            write_manifest(manifest, args.suite, suite, args.profile, plan)
+            write_manifest(manifest, args.suite, suite, args.profile, plan, args.dataset_evidence)
             try:
                 child_environment = os.environ.copy()
                 key_variable = "AUTO_EVAL_AUTO_API_KEY" if item["mode"] == "semantic-auto" else "AUTO_EVAL_FIXED_API_KEY"
@@ -299,10 +342,10 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.run(item["command"], check=True, env=child_environment)
             except subprocess.CalledProcessError:
                 item["status"] = "failed"
-                write_manifest(manifest, args.suite, suite, args.profile, plan)
+                write_manifest(manifest, args.suite, suite, args.profile, plan, args.dataset_evidence)
                 raise
             item["status"] = "completed"
-            write_manifest(manifest, args.suite, suite, args.profile, plan)
+            write_manifest(manifest, args.suite, suite, args.profile, plan, args.dataset_evidence)
         return 0
     except (OSError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)

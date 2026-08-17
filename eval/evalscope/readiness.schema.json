@@ -32,12 +32,13 @@
     "artifacts": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["suite", "manifest", "routes", "reviews", "profile_evidence", "capacity_evidence", "production_config"],
+      "required": ["suite", "manifest", "routes", "reviews", "dataset_evidence", "profile_evidence", "capacity_evidence", "production_config"],
       "properties": {
         "suite": {"$ref": "#/$defs/artifact"},
         "manifest": {"$ref": "#/$defs/artifact"},
         "routes": {"$ref": "#/$defs/artifact"},
         "reviews": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/artifact"}},
+        "dataset_evidence": {"$ref": "#/$defs/artifact"},
         "profile_evidence": {"$ref": "#/$defs/artifact"},
         "capacity_evidence": {"$ref": "#/$defs/artifact"},
         "production_config": {"$ref": "#/$defs/artifact"}
