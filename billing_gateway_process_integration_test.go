@@ -96,7 +96,7 @@ func TestBillingGatewayProcessKillKeepsDispatchedRequestFailClosed(t *testing.T)
 	require.NoError(t, err)
 	user := model.User{Username: "gateway-e2e", Password: "unused-password", DisplayName: "gateway-e2e", Status: common.UserStatusEnabled, Group: "default", AffCode: "gateway-e2e", Quota: 1_000}
 	require.NoError(t, db.Create(&user).Error)
-	token := model.Token{UserId: user.Id, Key: "gateway-e2e-token", Name: "gateway-e2e", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1_000, Group: "default"}
+	token := model.Token{UserId: user.Id, Key: "gatewaye2etoken", Name: "gateway-e2e", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1_000, Group: "default"}
 	require.NoError(t, db.Create(&token).Error)
 	baseURL := "http://" + upstreamListener.Addr().String()
 	priority := int64(0)
@@ -104,6 +104,7 @@ func TestBillingGatewayProcessKillKeepsDispatchedRequestFailClosed(t *testing.T)
 	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Key: "test-upstream-key", Status: common.ChannelStatusEnabled, Name: "gateway-e2e", BaseURL: &baseURL, Models: "gpt-3.5-turbo", Group: "default", Priority: &priority, Weight: &weight}
 	require.NoError(t, db.Create(&channel).Error)
 	require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "gpt-3.5-turbo", ChannelId: channel.Id, Enabled: true, Priority: &priority, Weight: weight}).Error)
+	require.NoError(t, db.Create(&model.Option{Key: "performance_setting.monitor_enabled", Value: "false"}).Error)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	require.NoError(t, sqlDB.Close())
@@ -117,16 +118,26 @@ func TestBillingGatewayProcessKillKeepsDispatchedRequestFailClosed(t *testing.T)
 			requestDone <- reqErr
 			return
 		}
-		req.Header.Set("Authorization", "Bearer sk-gateway-e2e-token")
+		req.Header.Set("Authorization", "Bearer sk-gatewaye2etoken")
 		req.Header.Set("Content-Type", "application/json")
 		resp, reqErr := http.DefaultClient.Do(req)
 		if resp != nil {
+			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			if reqErr == nil && readErr != nil {
+				reqErr = readErr
+			}
+			if reqErr == nil && resp.StatusCode != http.StatusOK {
+				reqErr = fmt.Errorf("gateway returned %d: %s", resp.StatusCode, body)
+			}
 		}
 		requestDone <- reqErr
 	}()
 	select {
 	case <-upstreamReached:
+	case requestErr := <-requestDone:
+		stopGateway(gateway, true)
+		require.NoError(t, requestErr)
 	case <-time.After(20 * time.Second):
 		stopGateway(gateway, true)
 		t.Fatal("gateway did not dispatch the request to the upstream")
