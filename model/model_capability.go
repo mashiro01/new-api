@@ -28,6 +28,7 @@ type ModelCapabilities struct {
 	ThinkingModes       []string `json:"thinking_modes,omitempty"`
 	EffortLevels        []string `json:"effort_levels,omitempty"`
 	Tools               bool     `json:"tools,omitempty"`
+	RequiredToolChoice  bool     `json:"required_tool_choice,omitempty"`
 	ParallelTools       bool     `json:"parallel_tools,omitempty"`
 	StructuredOutput    bool     `json:"structured_output,omitempty"`
 	Reasoning           bool     `json:"reasoning,omitempty"`
@@ -81,6 +82,9 @@ func (c *ModelCapabilities) Validate() error {
 	}
 	if c.ParallelTools && !c.Tools {
 		return fmt.Errorf("model capabilities cannot support parallel tools without tools")
+	}
+	if c.RequiredToolChoice && !c.Tools {
+		return fmt.Errorf("model capabilities cannot support required tool choice without tools")
 	}
 	if c.Reasoning && len(c.ThinkingModes) == 0 {
 		return fmt.Errorf("reasoning models must declare thinking_modes")

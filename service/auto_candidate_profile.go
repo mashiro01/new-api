@@ -32,33 +32,43 @@ type AutoCandidateProfileSpec struct {
 	TargetDialect      string
 	ThinkingMode       string
 	ResolvedEffort     string
+	RequiredToolChoice bool
 }
 
 func AutoCandidateProfileRequirements(capabilities model.ModelCapabilities) ([]routeplan.Requirements, error) {
 	if err := capabilities.Validate(); err != nil {
 		return nil, err
 	}
-	if !capabilities.Reasoning {
-		return []routeplan.Requirements{{ThinkingMode: routeplan.ThinkingDisabled}}, nil
-	}
 	profiles := make([]routeplan.Requirements, 0, len(capabilities.EffortLevels)+1)
-	if slices.Contains(capabilities.ThinkingModes, routeplan.ThinkingEnabled) {
-		if len(capabilities.EffortLevels) == 0 {
-			return nil, errors.New("reasoning auto candidate must declare effort levels for certification")
-		}
-		for _, effort := range routeplan.VirtualEffortLevels {
-			if slices.Contains(capabilities.EffortLevels, effort) {
-				profiles = append(profiles, routeplan.Requirements{
-					ThinkingMode: routeplan.ThinkingEnabled, ResolvedEffort: effort, Reasoning: true,
-				})
+	if !capabilities.Reasoning {
+		profiles = append(profiles, routeplan.Requirements{ThinkingMode: routeplan.ThinkingDisabled})
+	} else {
+		if slices.Contains(capabilities.ThinkingModes, routeplan.ThinkingEnabled) {
+			if len(capabilities.EffortLevels) == 0 {
+				return nil, errors.New("reasoning auto candidate must declare effort levels for certification")
+			}
+			for _, effort := range routeplan.VirtualEffortLevels {
+				if slices.Contains(capabilities.EffortLevels, effort) {
+					profiles = append(profiles, routeplan.Requirements{
+						ThinkingMode: routeplan.ThinkingEnabled, ResolvedEffort: effort, Reasoning: true,
+					})
+				}
 			}
 		}
-	}
-	if slices.Contains(capabilities.ThinkingModes, routeplan.ThinkingDisabled) {
-		profiles = append(profiles, routeplan.Requirements{ThinkingMode: routeplan.ThinkingDisabled})
+		if slices.Contains(capabilities.ThinkingModes, routeplan.ThinkingDisabled) {
+			profiles = append(profiles, routeplan.Requirements{ThinkingMode: routeplan.ThinkingDisabled})
+		}
 	}
 	if len(profiles) == 0 {
 		return nil, errors.New("auto candidate has no certifiable thinking profile")
+	}
+	if capabilities.RequiredToolChoice {
+		profileCount := len(profiles)
+		for i := 0; i < profileCount; i++ {
+			requiredProfile := profiles[i]
+			requiredProfile.RequiredToolChoice = true
+			profiles = append(profiles, requiredProfile)
+		}
 	}
 	return profiles, nil
 }
@@ -108,18 +118,23 @@ func ResolveAutoCandidateProfileSpec(
 	if requirements.ThinkingMode == routeplan.ThinkingDisabled && requirements.ResolvedEffort != "" {
 		return AutoCandidateProfileSpec{}, errors.New("auto candidate profile disabled thinking cannot carry effort")
 	}
+	if requirements.RequiredToolChoice && !capabilities.Capabilities.RequiredToolChoice {
+		return AutoCandidateProfileSpec{}, errors.New("auto candidate profile required tool choice is not declared by model capabilities")
+	}
 
 	identityJSON, err := common.Marshal(struct {
-		ChannelID      int    `json:"channel_id"`
-		PhysicalModel  string `json:"physical_model"`
-		TargetProtocol string `json:"target_protocol"`
-		TargetDialect  string `json:"target_dialect"`
-		ThinkingMode   string `json:"thinking_mode"`
-		ResolvedEffort string `json:"resolved_effort"`
+		ChannelID          int    `json:"channel_id"`
+		PhysicalModel      string `json:"physical_model"`
+		TargetProtocol     string `json:"target_protocol"`
+		TargetDialect      string `json:"target_dialect"`
+		ThinkingMode       string `json:"thinking_mode"`
+		ResolvedEffort     string `json:"resolved_effort"`
+		RequiredToolChoice bool   `json:"required_tool_choice"`
 	}{
 		ChannelID: physical.Id, PhysicalModel: configured.Model,
 		TargetProtocol: configured.TargetProtocol, TargetDialect: configured.TargetDialect,
 		ThinkingMode: requirements.ThinkingMode, ResolvedEffort: requirements.ResolvedEffort,
+		RequiredToolChoice: requirements.RequiredToolChoice,
 	})
 	if err != nil {
 		return AutoCandidateProfileSpec{}, fmt.Errorf("encode auto candidate profile identity: %w", err)
@@ -192,6 +207,7 @@ func ResolveAutoCandidateProfileSpec(
 		ProbeSuiteRevision: probeSuiteRevision, ChannelID: physical.Id, PhysicalModel: configured.Model,
 		TargetProtocol: configured.TargetProtocol, TargetDialect: configured.TargetDialect,
 		ThinkingMode: requirements.ThinkingMode, ResolvedEffort: requirements.ResolvedEffort,
+		RequiredToolChoice: requirements.RequiredToolChoice,
 	}, nil
 }
 

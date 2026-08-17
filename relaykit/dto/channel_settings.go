@@ -133,21 +133,22 @@ type AutoRouterTarget struct {
 // by every public model exposed through an Auto channel. Candidate differences
 // are implementation details and must not weaken this contract at runtime.
 type AutoVirtualModelContract struct {
-	IngressProtocols       []string `json:"ingress_protocols,omitempty"`
-	ContextWindowTokens    int64    `json:"context_window_tokens"`
-	MaxOutputTokens        int64    `json:"max_output_tokens"`
-	ThinkingModes          []string `json:"thinking_modes,omitempty"`
-	EffortLevels           []string `json:"effort_levels,omitempty"`
-	DefaultThinkingMode    string   `json:"default_thinking_mode,omitempty"`
-	DefaultEffort          string   `json:"default_effort,omitempty"`
-	MinimumReadyCandidates int      `json:"minimum_ready_candidates,omitempty"`
-	SupportsTools          bool     `json:"supports_tools,omitempty"`
-	SupportsParallelTools  bool     `json:"supports_parallel_tools,omitempty"`
-	SupportsStructured     bool     `json:"supports_structured_output,omitempty"`
-	SupportsStreaming      bool     `json:"supports_streaming,omitempty"`
-	SupportsCacheRead      bool     `json:"supports_cache_read,omitempty"`
-	SupportsCacheWrite5m   bool     `json:"supports_cache_write_5m,omitempty"`
-	SupportsCacheWrite1h   bool     `json:"supports_cache_write_1h,omitempty"`
+	IngressProtocols           []string `json:"ingress_protocols,omitempty"`
+	ContextWindowTokens        int64    `json:"context_window_tokens"`
+	MaxOutputTokens            int64    `json:"max_output_tokens"`
+	ThinkingModes              []string `json:"thinking_modes,omitempty"`
+	EffortLevels               []string `json:"effort_levels,omitempty"`
+	DefaultThinkingMode        string   `json:"default_thinking_mode,omitempty"`
+	DefaultEffort              string   `json:"default_effort,omitempty"`
+	MinimumReadyCandidates     int      `json:"minimum_ready_candidates,omitempty"`
+	SupportsTools              bool     `json:"supports_tools,omitempty"`
+	SupportsRequiredToolChoice bool     `json:"supports_required_tool_choice,omitempty"`
+	SupportsParallelTools      bool     `json:"supports_parallel_tools,omitempty"`
+	SupportsStructured         bool     `json:"supports_structured_output,omitempty"`
+	SupportsStreaming          bool     `json:"supports_streaming,omitempty"`
+	SupportsCacheRead          bool     `json:"supports_cache_read,omitempty"`
+	SupportsCacheWrite5m       bool     `json:"supports_cache_write_5m,omitempty"`
+	SupportsCacheWrite1h       bool     `json:"supports_cache_write_1h,omitempty"`
 }
 
 // AutoRouteRollout limits a virtual Auto model to an explicit commercial
@@ -259,6 +260,9 @@ func (c *AutoChannelConfig) Validate() error {
 	}
 	if contract.SupportsParallelTools && !contract.SupportsTools {
 		return fmt.Errorf("auto.contract cannot support parallel tools without tools")
+	}
+	if contract.SupportsRequiredToolChoice && !contract.SupportsTools {
+		return fmt.Errorf("auto.contract cannot support required tool choice without tools")
 	}
 	if (contract.SupportsCacheWrite5m || contract.SupportsCacheWrite1h) && !contract.SupportsCacheRead {
 		return fmt.Errorf("auto.contract cannot support cache write without cache read")

@@ -43,11 +43,14 @@ formal EvalScope。
 
 DeepSeek enabled-thinking profile 的阻塞已用官方 API 最小对照确认：相同 low-effort tool
 请求在 `tool_choice=required` 时稳定返回 `Thinking mode does not support this tool_choice`，
-改为 `tool_choice=auto` 则正常产生目标 tool call。当前不是“thinking 不支持 tools”，而是现有
-二值 tools capability 无法表达 forced-choice 限制。认证不得为了放行而删除 required 探针；
-后续应明确公开 contract 是否承诺 forced choice，并在 contract、候选 capability、canonical
-requirements 和路由硬过滤中使用同一粒度。粒度完成前 DeepSeek enabled profile 保持
-ineligible，或由完整支持该语义的稳定候选覆盖。
+改为 `tool_choice=auto` 则正常产生目标 tool call。当前不是“thinking 不支持 tools”，而是
+generic tools 与 forced choice 的能力边界不同。该边界现已用最小的
+`supports_required_tool_choice` 布尔能力贯通公开 contract、模型能力、canonical requirements、
+profile identity、认证 probe 和路由硬过滤：普通 tools profile 使用 `auto`，只有公开 contract
+承诺 required 时才运行 `required`/Claude `any` 探针；不支持者在 transport 前以
+`required_tool_choice_unsupported` 精确排除。provider probe revision 已提升，禁止复用旧认证
+结果。全仓 1,986 项与带 race 的 60 项 gateway process 合同通过；DeepSeek enabled profiles
+仍需用新二进制重新认证，旧 BLOCKED evidence 不自动改写为 ready。
 
 单项验收按“组件先通过、组合最后执行”重新运行：真实 gateway 子进程的完整协议矩阵、
 service/routeplan/relay 的 815 项、relaykit 10 个转换包、client runner/audit/session/load 的

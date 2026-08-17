@@ -117,7 +117,11 @@ type autoCandidateEvidenceTarget struct {
 }
 
 func autoCandidateProfileKey(requirements routeplan.Requirements) string {
-	return requirements.ThinkingMode + "\x00" + requirements.ResolvedEffort
+	requiredToolChoice := "0"
+	if requirements.RequiredToolChoice {
+		requiredToolChoice = "1"
+	}
+	return requirements.ThinkingMode + "\x00" + requirements.ResolvedEffort + "\x00" + requiredToolChoice
 }
 
 func buildAutoCandidateEvidenceSnapshot(
@@ -163,7 +167,8 @@ func buildAutoCandidateEvidenceSnapshot(
 		MaxOutputTokens: config.Contract.MaxOutputTokens, ThinkingModes: config.Contract.ThinkingModes,
 		EffortLevels: config.Contract.EffortLevels, DefaultThinkingMode: config.Contract.DefaultThinkingMode,
 		DefaultEffort: config.Contract.DefaultEffort, MinimumReadyCandidates: config.Contract.MinimumReadyCandidates,
-		Tools: config.Contract.SupportsTools, ParallelTools: config.Contract.SupportsParallelTools,
+		Tools: config.Contract.SupportsTools, RequiredToolChoice: config.Contract.SupportsRequiredToolChoice,
+		ParallelTools:    config.Contract.SupportsParallelTools,
 		StructuredOutput: config.Contract.SupportsStructured, Streaming: config.Contract.SupportsStreaming,
 		CacheRead: config.Contract.SupportsCacheRead, CacheWrite5m: config.Contract.SupportsCacheWrite5m,
 		CacheWrite1h: config.Contract.SupportsCacheWrite1h,

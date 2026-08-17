@@ -55,6 +55,30 @@ func TestDeterministicPlannerFiltersHardConstraintsBeforeSelectingDefault(t *tes
 	assert.Equal(t, []ReasonCode{ReasonToolsUnsupported}, plan.Rejections[0].Reasons)
 }
 
+func TestDeterministicPlannerFiltersRequiredToolChoicePrecisely(t *testing.T) {
+	route := validRoute()
+	route.Candidates[1].Capabilities.RequiredToolChoice = true
+	plan, err := NewDeterministicPlanner().Plan(t.Context(), Request{
+		Route: route, Contract: validContract(), PrivacyMode: PrivacyModeZeroDataRetention,
+		Requirements: Requirements{ThinkingMode: ThinkingDisabled, Tools: true, RequiredToolChoice: true},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "fallback", plan.Selected.CandidateID)
+	require.Len(t, plan.Rejections, 1)
+	assert.Equal(t, []ReasonCode{ReasonRequiredToolChoiceUnsupported}, plan.Rejections[0].Reasons)
+}
+
+func TestDeterministicPlannerRejectsRequiredToolChoiceOutsideContract(t *testing.T) {
+	contract := validContract()
+	contract.RequiredToolChoice = false
+	_, err := NewDeterministicPlanner().Plan(t.Context(), Request{
+		Route: validRoute(), Contract: contract, PrivacyMode: PrivacyModeZeroDataRetention,
+		Requirements: Requirements{ThinkingMode: ThinkingDisabled, Tools: true, RequiredToolChoice: true},
+	})
+	require.ErrorIs(t, err, ErrContractViolation)
+	assert.ErrorContains(t, err, "required tool choice is not supported")
+}
+
 func TestResolveContractDefaultsUsesVirtualModelControls(t *testing.T) {
 	t.Parallel()
 	contract := &VirtualModelContract{
@@ -687,6 +711,7 @@ func validContract() *VirtualModelContract {
 		DefaultThinkingMode: ThinkingEnabled,
 		DefaultEffort:       EffortHigh,
 		Tools:               true,
+		RequiredToolChoice:  true,
 		ParallelTools:       true,
 		StructuredOutput:    true,
 		Streaming:           true,

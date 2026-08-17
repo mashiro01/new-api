@@ -193,6 +193,7 @@ func TestBuildAutoCandidateProbePlanBuildsProtocolSpecificFeatureRequests(t *tes
 				assert.True(t, stream.StreamOptions.IncludeUsage)
 				tools := cases["tools"].Request.(*dto.GeneralOpenAIRequest)
 				assert.Len(t, tools.Tools, 1)
+				assert.Equal(t, "auto", tools.ToolChoice)
 				require.NotNil(t, tools.ParallelTooCalls)
 				assert.False(t, *tools.ParallelTooCalls)
 				parallel := cases["parallel-tools"].Request.(*dto.GeneralOpenAIRequest)
@@ -209,7 +210,7 @@ func TestBuildAutoCandidateProbePlanBuildsProtocolSpecificFeatureRequests(t *tes
 			protocol: model.ModelProtocolOpenAIResponses,
 			assert: func(t *testing.T, cases map[string]autoCandidateProbeSpec) {
 				tools := cases["tools"].Request.(*dto.OpenAIResponsesRequest)
-				assert.JSONEq(t, `"required"`, string(tools.ToolChoice))
+				assert.JSONEq(t, `"auto"`, string(tools.ToolChoice))
 				assert.Contains(t, string(tools.Tools), "probe_echo")
 				parallel := cases["parallel-tools"].Request.(*dto.OpenAIResponsesRequest)
 				assert.JSONEq(t, `true`, string(parallel.ParallelToolCalls))
@@ -225,6 +226,7 @@ func TestBuildAutoCandidateProbePlanBuildsProtocolSpecificFeatureRequests(t *tes
 				tools := cases["tools"].Request.(*dto.ClaudeRequest)
 				assert.Len(t, tools.GetTools(), 1)
 				toolChoice := tools.ToolChoice.(*dto.ClaudeToolChoice)
+				assert.Equal(t, "auto", toolChoice.Type)
 				assert.True(t, toolChoice.DisableParallelToolUse)
 				parallel := cases["parallel-tools"].Request.(*dto.ClaudeRequest)
 				assert.Len(t, parallel.GetTools(), 2)
@@ -255,6 +257,41 @@ func TestBuildAutoCandidateProbePlanBuildsProtocolSpecificFeatureRequests(t *tes
 				cases[spec.ID] = spec
 			}
 			test.assert(t, cases)
+		})
+	}
+}
+
+func TestBuildAutoCandidateProbePlanUsesRequiredToolChoiceOnlyForRequiredProfile(t *testing.T) {
+	tests := []struct {
+		name       string
+		protocol   string
+		assertMode func(*testing.T, dto.Request)
+	}{
+		{name: "openai chat", protocol: model.ModelProtocolOpenAIChat, assertMode: func(t *testing.T, request dto.Request) {
+			assert.Equal(t, "required", request.(*dto.GeneralOpenAIRequest).ToolChoice)
+		}},
+		{name: "openai responses", protocol: model.ModelProtocolOpenAIResponses, assertMode: func(t *testing.T, request dto.Request) {
+			assert.JSONEq(t, `"required"`, string(request.(*dto.OpenAIResponsesRequest).ToolChoice))
+		}},
+		{name: "anthropic messages", protocol: model.ModelProtocolAnthropicMessages, assertMode: func(t *testing.T, request dto.Request) {
+			assert.Equal(t, "any", request.(*dto.ClaudeRequest).ToolChoice.(*dto.ClaudeToolChoice).Type)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			plan, err := buildAutoCandidateProbePlan("required-probe", test.protocol, "", model.ModelCapabilities{
+				ContextWindowTokens: 100_000, MaxOutputTokens: 10_000,
+				Protocols: []string{test.protocol}, Tools: true, RequiredToolChoice: true,
+				Reasoning: true, ThinkingModes: []string{routeplan.ThinkingDisabled},
+			}, routeplan.Requirements{ThinkingMode: routeplan.ThinkingDisabled, RequiredToolChoice: true})
+			require.NoError(t, err)
+			for _, spec := range plan.Cases {
+				if spec.ID == "tools" {
+					test.assertMode(t, spec.Request)
+					return
+				}
+			}
+			t.Fatal("tools probe not found")
 		})
 	}
 }

@@ -178,7 +178,7 @@ func buildAutoCandidateProbePlan(
 		if err != nil {
 			return autoCandidateProbePlan{}, err
 		}
-		if err := applyAutoCandidateToolProbe(request, false); err != nil {
+		if err := applyAutoCandidateToolProbe(request, false, requirements.RequiredToolChoice); err != nil {
 			return autoCandidateProbePlan{}, err
 		}
 		if err := addRequest("tools", "tools", autoProbeEvidenceToolCall, false, request); err != nil {
@@ -190,7 +190,7 @@ func buildAutoCandidateProbePlan(
 		if err != nil {
 			return autoCandidateProbePlan{}, err
 		}
-		if err := applyAutoCandidateToolProbe(request, true); err != nil {
+		if err := applyAutoCandidateToolProbe(request, true, requirements.RequiredToolChoice); err != nil {
 			return autoCandidateProbePlan{}, err
 		}
 		if err := addRequest("parallel-tools", "parallel-tools", autoProbeEvidenceParallelToolCalls, false, request); err != nil {
@@ -422,7 +422,7 @@ func newAutoCandidateProbeRequest(modelName, targetProtocol string, maxTokens ui
 	}
 }
 
-func applyAutoCandidateToolProbe(request dto.Request, parallel bool) error {
+func applyAutoCandidateToolProbe(request dto.Request, parallel, requiredToolChoice bool) error {
 	toolNames := []string{"probe_echo"}
 	prompt := "Call probe_echo once with value probe-ok."
 	if parallel {
@@ -438,7 +438,10 @@ func applyAutoCandidateToolProbe(request dto.Request, parallel bool) error {
 	switch typed := request.(type) {
 	case *dto.GeneralOpenAIRequest:
 		typed.Messages[0].Content = prompt
-		typed.ToolChoice = "required"
+		typed.ToolChoice = "auto"
+		if requiredToolChoice {
+			typed.ToolChoice = "required"
+		}
 		typed.ParallelTooCalls = common.GetPointer(parallel)
 		for _, name := range toolNames {
 			typed.Tools = append(typed.Tools, dto.ToolCallRequest{
@@ -462,7 +465,11 @@ func applyAutoCandidateToolProbe(request dto.Request, parallel bool) error {
 		if err != nil {
 			return fmt.Errorf("encode responses tool probe tools: %w", err)
 		}
-		toolChoice, err := common.Marshal("required")
+		toolChoiceValue := "auto"
+		if requiredToolChoice {
+			toolChoiceValue = "required"
+		}
+		toolChoice, err := common.Marshal(toolChoiceValue)
 		if err != nil {
 			return fmt.Errorf("encode responses tool choice: %w", err)
 		}
@@ -483,7 +490,11 @@ func applyAutoCandidateToolProbe(request dto.Request, parallel bool) error {
 			})
 		}
 		typed.Tools = tools
-		typed.ToolChoice = &dto.ClaudeToolChoice{Type: "any", DisableParallelToolUse: !parallel}
+		choiceType := "auto"
+		if requiredToolChoice {
+			choiceType = "any"
+		}
+		typed.ToolChoice = &dto.ClaudeToolChoice{Type: choiceType, DisableParallelToolUse: !parallel}
 	default:
 		return fmt.Errorf("auto candidate tool probe has unsupported request type %T", request)
 	}

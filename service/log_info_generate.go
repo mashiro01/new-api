@@ -213,6 +213,7 @@ func AppendAutoRoutePlanAdminInfo(ctx *gin.Context, adminInfo map[string]interfa
 			"input_tokens":            record.Requirements.InputTokens,
 			"max_output_tokens":       record.Requirements.MaxOutputTokens,
 			"tools":                   record.Requirements.Tools,
+			"required_tool_choice":    record.Requirements.RequiredToolChoice,
 			"parallel_tools":          record.Requirements.ParallelTools,
 			"structured_output":       record.Requirements.StructuredOutput,
 			"reasoning":               record.Requirements.Reasoning,

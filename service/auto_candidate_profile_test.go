@@ -70,6 +70,14 @@ func TestResolveAutoCandidateProfileSpecSeparatesIdentityAndBehaviorRevision(t *
 		capabilities, "probe-suite-v1")
 	require.NoError(t, err)
 	assert.NotEqual(t, first.ProfileID, effortChange.ProfileID)
+
+	capabilities.Capabilities.Tools = true
+	capabilities.Capabilities.RequiredToolChoice = true
+	requiredChoice, err := ResolveAutoCandidateProfileSpec(physical, candidate,
+		routeplan.Requirements{ThinkingMode: routeplan.ThinkingEnabled, ResolvedEffort: routeplan.EffortHigh, RequiredToolChoice: true},
+		capabilities, "probe-suite-v1")
+	require.NoError(t, err)
+	assert.NotEqual(t, first.ProfileID, requiredChoice.ProfileID)
 }
 
 func TestResolveAutoCandidateProfileSpecCanonicalizesJSONConfiguration(t *testing.T) {
@@ -146,4 +154,16 @@ func TestAutoCandidateProfileRequirementsSeparatesEffortProfiles(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []routeplan.Requirements{{ThinkingMode: routeplan.ThinkingDisabled}}, profiles)
+}
+
+func TestAutoCandidateProfileRequirementsSeparatesRequiredToolChoice(t *testing.T) {
+	profiles, err := AutoCandidateProfileRequirements(model.ModelCapabilities{
+		ContextWindowTokens: 100, MaxOutputTokens: 10,
+		Protocols: []string{dto.AutoTargetOpenAIChat}, Tools: true, RequiredToolChoice: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []routeplan.Requirements{
+		{ThinkingMode: routeplan.ThinkingDisabled},
+		{ThinkingMode: routeplan.ThinkingDisabled, RequiredToolChoice: true},
+	}, profiles)
 }

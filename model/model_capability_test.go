@@ -20,17 +20,18 @@ func TestParseModelCapabilitiesValidatesStaticBoundary(t *testing.T) {
 		{name: "unknown", value: "null"},
 		{
 			name:  "complete coding model",
-			value: `{"context_window_tokens":262144,"max_output_tokens":32768,"protocols":[" OPENAI-RESPONSES ","anthropic-messages"],"thinking_modes":["enabled","disabled"],"effort_levels":["low","high"],"tools":true,"parallel_tools":true,"structured_output":true,"reasoning":true,"streaming":true,"cache_read":true,"cache_write_5m":true}`,
+			value: `{"context_window_tokens":262144,"max_output_tokens":32768,"protocols":[" OPENAI-RESPONSES ","anthropic-messages"],"thinking_modes":["enabled","disabled"],"effort_levels":["low","high"],"tools":true,"required_tool_choice":true,"parallel_tools":true,"structured_output":true,"reasoning":true,"streaming":true,"cache_read":true,"cache_write_5m":true}`,
 			expected: &ModelCapabilities{
 				ContextWindowTokens: 262144, MaxOutputTokens: 32768,
 				Protocols:     []string{ModelProtocolOpenAIResponses, ModelProtocolAnthropicMessages},
 				ThinkingModes: []string{"enabled", "disabled"}, EffortLevels: []string{"low", "high"},
-				Tools: true, ParallelTools: true, StructuredOutput: true, Reasoning: true,
+				Tools: true, RequiredToolChoice: true, ParallelTools: true, StructuredOutput: true, Reasoning: true,
 				Streaming: true, CacheRead: true, CacheWrite5m: true,
 			},
 		},
 		{name: "invalid token limits", value: `{"context_window_tokens":100,"max_output_tokens":101,"protocols":["openai-chat"]}`, errorText: "invalid token limits"},
 		{name: "parallel tools without tools", value: `{"context_window_tokens":100,"max_output_tokens":10,"protocols":["openai-chat"],"parallel_tools":true}`, errorText: "parallel tools"},
+		{name: "required tool choice without tools", value: `{"context_window_tokens":100,"max_output_tokens":10,"protocols":["openai-chat"],"required_tool_choice":true}`, errorText: "required tool choice"},
 		{name: "cache write without read", value: `{"context_window_tokens":100,"max_output_tokens":10,"protocols":["openai-chat"],"cache_write_1h":true}`, errorText: "cache writes"},
 	}
 	for _, item := range tests {

@@ -182,6 +182,34 @@ func TestPlanAutoChannelSkipsDisabledDefault(t *testing.T) {
 	assert.Contains(t, plan.Rejections[0].Reasons, routeplan.ReasonUnavailable)
 }
 
+func TestPlanAutoChannelFallsBackWhenCandidateLacksRequiredToolChoice(t *testing.T) {
+	db := setupAutoChannelTestDB(t)
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 10, Type: constant.ChannelTypeOpenAI, Key: "key-a", Models: "upstream-a", Status: common.ChannelStatusEnabled},
+		{Id: 20, Type: constant.ChannelTypeOpenAI, Key: "key-b", Models: "upstream-b", Status: common.ChannelStatusEnabled},
+	}).Error)
+	requiredCapabilities := model.JSONValue(`{"context_window_tokens":200000,"max_output_tokens":32000,"protocols":["openai-responses"],"thinking_modes":["enabled","disabled"],"effort_levels":["low","medium","high","xhigh","max"],"tools":true,"required_tool_choice":true,"reasoning":true,"streaming":true}`)
+	require.NoError(t, db.Create(&model.Model{
+		ModelName: "upstream-b", NameRule: model.NameRuleExact, Capabilities: requiredCapabilities, Status: 1,
+	}).Error)
+	auto := autoChannelForTest(t, 100, []dto.AutoChannelCandidate{
+		autoCandidateForTest("primary", 10, "upstream-a"),
+		autoCandidateForTest("fallback", 20, "upstream-b"),
+	})
+	settings := auto.GetOtherSettings()
+	settings.Auto.Contract.SupportsRequiredToolChoice = true
+	auto.SetOtherSettings(settings)
+
+	plan, err := PlanAutoChannel(t.Context(), auto, "coding-auto", "/v1/responses",
+		&dto.OpenAIResponsesRequest{Model: "coding-auto"}, "",
+		routeplan.Requirements{ThinkingMode: routeplan.ThinkingDisabled, Tools: true, RequiredToolChoice: true})
+
+	require.NoError(t, err)
+	assert.Equal(t, "fallback", plan.Selected.CandidateID)
+	require.Len(t, plan.Rejections, 1)
+	assert.Contains(t, plan.Rejections[0].Reasons, routeplan.ReasonRequiredToolChoiceUnsupported)
+}
+
 func TestPlanAutoChannelRejectsProtocolMissingFromModelCapabilities(t *testing.T) {
 	db := setupAutoChannelTestDB(t)
 	require.NoError(t, db.Create(&model.Channel{

@@ -77,13 +77,16 @@ func ContractProfileRequirements(contract *VirtualModelContract) ([]Requirements
 	}
 	profiles := make([]Requirements, 0, 1+len(effortLevels))
 	if slices.Contains(thinkingModes, ThinkingDisabled) {
-		profiles = append(profiles, Requirements{ThinkingMode: ThinkingDisabled})
+		profiles = append(profiles, Requirements{
+			ThinkingMode: ThinkingDisabled, RequiredToolChoice: contract.RequiredToolChoice,
+		})
 	}
 	if slices.Contains(thinkingModes, ThinkingEnabled) {
 		for _, effort := range VirtualEffortLevels {
 			if slices.Contains(effortLevels, effort) {
 				profiles = append(profiles, Requirements{
 					ThinkingMode: ThinkingEnabled, ResolvedEffort: effort, Reasoning: true,
+					RequiredToolChoice: contract.RequiredToolChoice,
 				})
 			}
 		}

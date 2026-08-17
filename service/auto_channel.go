@@ -198,6 +198,7 @@ func planAutoChannel(
 				ContextWindowTokens: modelCapabilities.ContextWindowTokens,
 				MaxOutputTokens:     modelCapabilities.MaxOutputTokens,
 				Tools:               modelCapabilities.Tools,
+				RequiredToolChoice:  modelCapabilities.RequiredToolChoice,
 				ParallelTools:       modelCapabilities.ParallelTools,
 				StructuredOutput:    modelCapabilities.StructuredOutput,
 				Reasoning:           modelCapabilities.Reasoning,
@@ -211,6 +212,9 @@ func planAutoChannel(
 		}
 		if !slices.Contains(modelCapabilities.Protocols, configured.TargetProtocol) {
 			candidate.EligibilityFailure = routeplan.ReasonIncompatibleProtocol
+		}
+		if candidate.EligibilityFailure == "" && requirements.RequiredToolChoice && !modelCapabilities.RequiredToolChoice {
+			candidate.EligibilityFailure = routeplan.ReasonRequiredToolChoiceUnsupported
 		}
 		if health, exists := healthStates[configured.ChannelID]; exists {
 			now := common.GetTimestamp()
@@ -399,7 +403,8 @@ func autoVirtualModelContract(configured *dto.AutoVirtualModelContract) *routepl
 		MaxOutputTokens: configured.MaxOutputTokens, ThinkingModes: configured.ThinkingModes,
 		EffortLevels: configured.EffortLevels, DefaultThinkingMode: configured.DefaultThinkingMode,
 		DefaultEffort: configured.DefaultEffort, MinimumReadyCandidates: configured.MinimumReadyCandidates,
-		Tools: configured.SupportsTools, ParallelTools: configured.SupportsParallelTools,
+		Tools: configured.SupportsTools, RequiredToolChoice: configured.SupportsRequiredToolChoice,
+		ParallelTools:    configured.SupportsParallelTools,
 		StructuredOutput: configured.SupportsStructured, Streaming: configured.SupportsStreaming,
 		CacheRead: configured.SupportsCacheRead, CacheWrite5m: configured.SupportsCacheWrite5m,
 		CacheWrite1h: configured.SupportsCacheWrite1h,

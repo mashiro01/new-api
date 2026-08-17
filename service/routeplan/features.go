@@ -197,6 +197,8 @@ func ExtractRequirements(request dto.Request, meta *relaytypes.TokenCountMeta, i
 	switch typed := request.(type) {
 	case *dto.GeneralOpenAIRequest:
 		requirements.IngressProtocol = ProtocolOpenAIChat
+		toolChoice, _ := typed.ToolChoice.(string)
+		requirements.RequiredToolChoice = strings.EqualFold(strings.TrimSpace(toolChoice), "required")
 		requirements.StructuredOutput = typed.ResponseFormat != nil
 		requirements.Reasoning = typed.ReasoningEffort != "" || rawPresent(typed.Reasoning) || rawPresent(typed.EnableThinking)
 		rawEffort = typed.ReasoningEffort
@@ -217,15 +219,24 @@ func ExtractRequirements(request dto.Request, meta *relaytypes.TokenCountMeta, i
 			requirements.ToolContinuation = strings.EqualFold(strings.TrimSpace(last.Role), "tool") || last.ToolCallId != ""
 		}
 	case *dto.OpenAIResponsesRequest:
-		rawEffort = applyResponsesRequirements(&requirements, typed.Input, typed.Tools, typed.Text,
+		rawEffort = applyResponsesRequirements(&requirements, typed.Input, typed.Tools, typed.ToolChoice, typed.Text,
 			typed.ParallelToolCalls, typed.EnableThinking, typed.Reasoning,
 			typed.PromptCacheKey, typed.PromptCacheOptions, typed.PromptCacheRetention)
 	case *dto.OpenAIResponsesCompactionRequest:
-		rawEffort = applyResponsesRequirements(&requirements, typed.Input, typed.Tools, typed.Text,
+		rawEffort = applyResponsesRequirements(&requirements, typed.Input, typed.Tools, nil, typed.Text,
 			typed.ParallelToolCalls, nil, typed.Reasoning,
 			typed.PromptCacheKey, typed.PromptCacheOptions, typed.PromptCacheRetention)
 	case *dto.ClaudeRequest:
 		requirements.IngressProtocol = ProtocolAnthropicMessages
+		switch choice := typed.ToolChoice.(type) {
+		case *dto.ClaudeToolChoice:
+			requirements.RequiredToolChoice = choice != nil && strings.EqualFold(strings.TrimSpace(choice.Type), "any")
+		case dto.ClaudeToolChoice:
+			requirements.RequiredToolChoice = strings.EqualFold(strings.TrimSpace(choice.Type), "any")
+		case map[string]any:
+			choiceType, _ := choice["type"].(string)
+			requirements.RequiredToolChoice = strings.EqualFold(strings.TrimSpace(choiceType), "any")
+		}
 		requirements.StructuredOutput = rawPresent(typed.OutputConfig) || rawPresent(typed.OutputFormat)
 		requirements.Reasoning = typed.Thinking != nil
 		rawEffort = typed.GetEfforts()
@@ -258,6 +269,7 @@ func ExtractRequirements(request dto.Request, meta *relaytypes.TokenCountMeta, i
 	} else {
 		requirements.RequestedEffort = strings.ToLower(strings.TrimSpace(rawEffort))
 	}
+	requirements.Tools = requirements.Tools || requirements.RequiredToolChoice
 	requirements.Reasoning = requirements.ThinkingMode == ThinkingEnabled
 	requirements.RequestedThinkingMode = requirements.ThinkingMode
 	requirements.ResolvedEffort = requirements.RequestedEffort
@@ -266,12 +278,16 @@ func ExtractRequirements(request dto.Request, meta *relaytypes.TokenCountMeta, i
 
 func applyResponsesRequirements(
 	requirements *Requirements,
-	input, tools, text, parallelToolCalls, enableThinking []byte,
+	input, tools, toolChoice, text, parallelToolCalls, enableThinking []byte,
 	reasoning *dto.Reasoning,
 	promptCacheKey, promptCacheOptions, promptCacheRetention []byte,
 ) string {
 	requirements.IngressProtocol = ProtocolOpenAIResponses
 	requirements.Tools = rawPresent(tools)
+	var toolChoiceValue string
+	if rawPresent(toolChoice) && common.Unmarshal(toolChoice, &toolChoiceValue) == nil {
+		requirements.RequiredToolChoice = strings.EqualFold(strings.TrimSpace(toolChoiceValue), "required")
+	}
 	requirements.StructuredOutput = rawPresent(text)
 	requirements.Reasoning = reasoning != nil || rawPresent(enableThinking)
 	rawEffort := ""

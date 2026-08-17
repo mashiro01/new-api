@@ -43,6 +43,7 @@ type Requirements struct {
 	InputTokens           int64
 	MaxOutputTokens       int64
 	Tools                 bool
+	RequiredToolChoice    bool
 	ToolContinuation      bool
 	ParallelTools         bool
 	StructuredOutput      bool
@@ -71,6 +72,7 @@ type VirtualModelContract struct {
 	DefaultEffort          string
 	MinimumReadyCandidates int
 	Tools                  bool
+	RequiredToolChoice     bool
 	ParallelTools          bool
 	StructuredOutput       bool
 	Streaming              bool
@@ -83,6 +85,7 @@ type Capabilities struct {
 	ContextWindowTokens int64
 	MaxOutputTokens     int64
 	Tools               bool
+	RequiredToolChoice  bool
 	ParallelTools       bool
 	StructuredOutput    bool
 	Reasoning           bool
@@ -191,31 +194,32 @@ const (
 	ReasonCapacityHeadroom   ReasonCode = "capacity_headroom"
 	ReasonSemanticRouter     ReasonCode = "semantic_router"
 
-	ReasonUnavailable             ReasonCode = "unavailable"
-	ReasonCircuitOpen             ReasonCode = "circuit_open"
-	ReasonCapacityFull            ReasonCode = "capacity_full"
-	ReasonRateLimitCooldown       ReasonCode = "rate_limit_cooldown"
-	ReasonIncompatibleProtocol    ReasonCode = "incompatible_protocol"
-	ReasonPrivacyUnsupported      ReasonCode = "privacy_unsupported"
-	ReasonContextTooLarge         ReasonCode = "context_too_large"
-	ReasonOutputTooLarge          ReasonCode = "output_too_large"
-	ReasonToolsUnsupported        ReasonCode = "tools_unsupported"
-	ReasonParallelUnsupported     ReasonCode = "parallel_tools_unsupported"
-	ReasonStructuredUnsupported   ReasonCode = "structured_output_unsupported"
-	ReasonReasoningUnsupported    ReasonCode = "reasoning_unsupported"
-	ReasonStreamingUnsupported    ReasonCode = "streaming_unsupported"
-	ReasonCacheReadUnsupported    ReasonCode = "cache_read_unsupported"
-	ReasonCacheWrite5mUnsupported ReasonCode = "cache_write_5m_unsupported"
-	ReasonCacheWrite1hUnsupported ReasonCode = "cache_write_1h_unsupported"
-	ReasonThinkingModeUnsupported ReasonCode = "thinking_mode_unsupported"
-	ReasonEffortUnsupported       ReasonCode = "effort_unsupported"
-	ReasonProfileMissing          ReasonCode = "profile_missing"
-	ReasonProfileIneligible       ReasonCode = "profile_ineligible"
-	ReasonProfileStale            ReasonCode = "profile_stale"
-	ReasonProfileMismatch         ReasonCode = "profile_mismatch"
-	ReasonContextEvidenceMissing  ReasonCode = "context_evidence_missing"
-	ReasonContextEvidenceStale    ReasonCode = "context_evidence_stale"
-	ReasonContextEvidenceMismatch ReasonCode = "context_evidence_mismatch"
+	ReasonUnavailable                   ReasonCode = "unavailable"
+	ReasonCircuitOpen                   ReasonCode = "circuit_open"
+	ReasonCapacityFull                  ReasonCode = "capacity_full"
+	ReasonRateLimitCooldown             ReasonCode = "rate_limit_cooldown"
+	ReasonIncompatibleProtocol          ReasonCode = "incompatible_protocol"
+	ReasonPrivacyUnsupported            ReasonCode = "privacy_unsupported"
+	ReasonContextTooLarge               ReasonCode = "context_too_large"
+	ReasonOutputTooLarge                ReasonCode = "output_too_large"
+	ReasonToolsUnsupported              ReasonCode = "tools_unsupported"
+	ReasonRequiredToolChoiceUnsupported ReasonCode = "required_tool_choice_unsupported"
+	ReasonParallelUnsupported           ReasonCode = "parallel_tools_unsupported"
+	ReasonStructuredUnsupported         ReasonCode = "structured_output_unsupported"
+	ReasonReasoningUnsupported          ReasonCode = "reasoning_unsupported"
+	ReasonStreamingUnsupported          ReasonCode = "streaming_unsupported"
+	ReasonCacheReadUnsupported          ReasonCode = "cache_read_unsupported"
+	ReasonCacheWrite5mUnsupported       ReasonCode = "cache_write_5m_unsupported"
+	ReasonCacheWrite1hUnsupported       ReasonCode = "cache_write_1h_unsupported"
+	ReasonThinkingModeUnsupported       ReasonCode = "thinking_mode_unsupported"
+	ReasonEffortUnsupported             ReasonCode = "effort_unsupported"
+	ReasonProfileMissing                ReasonCode = "profile_missing"
+	ReasonProfileIneligible             ReasonCode = "profile_ineligible"
+	ReasonProfileStale                  ReasonCode = "profile_stale"
+	ReasonProfileMismatch               ReasonCode = "profile_mismatch"
+	ReasonContextEvidenceMissing        ReasonCode = "context_evidence_missing"
+	ReasonContextEvidenceStale          ReasonCode = "context_evidence_stale"
+	ReasonContextEvidenceMismatch       ReasonCode = "context_evidence_mismatch"
 )
 
 type Rejection struct {

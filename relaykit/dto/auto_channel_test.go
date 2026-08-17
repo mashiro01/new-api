@@ -34,6 +34,9 @@ func TestAutoChannelConfigValidate(t *testing.T) {
 		}},
 		{name: "invalid route privacy", mutate: func(config *AutoChannelConfig) { config.PrivacyMode = "private-ish" }, wantErr: "privacy_mode"},
 		{name: "missing virtual model contract", mutate: func(config *AutoChannelConfig) { config.Contract = nil }, wantErr: "auto.contract is required"},
+		{name: "required tool choice without tools", mutate: func(config *AutoChannelConfig) {
+			config.Contract.SupportsRequiredToolChoice = true
+		}, wantErr: "required tool choice without tools"},
 		{name: "missing default", mutate: func(config *AutoChannelConfig) { config.DefaultCandidate = "missing" }, wantErr: "is not configured"},
 		{name: "duplicate candidate", mutate: func(config *AutoChannelConfig) { config.Candidates = append(config.Candidates, config.Candidates[0]) }, wantErr: "duplicates id"},
 		{name: "invalid candidate id", mutate: func(config *AutoChannelConfig) { config.Candidates[0].ID = "model,spoofed" }, wantErr: "invalid id"},

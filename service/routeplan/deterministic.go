@@ -141,6 +141,9 @@ func validateContract(contract *VirtualModelContract, requirements Requirements)
 	if requirements.Tools && !contract.Tools {
 		return fmt.Errorf("%w: tools are not supported", ErrContractViolation)
 	}
+	if requirements.RequiredToolChoice && !contract.RequiredToolChoice {
+		return fmt.Errorf("%w: required tool choice is not supported", ErrContractViolation)
+	}
 	if requirements.ParallelTools && !contract.ParallelTools {
 		return fmt.Errorf("%w: parallel tools are not supported", ErrContractViolation)
 	}
@@ -201,6 +204,9 @@ func validateRequest(request Request) error {
 			candidate.ProfileID < 0 || candidate.ProfileRevision < 0 || (candidate.ProfileID == 0) != (candidate.ProfileRevision == 0) {
 			return fmt.Errorf("%w: candidate rank and token limits are invalid", ErrInvalidRoute)
 		}
+		if candidate.Capabilities.RequiredToolChoice && !candidate.Capabilities.Tools {
+			return fmt.Errorf("%w: candidate cannot support required tool choice without tools", ErrInvalidRoute)
+		}
 		switch candidate.Compatibility {
 		case CompatibilityLossless, CompatibilityAuthorizedLossy, CompatibilityIncompatible:
 		default:
@@ -243,6 +249,10 @@ func rejectionReasons(request Request, candidate Candidate) []ReasonCode {
 	}
 	if request.Requirements.Tools && !candidate.Capabilities.Tools {
 		reasons = append(reasons, ReasonToolsUnsupported)
+	}
+	if request.Requirements.RequiredToolChoice && !candidate.Capabilities.RequiredToolChoice &&
+		candidate.EligibilityFailure != ReasonRequiredToolChoiceUnsupported {
+		reasons = append(reasons, ReasonRequiredToolChoiceUnsupported)
 	}
 	if request.Requirements.ParallelTools && !candidate.Capabilities.ParallelTools {
 		reasons = append(reasons, ReasonParallelUnsupported)

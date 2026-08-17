@@ -17,7 +17,7 @@ import (
 const (
 	autoCandidateContextCapacitySchemaVersion = "auto-candidate-context-capacity-v2"
 	AutoCandidateContextCapacityProbeRevision = "auto-candidate-context-capacity-v7-contract-ladder-native-calibration"
-	AutoCandidateProviderProbeRevision        = "auto-candidate-provider-probe-v4"
+	AutoCandidateProviderProbeRevision        = "auto-candidate-provider-probe-v5-required-tool-choice"
 	AutoCandidateGatewayTransportRevision     = "gateway-transport-conformance-v1"
 	AutoCandidateProfileProbeSuiteRevision    = AutoCandidateProviderProbeRevision + "+" + AutoCandidateGatewayTransportRevision + "+" + AutoCandidateContextCapacityProbeRevision
 )

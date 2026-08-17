@@ -65,6 +65,24 @@ func TestExtractRequirementsHonorsExplicitResponsesParallelFalse(t *testing.T) {
 	assert.Equal(t, "medium", requirements.RequestedEffort)
 }
 
+func TestExtractRequirementsCapturesRequiredToolChoice(t *testing.T) {
+	tests := []struct {
+		name    string
+		request dto.Request
+	}{
+		{name: "openai chat", request: &dto.GeneralOpenAIRequest{ToolChoice: "required"}},
+		{name: "openai responses", request: &dto.OpenAIResponsesRequest{ToolChoice: json.RawMessage(`"required"`)}},
+		{name: "anthropic messages", request: &dto.ClaudeRequest{ToolChoice: map[string]any{"type": "any"}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requirements := ExtractRequirements(test.request, nil, 1, false)
+			assert.True(t, requirements.RequiredToolChoice)
+			assert.True(t, requirements.Tools)
+		})
+	}
+}
+
 func TestExtractRequirementsMarksOnlyAnOpenToolContinuation(t *testing.T) {
 	tests := []struct {
 		name     string
