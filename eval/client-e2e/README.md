@@ -107,3 +107,11 @@ These measurements describe local gateway overhead and accounting behavior
 only. They are not provider latency, provider capacity, routing-quality,
 production-throughput or model-quality evidence. No latency release threshold
 is applied until a repeatable fixed-model baseline is frozen.
+
+The process fixture also samples the gateway child process around every rung.
+It records elapsed time, requests per second, CPU peak, RSS baseline/peak/post,
+and FD/TCP baseline/peak/post, then requires FD and TCP counts to recover within
+the rung's bounded connection allowance. Linux uses native process counters;
+macOS uses a process-scoped `lsof` estimate when the bundled gopsutil version
+does not implement those counters. CPU and RSS remain descriptive until a
+repeatable baseline is frozen.

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/glebarez/sqlite"
+	"github.com/shirou/gopsutil/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -465,7 +467,7 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 							"-repetitions", fmt.Sprint(requestsPerRung), "-out", resultsPath,
 						)
 						run.Env = append(os.Environ(), "NEW_API_E2E_TOKENS="+strings.Join(tokens, ","))
-						output, err := run.CombinedOutput()
+						output, resources, err := runGatewayCommandWithResourceSampling(t.Context(), gateway.Process.Pid, run)
 						require.NoError(t, err, string(output))
 						report := exec.CommandContext(t.Context(), loadReportBinary,
 							"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
@@ -540,6 +542,18 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 							require.NoError(t, auditDB.First(&user, userID).Error)
 							assert.EqualValues(t, expectedByUser[userID], int64(beforeQuota-user.Quota))
 						}
+						var recovered gatewayProcessResourceSnapshot
+						require.Eventually(t, func() bool {
+							var sampleErr error
+							recovered, sampleErr = readGatewayProcessResources(gateway.Process.Pid)
+							return sampleErr == nil && recovered.FDs <= resources.Baseline.FDs+int32(concurrency) &&
+								recovered.TCPConnections <= resources.Baseline.TCPConnections+concurrency
+						}, 5*time.Second, 25*time.Millisecond)
+						t.Logf("gateway resources %s c%d: elapsed=%s throughput=%.2f req/s cpu_peak=%.2f%% rss_baseline=%d rss_peak=%d rss_post=%d fd=%d/%d/%d fd_estimated=%t tcp=%d/%d/%d samples=%d",
+							workload.name, concurrency, resources.Elapsed, float64(requestsPerRung)/resources.Elapsed.Seconds(), resources.Peak.CPUPercent,
+							resources.Baseline.RSSBytes, resources.Peak.RSSBytes, recovered.RSSBytes,
+							resources.Baseline.FDs, resources.Peak.FDs, recovered.FDs, resources.Baseline.FDsEstimated,
+							resources.Baseline.TCPConnections, resources.Peak.TCPConnections, recovered.TCPConnections, resources.Samples)
 					})
 				}
 			})
@@ -1174,6 +1188,119 @@ type gatewayHTTPResult struct {
 	body   string
 	status int
 	err    error
+}
+
+type gatewayProcessResourceSnapshot struct {
+	CPUPercent     float64
+	RSSBytes       uint64
+	FDs            int32
+	FDsEstimated   bool
+	TCPConnections int
+}
+
+type gatewayProcessResourceSummary struct {
+	Baseline gatewayProcessResourceSnapshot
+	Peak     gatewayProcessResourceSnapshot
+	Elapsed  time.Duration
+	Samples  int
+}
+
+type gatewayProcessSamplingResult struct {
+	peak    gatewayProcessResourceSnapshot
+	samples int
+	err     error
+}
+
+func readGatewayProcessResources(pid int) (gatewayProcessResourceSnapshot, error) {
+	target, err := process.NewProcess(int32(pid))
+	if err != nil {
+		return gatewayProcessResourceSnapshot{}, fmt.Errorf("open gateway process: %w", err)
+	}
+	memory, err := target.MemoryInfo()
+	if err != nil {
+		return gatewayProcessResourceSnapshot{}, fmt.Errorf("read gateway memory: %w", err)
+	}
+	connections, connectionErr := target.ConnectionsMax(4096)
+	connectionCount := len(connections)
+	fds, fdErr := target.NumFDs()
+	fdsEstimated := false
+	if fdErr != nil || connectionErr != nil {
+		lsofFDs, lsofConnections, lsofErr := gatewayLsofCounts(pid)
+		if lsofErr != nil {
+			return gatewayProcessResourceSnapshot{}, fmt.Errorf("estimate gateway descriptors and connections: %w", errors.Join(fdErr, connectionErr, lsofErr))
+		}
+		fds = lsofFDs
+		connectionCount = lsofConnections
+		fdsEstimated = true
+	}
+	cpuPercent, err := target.CPUPercent()
+	if err != nil {
+		return gatewayProcessResourceSnapshot{}, fmt.Errorf("read gateway cpu: %w", err)
+	}
+	return gatewayProcessResourceSnapshot{
+		CPUPercent: cpuPercent, RSSBytes: memory.RSS, FDs: fds, FDsEstimated: fdsEstimated, TCPConnections: connectionCount,
+	}, nil
+}
+
+func gatewayLsofCounts(pid int) (int32, int, error) {
+	path, err := exec.LookPath("lsof")
+	if err != nil {
+		return 0, 0, err
+	}
+	output, err := exec.Command(path, "-nP", "-a", "-p", fmt.Sprint(pid)).Output()
+	if err != nil {
+		return 0, 0, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) < 2 {
+		return 0, 0, errors.New("lsof returned no process descriptors")
+	}
+	tcpConnections := 0
+	for _, line := range lines[1:] {
+		if strings.Contains(line, " TCP ") {
+			tcpConnections++
+		}
+	}
+	return int32(len(lines) - 1), tcpConnections, nil
+}
+
+func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command *exec.Cmd) ([]byte, gatewayProcessResourceSummary, error) {
+	baseline, err := readGatewayProcessResources(pid)
+	if err != nil {
+		return nil, gatewayProcessResourceSummary{}, err
+	}
+	sampleContext, cancel := context.WithCancel(ctx)
+	result := make(chan gatewayProcessSamplingResult, 1)
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		peak := baseline
+		samples := 1
+		for {
+			select {
+			case <-sampleContext.Done():
+				result <- gatewayProcessSamplingResult{peak: peak, samples: samples}
+				return
+			case <-ticker.C:
+				sample, sampleErr := readGatewayProcessResources(pid)
+				if sampleErr != nil {
+					result <- gatewayProcessSamplingResult{peak: peak, samples: samples, err: sampleErr}
+					return
+				}
+				samples++
+				peak.CPUPercent = max(peak.CPUPercent, sample.CPUPercent)
+				peak.RSSBytes = max(peak.RSSBytes, sample.RSSBytes)
+				peak.FDs = max(peak.FDs, sample.FDs)
+				peak.TCPConnections = max(peak.TCPConnections, sample.TCPConnections)
+			}
+		}
+	}()
+	started := time.Now()
+	output, commandErr := command.CombinedOutput()
+	elapsed := time.Since(started)
+	cancel()
+	sampled := <-result
+	return output, gatewayProcessResourceSummary{Baseline: baseline, Peak: sampled.peak, Elapsed: elapsed, Samples: sampled.samples}, errors.Join(commandErr, sampled.err)
 }
 
 func jsonStringField(t *testing.T, body, path string) string {

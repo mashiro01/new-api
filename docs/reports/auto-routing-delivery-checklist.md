@@ -347,6 +347,14 @@ c4 14/88/166ms、c8 47/145/168ms、c16 92/312/589ms；TTFT 分别为 c1 3/4/5ms�
 c4 8/62/152ms、c8 25/135/162ms、c16 56/278/585ms。吞吐、CPU/内存/FD/连接池与 soak
 仍未形成门禁，因此 B1 保持未完成。
 
+随后在同一八档加入 gateway 子进程 50ms 资源采样与恢复门禁：记录 elapsed、requests/s、
+CPU peak、RSS baseline/peak/post、FD/TCP baseline/peak/post；停压并完成账本/outbox 后，
+FD/TCP 必须回落到基线加本档连接池上限以内。八档均通过，短跑吞吐为 86.84–134.02 req/s，
+最高档 SSE 的 FD 为 46/64/47、TCP 为 20/37/21。Linux 使用 gopsutil 原生计数；当前 macOS
+因旧版 gopsutil 未实现 NumFDs/Connections，使用限定 child PID 的 `lsof` 估算并显式标记。
+CPU/RSS 尚无冻结阈值，数据库/Redis pool stats、Router off/normal/timeout 对照和 soak 仍缺，
+因此资源项不勾选。
+
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30
 接受，TEI route p50/p95/p99 为 198/232/245 ms，Candle 为 214/245/249 ms。
