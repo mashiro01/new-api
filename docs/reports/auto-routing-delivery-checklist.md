@@ -31,6 +31,16 @@ Semantic Router 相对确定性基线确实有收益。
 Semantic/EvalScope verifier 仍缺独立
 冻结样本、fresh reviews/routes，以及所有固定候选的 profile 与 claimed-window 证据。
 
+2026-08-18 验收快照：正式 verifier 的六套数据集已按 immutable upstream revision、
+精确 sample ID 和 calibration 零重叠冻结，formal plan 为 55 runs。候选证据与 readiness gate
+已升为 v2：逐个公开 thinking/effort profile 校验同一候选的 fresh eligible profile、
+131072 output、262144 claimed-window capacity 和物理渠道可用性的交集，且精确绑定四个
+fixed candidates。DeepSeek disabled profile 与 1,000,000 claimed window 已通过，实测
+verified 为 1,000,003；enabled low/medium/high 均为 0 个 ready candidate，因此 gate 正确
+保持 BLOCKED，未执行 holdout generation。Claude 渠道仍禁用，未消耗 Claude 额度；下一步
+需要稳定的 reasoning+tools 候选覆盖这三个 profile，随后才生成 fresh reviews/routes 并运行
+formal EvalScope。
+
 ## 当前基线
 
 - [x] Auto 逻辑渠道、候选硬过滤和确定性规划器。
@@ -171,9 +181,10 @@ A2.1、A2.2、A2.3 可由三个 subagent 并行。
 #### A2.3 Capability Contract Probe
 
 - [x] 复用普通渠道检测入口，对每个候选真实探测 tool、parallel tool、JSON Schema、stream 和 cache。
-- [ ] 探测 context/output 边界。（output 已进入标准渠道检测：16-token 探针核对供应商 usage，
+- [ ] 探测所有候选的 context/output 边界。（output 已进入标准渠道检测：16-token 探针核对供应商 usage，
   超限直接失败；context 使用 4096→8192→16384→32768 有界阶梯并绑定 advertised claim，
-  只有 verified 覆盖完整 claim 才发布 `claimed_window`，否则仅发布 `lower_bound`；真实候选仍缺完整 advertised-window 证据）
+  只有 verified 覆盖完整 claim 才发布 `claimed_window`，否则仅发布 `lower_bound`；DeepSeek
+  已完成 1,000,000 claim 的真实全窗认证，Claude 候选仍缺完整 advertised-window 证据）
 - [x] 自动能力状态与检测结果不一致时，后台将候选排除并给出直接原因。
 - [x] Auto 渠道检测已复用普通渠道 transport：先检查 Semantic Router，再逐个检查所选渠道/模型；任一失败即返回对应错误。
 - [x] Semantic Router 检测通过后，候选模型检测使用同一请求上下文并以最多 8 路有界并发执行；任一失败会取消其余检测，检测耗时不再随候选数量线性累加。
