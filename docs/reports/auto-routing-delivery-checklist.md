@@ -41,6 +41,14 @@ verified 为 1,000,003；enabled low/medium/high 均为 0 个 ready candidate，
 需要稳定的 reasoning+tools 候选覆盖这三个 profile，随后才生成 fresh reviews/routes 并运行
 formal EvalScope。
 
+DeepSeek enabled-thinking profile 的阻塞已用官方 API 最小对照确认：相同 low-effort tool
+请求在 `tool_choice=required` 时稳定返回 `Thinking mode does not support this tool_choice`，
+改为 `tool_choice=auto` 则正常产生目标 tool call。当前不是“thinking 不支持 tools”，而是现有
+二值 tools capability 无法表达 forced-choice 限制。认证不得为了放行而删除 required 探针；
+后续应明确公开 contract 是否承诺 forced choice，并在 contract、候选 capability、canonical
+requirements 和路由硬过滤中使用同一粒度。粒度完成前 DeepSeek enabled profile 保持
+ineligible，或由完整支持该语义的稳定候选覆盖。
+
 ## 当前基线
 
 - [x] Auto 逻辑渠道、候选硬过滤和确定性规划器。
