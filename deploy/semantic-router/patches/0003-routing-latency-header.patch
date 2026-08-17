@@ -1,0 +1,180 @@
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body.go b/src/semantic-router/pkg/extproc/processor_req_body.go
+index 532e1ce..72b9368 100644
+--- a/src/semantic-router/pkg/extproc/processor_req_body.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body.go
+@@ -281,6 +281,7 @@ func (r *OpenAIRouter) handleAutoModelRouting(openAIRequest *openai.ChatCompleti
+ 	response = r.createRoutingResponse(matchedModel, backendAddress, backendName, modifiedBody, ctx)
+ 
+ 	// Log routing decision
++	r.recordRoutingLatency(ctx)
+ 	r.logRoutingDecision(ctx, "auto_routing", originalModel, matchedModel, decisionName, reasoningDecision.UseReasoning)
+ 
+ 	// Handle route cache clearing
+@@ -297,9 +298,6 @@ func (r *OpenAIRouter) handleAutoModelRouting(openAIRequest *openai.ChatCompleti
+ 	// Handle tool selection
+ 	r.handleToolSelectionForRequest(openAIRequest, response, ctx)
+ 
+-	// Record routing latency
+-	r.recordRoutingLatency(ctx)
+-
+ 	return response, nil
+ }
+ 
+@@ -347,6 +345,7 @@ func (r *OpenAIRouter) handleSpecifiedModelRouting(openAIRequest *openai.ChatCom
+ 	}
+ 
+ 	// Log routing decision
++	r.recordRoutingLatency(ctx)
+ 	r.logRoutingDecision(ctx, "model_specified", originalModel, originalModel, decisionName, false)
+ 
+ 	// Save the actual model for token tracking
+@@ -358,8 +357,5 @@ func (r *OpenAIRouter) handleSpecifiedModelRouting(openAIRequest *openai.ChatCom
+ 	// Handle tool selection
+ 	r.handleToolSelectionForRequest(openAIRequest, response, ctx)
+ 
+-	// Record routing latency
+-	r.recordRoutingLatency(ctx)
+-
+ 	return response, nil
+ }
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+index 063c428..6c7b1ee 100644
+--- a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"time"
+ 
+ 	ext_proc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+ 	"github.com/openai/openai-go"
+@@ -25,7 +26,9 @@ func (r *OpenAIRouter) translateResponseAPIRequest(
+ 		return requestBody, nil
+ 	}
+ 
++	started := time.Now()
+ 	respCtx, translatedBody, err := r.ResponseAPIFilter.TranslateRequest(ctx.TraceContext, requestBody)
++	ctx.RequestTranslationLatencyMS = max(int(time.Since(started).Milliseconds()), 0)
+ 	if err != nil {
+ 		logging.Errorf("Response API translation error: %v", err)
+ 		return nil, r.createErrorResponse(400, "Invalid Response API request: "+err.Error())
+diff --git a/src/semantic-router/pkg/extproc/processor_res_header.go b/src/semantic-router/pkg/extproc/processor_res_header.go
+index 8fe9367..5d1509e 100644
+--- a/src/semantic-router/pkg/extproc/processor_res_header.go
++++ b/src/semantic-router/pkg/extproc/processor_res_header.go
+@@ -1,6 +1,8 @@
+ package extproc
+ 
+ import (
++	"time"
++
+ 	ext_proc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+ )
+ 
+@@ -18,6 +20,9 @@ func (r *OpenAIRouter) handleResponseHeaders(v *ext_proc.ProcessingRequest_Respo
+ 		// Persist the upstream status so the later response-body cache-write
+ 		// path can avoid caching non-2xx error bodies (cache poisoning).
+ 		ctx.UpstreamStatusCode = outcome.statusCode
++		if !ctx.StartTime.IsZero() {
++			ctx.UpstreamResponseHeadersMS = max(int(time.Since(ctx.StartTime).Milliseconds()), 0)
++		}
+ 	}
+ 	finishUpstreamResponseSpan(ctx, outcome)
+ 	maybeRecordResponseHeaderTTFT(ctx)
+diff --git a/src/semantic-router/pkg/extproc/processor_res_header_mutation.go b/src/semantic-router/pkg/extproc/processor_res_header_mutation.go
+index b8c5c29..4e4fa80 100644
+--- a/src/semantic-router/pkg/extproc/processor_res_header_mutation.go
++++ b/src/semantic-router/pkg/extproc/processor_res_header_mutation.go
+@@ -339,6 +339,9 @@ func addFinalDecisionHeaders(builder *responseHeaderMutationBuilder, ctx *Reques
+ 	}
+ 	builder.addString(headers.VSRSelectedAlgorithm, ctx.VSRSelectionMethod)
+ 	builder.addString(headers.VSRSelectedModel, ctx.VSRSelectedModel)
++	builder.addNonNegativeInt(headers.VSRRoutingLatencyMs, ctx.RoutingLatencyMS)
++	builder.addNonNegativeInt(headers.VSRRequestTranslationLatencyMs, ctx.RequestTranslationLatencyMS)
++	builder.addNonNegativeInt(headers.VSRUpstreamResponseHeadersMs, ctx.UpstreamResponseHeadersMS)
+ 	builder.addString(headers.RouterReplayID, ctx.RouterReplayID)
+ }
+ 
+diff --git a/src/semantic-router/pkg/extproc/processor_res_header_mutation_test.go b/src/semantic-router/pkg/extproc/processor_res_header_mutation_test.go
+index 7f1a06f..afce403 100644
+--- a/src/semantic-router/pkg/extproc/processor_res_header_mutation_test.go
++++ b/src/semantic-router/pkg/extproc/processor_res_header_mutation_test.go
+@@ -58,6 +58,9 @@ func TestBuildResponseHeaderMutation_EmitsZeroDecisionConfidence(t *testing.T) {
+ 		VSRSelectedDecisionConfidence: 0,
+ 		VSRSelectionMethod:            "router_dc",
+ 		VSRSelectedModel:              "qwen-small",
++		RoutingLatencyMS:              37,
++		RequestTranslationLatencyMS:   4,
++		UpstreamResponseHeadersMS:     1234,
+ 		VSRContextTokenCount:          42,
+ 		VSRLearningPolicies: testLearningPolicies(
+ 			replayTestProtectionPolicyWithTrace(&selection.SessionPolicyTrace{
+@@ -75,6 +78,9 @@ func TestBuildResponseHeaderMutation_EmitsZeroDecisionConfidence(t *testing.T) {
+ 	assert.Equal(t, "0.0000", headerMap[headers.VSRSelectedConfidence])
+ 	assert.Equal(t, "router_dc", headerMap[headers.VSRSelectedAlgorithm])
+ 	assert.Equal(t, "qwen-small", headerMap[headers.VSRSelectedModel])
++	assert.Equal(t, "37", headerMap[headers.VSRRoutingLatencyMs])
++	assert.Equal(t, "4", headerMap[headers.VSRRequestTranslationLatencyMs])
++	assert.Equal(t, "1234", headerMap[headers.VSRUpstreamResponseHeadersMs])
+ 	assert.Equal(t, "provider_state", headerMap[headers.VSRSessionPhase])
+ 	assert.Equal(t, "42", headerMap[headers.VSRContextTokenCount])
+ }
+diff --git a/src/semantic-router/pkg/extproc/recorder.go b/src/semantic-router/pkg/extproc/recorder.go
+index fcf947e..86d269d 100644
+--- a/src/semantic-router/pkg/extproc/recorder.go
++++ b/src/semantic-router/pkg/extproc/recorder.go
+@@ -30,7 +30,7 @@ func (r *OpenAIRouter) logRoutingDecision(ctx *RequestContext, reasonCode string
+ 		"decision":           decisionName,
+ 		"reasoning_enabled":  reasoningEnabled,
+ 		"reasoning_effort":   effortForMetrics,
+-		"routing_latency_ms": time.Since(ctx.ProcessingStartTime).Milliseconds(),
++		"routing_latency_ms": ctx.RoutingLatencyMS,
+ 	})
+ 	metrics.RecordRoutingReasonCode(reasonCode, selectedModel)
+ }
+@@ -96,6 +96,7 @@ func (r *OpenAIRouter) setClearRouteCache(response *ext_proc.ProcessingResponse)
+ // recordRoutingLatency records the routing latency metric
+ func (r *OpenAIRouter) recordRoutingLatency(ctx *RequestContext) {
+ 	routingLatency := time.Since(ctx.ProcessingStartTime)
++	ctx.RoutingLatencyMS = max(int(routingLatency.Milliseconds()), 0)
+ 	metrics.RecordModelRoutingLatency(routingLatency.Seconds())
+ }
+ 
+diff --git a/src/semantic-router/pkg/extproc/request_context.go b/src/semantic-router/pkg/extproc/request_context.go
+index 4b32879..0020b31 100644
+--- a/src/semantic-router/pkg/extproc/request_context.go
++++ b/src/semantic-router/pkg/extproc/request_context.go
+@@ -90,6 +90,9 @@ type RequestContext struct {
+ 	ContextCompressionSkipReason  string
+ 	StartTime                     time.Time
+ 	ProcessingStartTime           time.Time
++	RoutingLatencyMS              int
++	RequestTranslationLatencyMS   int
++	UpstreamResponseHeadersMS     int
+ 
+ 	// Streaming detection
+ 	ExpectStreamingResponse bool                   // set from request Accept header or stream parameter
+diff --git a/src/semantic-router/pkg/headers/headers.go b/src/semantic-router/pkg/headers/headers.go
+index b003a75..5e0fe78 100644
+--- a/src/semantic-router/pkg/headers/headers.go
++++ b/src/semantic-router/pkg/headers/headers.go
+@@ -93,6 +93,18 @@ const (
+ 	// "router_dc", "fusion", "remom", "workflows".
+ 	VSRSelectedAlgorithm = "x-vsr-selected-algorithm"
+ 
++	// VSRRoutingLatencyMs is the time from request-body processing start until
++	// the final model routing decision is complete.
++	VSRRoutingLatencyMs = "x-vsr-routing-latency-ms"
++
++	// VSRRequestTranslationLatencyMs is the time spent translating a Responses
++	// API request into the upstream request protocol.
++	VSRRequestTranslationLatencyMs = "x-vsr-request-translation-latency-ms"
++
++	// VSRUpstreamResponseHeadersMs is the time from ingress request headers until
++	// the upstream response headers arrive back at the router.
++	VSRUpstreamResponseHeadersMs = "x-vsr-upstream-response-headers-ms"
++
+ 	// VSRSessionPhase indicates the Router Learning protection phase.
+ 	// Example values: "user_turn", "tool_loop", "provider_state"
+ 	VSRSessionPhase = "x-vsr-session-phase"

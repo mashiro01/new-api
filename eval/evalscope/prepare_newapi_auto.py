@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Prepare a zero-network newapi-auto EvalScope plan and blocked audit record."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import runner
+from quality_report import artifact_sha256, read_json
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_IDENTITY = HERE / "newapi-auto-holdout.json"
+
+
+def validate_identity(identity_path: Path) -> tuple[dict[str, Any], Path]:
+    identity = read_json(identity_path)
+    if (
+        identity.get("schema_version") != 1
+        or identity.get("role") != "immutable_verifier_holdout"
+        or identity.get("immutable") is not True
+        or identity.get("used_for_calibration") is not False
+        or identity.get("lifecycle") != "reserved_blocked"
+        or identity.get("public_model") != "newapi-auto"
+    ):
+        raise ValueError("newapi-auto holdout identity is incomplete or not safely reserved")
+    reuse = identity.get("reuse_policy") or {}
+    if (
+        reuse.get("task_structure_only") is not True
+        or reuse.get("baseline_reviews_allowed") is not False
+        or reuse.get("baseline_routes_allowed") is not False
+        or reuse.get("baseline_scores_allowed") is not False
+    ):
+        raise ValueError("holdout identity must prohibit baseline evidence reuse")
+    suite_spec = identity.get("suite") or {}
+    suite_path = Path(str(suite_spec.get("path") or ""))
+    if not suite_path.is_absolute():
+        suite_path = HERE.parent.parent / suite_path if str(suite_path).startswith("eval/") else Path.cwd() / suite_path
+    if not suite_path.is_file() or artifact_sha256(suite_path) != suite_spec.get("sha256"):
+        raise ValueError("newapi-auto suite does not match its frozen identity")
+    source_spec = identity.get("task_structure_source") or {}
+    source_path = Path(str(source_spec.get("path") or ""))
+    if not source_path.is_absolute():
+        source_path = HERE.parent.parent / source_path if str(source_path).startswith("eval/") else Path.cwd() / source_path
+    if not source_path.is_file() or artifact_sha256(source_path) != source_spec.get("sha256"):
+        raise ValueError("baseline task-structure source does not match its frozen hash")
+    suite = runner.load_suite(suite_path)
+    semantic_models = [arm["model"] for arm in suite["arms"] if arm["mode"] == "semantic-auto"]
+    if semantic_models != [identity["public_model"]]:
+        raise ValueError("newapi-auto suite semantic model differs from holdout identity")
+    return identity, suite_path
+
+
+def prepare(identity_path: Path, output: Path, profile: str) -> dict[str, Any]:
+    identity, suite_path = validate_identity(identity_path)
+    suite = runner.load_suite(suite_path)
+    api_urls = {
+        "fixed": "https://fixed-gateway.invalid/v1/chat/completions",
+        "semantic-auto": "https://newapi-auto.invalid/v1/chat/completions",
+    }
+    plan = runner.build_plan(
+        suite, profile, api_urls, "TOKENIZER_REQUIRED_AFTER_READINESS",
+        output, set(), set(),
+    )
+    manifest_path = output / f"manifest-{profile}.json"
+    runner.write_manifest(manifest_path, suite_path, suite, profile, plan)
+    manifest = read_json(manifest_path)
+    manifest.update({
+        "experiment_id": f"{identity['holdout_id']}-{profile}",
+        "holdout_id": identity["holdout_id"],
+        "data_role": identity["role"],
+        "public_model": identity["public_model"],
+        "holdout_identity_sha256": artifact_sha256(identity_path),
+        "generation_authorized": False,
+    })
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    blocked = {
+        "schema_version": 1,
+        "ready": False,
+        "status": "blocked",
+        "holdout_id": identity["holdout_id"],
+        "public_model": identity["public_model"],
+        "profile": profile,
+        "generation_invoked": False,
+        "suite": {"path": str(suite_path), "sha256": artifact_sha256(suite_path)},
+        "execution_manifest": {
+            "path": str(manifest_path), "sha256": artifact_sha256(manifest_path),
+            "planned_runs": len(plan),
+        },
+        "blockers": [
+            {"code": "immutable_dataset_revision_evidence_missing", "required": "freeze exact upstream dataset revisions/sample IDs before first verifier execution"},
+            {"code": "fresh_evalscope_reviews_missing", "required": "execute every fixed arm and newapi-auto on the newly frozen samples"},
+            {"code": "fresh_routes_missing", "required": "capture newapi-auto routing decisions for the same frozen requests"},
+            {"code": "profile_certification_evidence_missing", "required": "export fresh eligible exact-profile evidence for every fixed candidate"},
+            {"code": "context_capacity_evidence_missing", "required": "export fresh claimed_window evidence covering the advertised contract for every fixed candidate"},
+        ],
+        "live_command_after_readiness": (
+            f"eval/evalscope/run.sh run --profile {profile} --suite {suite_path} "
+            f"--public-model {identity['public_model']} --allow-generation"
+        ),
+    }
+    blocked_path = output / f"readiness-blocked-{profile}.json"
+    blocked_path.parent.mkdir(parents=True, exist_ok=True)
+    blocked_path.write_text(json.dumps(blocked, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {**blocked, "blocked_output": str(blocked_path)}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--identity", type=Path, default=DEFAULT_IDENTITY)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--profile", choices=sorted(runner.PROFILES), default="smoke")
+    arguments = parser.parse_args(argv or sys.argv[1:])
+    try:
+        result = prepare(arguments.identity, arguments.output, arguments.profile)
+        print(json.dumps(result, sort_keys=True))
+        return 3
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

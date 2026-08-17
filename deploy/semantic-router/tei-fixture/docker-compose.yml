@@ -1,0 +1,164 @@
+name: new-api-routerdc-tei-fixture
+
+services:
+  tei:
+    profiles: ["tei"]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-arm64-latest@sha256:35c50d7494de22deecdb783b8f5b7e1d05765709bd90071b03469b9440d28656
+    command:
+      - --model-id
+      - /models/mmbert-embed-32k-2d-matryoshka
+      - --served-model-name
+      - router-mmbert-22l-768d
+      - --dtype
+      - float32
+      - --pooling
+      - mean
+      - --auto-truncate=${TEI_AUTO_TRUNCATE:-false}
+      - --max-batch-tokens
+      # RouterDC dispatches at most 16 misses and 256KiB per request. The extra
+      # 32 tokens cover two special tokens for each input in the worst case.
+      - "${TEI_MAX_BATCH_TOKENS:-262176}"
+      - --max-batch-requests
+      - "${TEI_MAX_BATCH_REQUESTS:-16}"
+      - --max-client-batch-size
+      - "${TEI_MAX_CLIENT_BATCH_SIZE:-16}"
+      - --max-concurrent-requests
+      - "${TEI_MAX_CONCURRENT_REQUESTS:-4}"
+      - --payload-limit
+      - "4194304"
+      - --json-output
+    volumes:
+      - fixture_only_models:/models:ro
+    ports:
+      - "127.0.0.1:18080:80"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - tei-runtime
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 120
+      start_period: 30s
+
+  semantic-router:
+    profiles: ["tei"]
+    build:
+      context: ../../..
+      dockerfile: deploy/semantic-router/Dockerfile
+    image: new-api-vsr-tei-fixture:local
+    command: ["/app/config.yaml"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:18081:8080"
+    networks:
+      - tei-runtime
+    depends_on:
+      tei:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      embedding-cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - tei_response_state:/data
+    networks:
+      - tei-runtime
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  embedding-cache:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lfu
+    networks:
+      - tei-runtime
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  fixture:
+    build:
+      context: ../../..
+      dockerfile: deploy/semantic-router/fixture-only/Dockerfile.fixture
+    image: new-api-routerdc-fixture:local
+    network_mode: "service:semantic-router"
+    depends_on:
+      semantic-router:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18056/ready"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  envoy:
+    image: envoyproxy/envoy:v1.34-latest
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    network_mode: "service:semantic-router"
+    volumes:
+      - ../fixture-only/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    depends_on:
+      semantic-router:
+        condition: service_healthy
+      fixture:
+        condition: service_healthy
+
+  ingress:
+    build:
+      context: ../../..
+      dockerfile: deploy/semantic-router/fixture-only/Dockerfile.ingress
+    image: new-api-routerdc-fixture-ingress:local
+    command: ["TCP-LISTEN:18082,fork,reuseaddr,backlog=256", "TCP:semantic-router:8899"]
+    ports:
+      - "127.0.0.1:18082:18082"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - tei-runtime
+      - tei-ingress
+    depends_on:
+      envoy:
+        condition: service_started
+
+volumes:
+  fixture_only_models:
+    external: true
+    name: new-api-routerdc-fixture-only_fixture_only_models
+  tei_response_state:
+
+networks:
+  tei-runtime:
+    internal: true
+  tei-ingress:

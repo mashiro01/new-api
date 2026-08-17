@@ -1,0 +1,79 @@
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index b8acaa3..1ac769e 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -639,9 +639,7 @@ func (r *RouterDCSelector) compressSemanticText(ctx context.Context, text string
+ 		}
+ 		nextBudget := budget * compression.MaxTokens / max(1, compressedTokens)
+ 		nextBudget = min(nextBudget, budget*compression.MaxBytes/max(1, compressedBytes))
+-		if nextBudget >= budget {
+-			nextBudget = budget - 1
+-		}
++		nextBudget = min(nextBudget, budget-max(1, budget/8))
+ 		if nextBudget <= 0 {
+ 			break
+ 		}
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index 70d19a7..275a08b 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -122,6 +122,7 @@ type routerDCTestTokenCountingProvider struct {
+ 	embedding.Provider
+ 	tokenizerID string
+ 	maxTokens   int
++	countTokens func(string) int
+ }
+ 
+ func (p *routerDCTestTokenCountingProvider) CountInputTokens(
+@@ -130,6 +131,9 @@ func (p *routerDCTestTokenCountingProvider) CountInputTokens(
+ 	stopAfter int,
+ ) (int, bool, error) {
+ 	count := len(strings.Fields(text)) + 2
++	if p.countTokens != nil {
++		count = p.countTokens(text)
++	}
+ 	return count, count > stopAfter, nil
+ }
+ 
+@@ -226,6 +230,41 @@ func TestRouterDCCompressesSemanticViewWithinConfiguredEstimateBudget(t *testing
+ 	assert.LessOrEqual(t, len(embedded), 128)
+ }
+ 
++func TestRouterDCCompressionConvergesAcrossTokenizerCountMismatch(t *testing.T) {
++	selector := NewRouterDCSelector(&RouterDCConfig{
++		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{
++			Revision:          "current-task-compressed-v2",
++			Profile:           "multi_turn",
++			TokenizerRevision: "sha256:test-tokenizer",
++			TargetTokens:      512,
++			MaxTokens:         1024,
++			MaxBytes:          4096,
++		},
++	})
++	var embedded string
++	provider := &routerDCTestTokenCountingProvider{
++		Provider: &routerDCTestBatchProvider{embedBatch: func(_ context.Context, texts []string) ([][]float32, error) {
++			embedded = texts[0]
++			return [][]float32{{1, 0}}, nil
++		}},
++		tokenizerID: "sha256:test-tokenizer",
++		maxTokens:   32768,
++		countTokens: func(text string) int {
++			return len(strings.Fields(text))*2 + 3
++		},
++	}
++	selector.SetEmbeddingProvider(provider)
++
++	_, err := selector.embedSemanticText(t.Context(), strings.Repeat("Preserve billing invariants. ", 400))
++
++	require.NoError(t, err)
++	count, overflow, countErr := provider.CountInputTokens(t.Context(), embedded, 1024)
++	require.NoError(t, countErr)
++	assert.False(t, overflow)
++	assert.LessOrEqual(t, count, 1024)
++	assert.LessOrEqual(t, len(embedded), 4096)
++}
++
+ func TestRouterDCCompressionFailsClosedWhenInputCannotBeReduced(t *testing.T) {
+ 	selector := NewRouterDCSelector(&RouterDCConfig{
+ 		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{

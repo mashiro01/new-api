@@ -86,3 +86,79 @@ jobs:
 
       - name: Test
         run: bun test
+
+  auto-database-compatibility:
+    name: Auto and billing database compatibility
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: new_api_auto_test
+          MYSQL_ROOT_PASSWORD: test-only-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ptest-only-password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: new_api_auto_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d new_api_auto_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      GOWORK: 'off'
+      TEST_AUTO_MYSQL_DSN: root:test-only-password@tcp(127.0.0.1:3306)/new_api_auto_test?charset=utf8mb4&parseTime=true
+      TEST_AUTO_POSTGRES_DSN: postgres://postgres:test-only-password@127.0.0.1:5432/new_api_auto_test?sslmode=disable
+      TEST_BILLING_REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test Auto and billing persistence on SQLite, MySQL, and PostgreSQL
+        run: go test -tags=integration ./model -run '^Test(AutoChannelDialectPersistence|AutoRoutingLedgerDialectContract|BillingLedgerDialectContract|BillingLedgerRedisFenceContract)$' -count=1
+
+      - name: Test billing and canonical recovery across a real Redis restart
+        run: |
+          docker run -d --name billing-ledger-redis-e2e -p 16379:6379 redis:7-alpine redis-server --save '' --appendonly yes
+          TEST_BILLING_REDIS_URL=redis://127.0.0.1:16379/15 TEST_BILLING_REDIS_CONTAINER=billing-ledger-redis-e2e \
+            go test -tags=integration ./model -run '^TestBillingLedgerRedisRestartContract$' -count=1 -timeout=90s
+          TEST_CANONICAL_REDIS_URL=redis://127.0.0.1:16379/14 TEST_CANONICAL_REDIS_CONTAINER=billing-ledger-redis-e2e \
+            go test -tags=integration ./service -run '^TestCanonicalConversation(SurvivesRealRedisRestart|SharedAcrossRealProcesses)$' -count=1 -timeout=90s
+
+      - name: Test billing fail-closed behavior across a real gateway process kill
+        run: |
+          mkdir -p web/dist
+          touch web/dist/index.html
+          go test -tags=integration . -run '^TestBillingGatewayProcessKillKeepsDispatchedRequestFailClosed$' -count=1 -timeout=120s
+
+      - name: Remove billing Redis restart container
+        if: always()
+        run: docker rm -f billing-ledger-redis-e2e || true

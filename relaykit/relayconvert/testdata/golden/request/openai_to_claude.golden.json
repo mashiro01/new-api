@@ -3,7 +3,10 @@
   "system": [
     {
       "type": "text",
-      "text": "You are a helpful assistant."
+      "text": "You are a helpful assistant.",
+      "cache_control": {
+        "type": "ephemeral"
+      }
     }
   ],
   "messages": [
@@ -12,7 +15,10 @@
       "content": [
         {
           "type": "text",
-          "text": "What is in this image?"
+          "text": "What is in this image?",
+          "cache_control": {
+            "type": "ephemeral"
+          }
         },
         {
           "type": "image",
@@ -56,6 +62,9 @@
       "content": "Summarize."
     }
   ],
+  "cache_control": {
+    "type": "ephemeral"
+  },
   "max_tokens": 1024,
   "stream": true,
   "tools": [

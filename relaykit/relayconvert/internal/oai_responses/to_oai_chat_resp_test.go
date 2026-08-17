@@ -77,6 +77,26 @@ func TestResponsesResponseToChatCompletionsPreservesReasoningSummary(t *testing.
 	assert.Equal(t, "final", chat.Choices[0].Message.StringContent())
 }
 
+func TestResponsesResponseToChatCompletionsPreservesRefusal(t *testing.T) {
+	resp := &dto.OpenAIResponsesResponse{
+		ID:     "resp_1",
+		Model:  "gpt-test",
+		Status: []byte(`"completed"`),
+		Output: []dto.ResponsesOutput{{
+			Type:    responsesOutputTypeMessage,
+			Role:    "assistant",
+			Content: []dto.ResponsesOutputContent{{Type: "refusal", Refusal: "I cannot help."}},
+		}},
+	}
+
+	chat, _, err := ResponsesResponseToChatCompletionsResponse(resp, "chatcmpl_1")
+	require.NoError(t, err)
+	require.Len(t, chat.Choices, 1)
+	require.NotNil(t, chat.Choices[0].Message.Refusal)
+	assert.Equal(t, "I cannot help.", *chat.Choices[0].Message.Refusal)
+	assert.Nil(t, chat.Choices[0].Message.Content)
+}
+
 func TestResponsesFinishReasonFromIncompleteStatus(t *testing.T) {
 	tests := []struct {
 		name   string

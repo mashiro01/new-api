@@ -108,7 +108,44 @@ func InitEnv() {
 	// Initialize variables with GetEnvOrDefault
 	SyncFrequency = GetEnvOrDefault("SYNC_FREQUENCY", 60)
 	BatchUpdateInterval = GetEnvOrDefault("BATCH_UPDATE_INTERVAL", 5)
+	BillingLedgerEnabled = GetEnvOrDefaultBool("BILLING_LEDGER_ENABLED", false)
 	RelayTimeout = GetEnvOrDefault("RELAY_TIMEOUT", 0)
+	RelayResponseHeaderTimeout = GetEnvOrDefault("RELAY_RESPONSE_HEADER_TIMEOUT", 60)
+	if RelayResponseHeaderTimeout < 0 {
+		RelayResponseHeaderTimeout = 60
+	}
+	AutoRouteKillSwitch = GetEnvOrDefaultBool("AUTO_ROUTE_KILL_SWITCH", false)
+	AutoRouteAutoStopEnabled = GetEnvOrDefaultBool("AUTO_ROUTE_AUTOSTOP_ENABLED", false)
+	AutoCandidateFailureThreshold = GetEnvOrDefault("AUTO_CANDIDATE_FAILURE_THRESHOLD", 3)
+	AutoCandidateOpenSeconds = GetEnvOrDefault("AUTO_CANDIDATE_OPEN_SECONDS", 30)
+	AutoCandidateProbeLeaseSeconds = GetEnvOrDefault("AUTO_CANDIDATE_PROBE_LEASE_SECONDS", 30)
+	AutoCandidateHealthEnabled = GetEnvOrDefaultBool("AUTO_CANDIDATE_HEALTH_ENABLED", false)
+	AutoSupplierAttemptLedgerEnabled = GetEnvOrDefaultBool("AUTO_SUPPLIER_ATTEMPT_LEDGER_ENABLED", false)
+	AutoRouteAutoStopWindowSeconds = GetEnvOrDefault("AUTO_ROUTE_AUTOSTOP_WINDOW_SECONDS", 300)
+	AutoRouteAutoStopMinSamples = GetEnvOrDefault("AUTO_ROUTE_AUTOSTOP_MIN_SAMPLES", 100)
+	AutoRouteAutoStopFailureRateBPS = GetEnvOrDefault("AUTO_ROUTE_AUTOSTOP_FAILURE_RATE_BPS", 1000)
+	AutoRouteAutoStopP99LatencyMS = GetEnvOrDefault("AUTO_ROUTE_AUTOSTOP_P99_LATENCY_MS", 120000)
+	if AutoCandidateFailureThreshold < 1 {
+		AutoCandidateFailureThreshold = 3
+	}
+	if AutoCandidateOpenSeconds < 1 {
+		AutoCandidateOpenSeconds = 30
+	}
+	if AutoCandidateProbeLeaseSeconds < 1 {
+		AutoCandidateProbeLeaseSeconds = 30
+	}
+	if AutoRouteAutoStopWindowSeconds < 1 {
+		AutoRouteAutoStopWindowSeconds = 300
+	}
+	if AutoRouteAutoStopMinSamples < 1 {
+		AutoRouteAutoStopMinSamples = 100
+	}
+	if AutoRouteAutoStopFailureRateBPS < 1 || AutoRouteAutoStopFailureRateBPS > 10_000 {
+		AutoRouteAutoStopFailureRateBPS = 1000
+	}
+	if AutoRouteAutoStopP99LatencyMS < 1 {
+		AutoRouteAutoStopP99LatencyMS = 120000
+	}
 	RelayIdleConnTimeout = GetEnvOrDefault("RELAY_IDLE_CONN_TIMEOUT", 90)
 	RelayMaxIdleConns = GetEnvOrDefault("RELAY_MAX_IDLE_CONNS", 500)
 	RelayMaxIdleConnsPerHost = GetEnvOrDefault("RELAY_MAX_IDLE_CONNS_PER_HOST", 100)
@@ -175,6 +212,7 @@ func positiveUserSessionEnv(name string, fallback int) int {
 
 func initConstantEnv() {
 	constant.StreamingTimeout = GetEnvOrDefault("STREAMING_TIMEOUT", 300)
+	constant.StreamingFirstEventTimeout = GetEnvOrDefault("STREAMING_FIRST_EVENT_TIMEOUT", 60)
 	constant.DifyDebug = GetEnvOrDefaultBool("DIFY_DEBUG", true)
 	constant.MaxFileDownloadMB = GetEnvOrDefault("MAX_FILE_DOWNLOAD_MB", 64)
 	constant.StreamScannerMaxBufferMB = GetEnvOrDefault("STREAM_SCANNER_MAX_BUFFER_MB", 128)

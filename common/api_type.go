@@ -1,6 +1,33 @@
 package common
 
-import "github.com/QuantumNous/new-api/constant"
+import (
+	"fmt"
+
+	"github.com/QuantumNous/new-api/constant"
+)
+
+func ProviderFamilyName(apiType int) string {
+	switch apiType {
+	case constant.APITypeOpenAI:
+		return "openai"
+	case constant.APITypeAnthropic:
+		return "anthropic"
+	case constant.APITypeGemini:
+		return "gemini"
+	case constant.APITypeOpenRouter:
+		return "openrouter"
+	case constant.APITypeAws:
+		return "aws"
+	case constant.APITypeVertexAi:
+		return "vertex_ai"
+	case constant.APITypeCodex:
+		return "codex"
+	case constant.APITypeNewAPI:
+		return "newapi"
+	default:
+		return fmt.Sprintf("api_type_%d", apiType)
+	}
+}
 
 func ChannelType2APIType(channelType int) (int, bool) {
 	apiType := -1

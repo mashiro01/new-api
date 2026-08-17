@@ -272,6 +272,15 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
 		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)
+		logRoute.GET("/auto_route/stat", middleware.AdminAuth(), controller.GetAutoRouteShadowStats)
+		autoRouteSafetyRoute := apiRouter.Group("/auto_route/safety")
+		autoRouteSafetyRoute.Use(middleware.RootAuth())
+		{
+			autoRouteSafetyRoute.GET("", controller.GetAutoRouteSafetyStates)
+			autoRouteSafetyRoute.POST("/reset", controller.ResetAutoRouteSafetyState)
+			autoRouteSafetyRoute.GET("/candidates", controller.GetAutoCandidateHealthStates)
+			autoRouteSafetyRoute.POST("/candidates/reset", controller.ResetAutoCandidateHealthState)
+		}
 		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)
 		logRoute.GET("/channel_affinity_usage_cache", middleware.AdminAuth(), controller.GetChannelAffinityUsageCacheStats)
 		logRoute.GET("/search", middleware.AdminAuth(), controller.SearchAllLogs)

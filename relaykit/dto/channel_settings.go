@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -85,6 +87,315 @@ type ChannelOtherSettings struct {
 	UpstreamModelUpdateLastRemovedModels  []string              `json:"upstream_model_update_last_removed_models,omitempty"`  // 上次检测到的可删除模型
 	UpstreamModelUpdateIgnoredModels      []string              `json:"upstream_model_update_ignored_models,omitempty"`       // 手动忽略的模型
 	AdvancedCustom                        *AdvancedCustomConfig `json:"advanced_custom,omitempty"`
+	Auto                                  *AutoChannelConfig    `json:"auto,omitempty"`
+}
+
+const (
+	MaxAutoChannelCandidates           = 64
+	MaxAutoCandidateSemanticCategories = 16
+	MaxAutoRolloutGroups               = 64
+	MaxAutoRolloutTokenIDs             = 256
+	MaxAutoCandidateConcurrency        = 100_000
+	AutoTargetOpenAIChat               = "openai-chat"
+	AutoTargetResponses                = "openai-responses"
+	AutoTargetClaude                   = "anthropic-messages"
+	AutoTargetOpenRouter               = "openrouter"
+	AutoPrivacyZeroDataRetention       = "zero-data-retention"
+	AutoPrivacyManagedSession          = "managed-session"
+	AutoThinkingModeEnabled            = "enabled"
+	AutoThinkingModeDisabled           = "disabled"
+)
+
+var autoEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+// AutoChannelConfig makes one logical channel choose from existing physical
+// channels. It contains no credentials and never sends an upstream request.
+type AutoChannelConfig struct {
+	DefaultCandidate string                    `json:"default_candidate"`
+	PrivacyMode      string                    `json:"privacy_mode,omitempty"`
+	Contract         *AutoVirtualModelContract `json:"contract,omitempty"`
+	Candidates       []AutoChannelCandidate    `json:"candidates"`
+	Router           *AutoRouterTarget         `json:"router,omitempty"`
+	Rollout          *AutoRouteRollout         `json:"rollout,omitempty"`
+}
+
+// AutoRouterTarget is the OpenAI-compatible vLLM Semantic Router data-plane
+// endpoint. Candidates describe the models VSR may choose; Router describes
+// the single transport new-api calls to let VSR make that choice.
+type AutoRouterTarget struct {
+	ChannelID      int    `json:"channel_id"`
+	Model          string `json:"model"`
+	TargetProtocol string `json:"target_protocol"`
+	TargetDialect  string `json:"target_dialect,omitempty"`
+}
+
+// AutoVirtualModelContract is the stable, customer-visible behavior promised
+// by every public model exposed through an Auto channel. Candidate differences
+// are implementation details and must not weaken this contract at runtime.
+type AutoVirtualModelContract struct {
+	IngressProtocols       []string `json:"ingress_protocols,omitempty"`
+	ContextWindowTokens    int64    `json:"context_window_tokens"`
+	MaxOutputTokens        int64    `json:"max_output_tokens"`
+	ThinkingModes          []string `json:"thinking_modes,omitempty"`
+	EffortLevels           []string `json:"effort_levels,omitempty"`
+	DefaultThinkingMode    string   `json:"default_thinking_mode,omitempty"`
+	DefaultEffort          string   `json:"default_effort,omitempty"`
+	MinimumReadyCandidates int      `json:"minimum_ready_candidates,omitempty"`
+	SupportsTools          bool     `json:"supports_tools,omitempty"`
+	SupportsParallelTools  bool     `json:"supports_parallel_tools,omitempty"`
+	SupportsStructured     bool     `json:"supports_structured_output,omitempty"`
+	SupportsStreaming      bool     `json:"supports_streaming,omitempty"`
+	SupportsCacheRead      bool     `json:"supports_cache_read,omitempty"`
+	SupportsCacheWrite5m   bool     `json:"supports_cache_write_5m,omitempty"`
+	SupportsCacheWrite1h   bool     `json:"supports_cache_write_1h,omitempty"`
+}
+
+// AutoRouteRollout limits a virtual Auto model to an explicit commercial
+// canary cohort. Empty dimensions are unrestricted; configured dimensions
+// must all match.
+type AutoRouteRollout struct {
+	Groups   []string `json:"groups,omitempty"`
+	TokenIDs []int    `json:"token_ids,omitempty"`
+}
+
+func (r *AutoRouteRollout) Allows(group string, tokenID int) bool {
+	if r == nil {
+		return true
+	}
+	if len(r.Groups) > 0 && !slices.Contains(r.Groups, strings.TrimSpace(group)) {
+		return false
+	}
+	return len(r.TokenIDs) == 0 || slices.Contains(r.TokenIDs, tokenID)
+}
+
+type AutoChannelCandidate struct {
+	ID                 string   `json:"id"`
+	ChannelID          int      `json:"channel_id"`
+	Model              string   `json:"model"`
+	Rank               int      `json:"rank"`
+	TargetProtocol     string   `json:"target_protocol"`
+	TargetDialect      string   `json:"target_dialect,omitempty"`
+	SemanticCategories []string `json:"semantic_categories,omitempty"`
+	AllowLossy         bool     `json:"allow_lossy,omitempty"`
+	MaxConcurrency     int      `json:"max_concurrency,omitempty"`
+	ZeroDataRetention  bool     `json:"zero_data_retention,omitempty"`
+	ManagedSession     bool     `json:"managed_session,omitempty"`
+}
+
+func (c *AutoChannelConfig) Validate() error {
+	if c == nil {
+		return fmt.Errorf("auto is required")
+	}
+	if c.Contract == nil {
+		return fmt.Errorf("auto.contract is required")
+	}
+	c.DefaultCandidate = strings.TrimSpace(c.DefaultCandidate)
+	if c.DefaultCandidate == "" {
+		return fmt.Errorf("auto.default_candidate is required")
+	}
+	c.PrivacyMode = strings.ToLower(strings.TrimSpace(c.PrivacyMode))
+	if c.PrivacyMode == "" {
+		c.PrivacyMode = AutoPrivacyZeroDataRetention
+	}
+	if c.PrivacyMode != AutoPrivacyZeroDataRetention && c.PrivacyMode != AutoPrivacyManagedSession {
+		return fmt.Errorf("auto.privacy_mode must be %q or %q", AutoPrivacyZeroDataRetention, AutoPrivacyManagedSession)
+	}
+	if c.Router != nil {
+		c.Router.Model = strings.TrimSpace(c.Router.Model)
+		c.Router.TargetProtocol = strings.TrimSpace(c.Router.TargetProtocol)
+		c.Router.TargetDialect = strings.ToLower(strings.TrimSpace(c.Router.TargetDialect))
+		if c.Router.ChannelID <= 0 || c.Router.Model == "" {
+			return fmt.Errorf("auto.router requires channel_id and model")
+		}
+		switch c.Router.TargetProtocol {
+		case AutoTargetOpenAIChat, AutoTargetResponses:
+		default:
+			return fmt.Errorf("auto.router.target_protocol must be %q or %q", AutoTargetOpenAIChat, AutoTargetResponses)
+		}
+		if c.Router.TargetDialect != "" && c.Router.TargetDialect != AutoTargetOpenRouter {
+			return fmt.Errorf("auto.router has unsupported target_dialect %q", c.Router.TargetDialect)
+		}
+	}
+	if c.Rollout != nil {
+		if len(c.Rollout.Groups) > MaxAutoRolloutGroups {
+			return fmt.Errorf("auto.rollout.groups cannot contain more than %d entries", MaxAutoRolloutGroups)
+		}
+		if len(c.Rollout.TokenIDs) > MaxAutoRolloutTokenIDs {
+			return fmt.Errorf("auto.rollout.token_ids cannot contain more than %d entries", MaxAutoRolloutTokenIDs)
+		}
+		seenGroups := make(map[string]struct{}, len(c.Rollout.Groups))
+		for i, group := range c.Rollout.Groups {
+			group = strings.TrimSpace(group)
+			if group == "" {
+				return fmt.Errorf("auto.rollout.groups[%d] cannot be empty", i)
+			}
+			if _, exists := seenGroups[group]; exists {
+				return fmt.Errorf("auto.rollout.groups[%d] duplicates %q", i, group)
+			}
+			seenGroups[group] = struct{}{}
+			c.Rollout.Groups[i] = group
+		}
+		seenTokenIDs := make(map[int]struct{}, len(c.Rollout.TokenIDs))
+		for i, tokenID := range c.Rollout.TokenIDs {
+			if tokenID <= 0 {
+				return fmt.Errorf("auto.rollout.token_ids[%d] must be positive", i)
+			}
+			if _, exists := seenTokenIDs[tokenID]; exists {
+				return fmt.Errorf("auto.rollout.token_ids[%d] duplicates %d", i, tokenID)
+			}
+			seenTokenIDs[tokenID] = struct{}{}
+		}
+	}
+	contract := c.Contract
+	if contract.ContextWindowTokens <= 0 || contract.MaxOutputTokens <= 0 ||
+		contract.MaxOutputTokens > contract.ContextWindowTokens {
+		return fmt.Errorf("auto.contract has invalid token limits")
+	}
+	if contract.MinimumReadyCandidates < 0 {
+		return fmt.Errorf("auto.contract.minimum_ready_candidates cannot be negative")
+	}
+	if contract.MinimumReadyCandidates == 0 {
+		contract.MinimumReadyCandidates = 1
+	}
+	if contract.SupportsParallelTools && !contract.SupportsTools {
+		return fmt.Errorf("auto.contract cannot support parallel tools without tools")
+	}
+	if (contract.SupportsCacheWrite5m || contract.SupportsCacheWrite1h) && !contract.SupportsCacheRead {
+		return fmt.Errorf("auto.contract cannot support cache write without cache read")
+	}
+	var err error
+	contract.IngressProtocols, err = normalizeAutoEnumList(contract.IngressProtocols,
+		[]string{AutoTargetOpenAIChat, AutoTargetResponses, AutoTargetClaude}, "auto.contract.ingress_protocols")
+	if err != nil {
+		return err
+	}
+	contract.ThinkingModes, err = normalizeAutoEnumList(contract.ThinkingModes,
+		[]string{AutoThinkingModeEnabled, AutoThinkingModeDisabled}, "auto.contract.thinking_modes")
+	if err != nil {
+		return err
+	}
+	contract.DefaultThinkingMode = strings.ToLower(strings.TrimSpace(contract.DefaultThinkingMode))
+	if contract.DefaultThinkingMode != "" &&
+		!slices.Contains([]string{AutoThinkingModeEnabled, AutoThinkingModeDisabled}, contract.DefaultThinkingMode) {
+		return fmt.Errorf("auto.contract.default_thinking_mode is unsupported")
+	}
+	if contract.DefaultThinkingMode != "" && len(contract.ThinkingModes) > 0 &&
+		!slices.Contains(contract.ThinkingModes, contract.DefaultThinkingMode) {
+		return fmt.Errorf("auto.contract.default_thinking_mode must be included in thinking_modes")
+	}
+	contract.EffortLevels, err = normalizeAutoEnumList(contract.EffortLevels, autoEffortLevels,
+		"auto.contract.effort_levels")
+	if err != nil {
+		return err
+	}
+	contract.DefaultEffort = strings.ToLower(strings.TrimSpace(contract.DefaultEffort))
+	if contract.DefaultEffort != "" && !slices.Contains(autoEffortLevels, contract.DefaultEffort) {
+		return fmt.Errorf("auto.contract.default_effort is unsupported")
+	}
+	if contract.DefaultEffort != "" && len(contract.EffortLevels) > 0 &&
+		!slices.Contains(contract.EffortLevels, contract.DefaultEffort) {
+		return fmt.Errorf("auto.contract.default_effort must be included in effort_levels")
+	}
+	if len(c.Candidates) == 0 || len(c.Candidates) > MaxAutoChannelCandidates {
+		return fmt.Errorf("auto.candidates must contain between 1 and %d entries", MaxAutoChannelCandidates)
+	}
+	if c.Router == nil && len(c.Candidates) != 1 {
+		return fmt.Errorf("auto.router is required when more than one candidate is configured")
+	}
+	seen := make(map[string]struct{}, len(c.Candidates))
+	capacityLimits := make(map[string]int, len(c.Candidates))
+	defaultFound := false
+	for i := range c.Candidates {
+		candidate := &c.Candidates[i]
+		candidate.ID = strings.TrimSpace(candidate.ID)
+		candidate.Model = strings.TrimSpace(candidate.Model)
+		candidate.TargetProtocol = strings.TrimSpace(candidate.TargetProtocol)
+		candidate.TargetDialect = strings.ToLower(strings.TrimSpace(candidate.TargetDialect))
+		if len(candidate.ID) > 64 || strings.IndexFunc(candidate.ID, func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+				(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.')
+		}) >= 0 {
+			return fmt.Errorf("auto.candidates[%d] has invalid id", i)
+		}
+		if len(candidate.SemanticCategories) > MaxAutoCandidateSemanticCategories {
+			return fmt.Errorf("auto.candidates[%d].semantic_categories cannot contain more than %d entries", i, MaxAutoCandidateSemanticCategories)
+		}
+		seenCategories := make(map[string]struct{}, len(candidate.SemanticCategories))
+		for categoryIndex, category := range candidate.SemanticCategories {
+			category = strings.ToLower(strings.TrimSpace(category))
+			if category == "" || len(category) > 64 {
+				return fmt.Errorf("auto.candidates[%d].semantic_categories[%d] is invalid", i, categoryIndex)
+			}
+			if _, exists := seenCategories[category]; exists {
+				return fmt.Errorf("auto.candidates[%d].semantic_categories[%d] duplicates %q", i, categoryIndex, category)
+			}
+			seenCategories[category] = struct{}{}
+			candidate.SemanticCategories[categoryIndex] = category
+		}
+		if candidate.ID == "" || candidate.ChannelID <= 0 || candidate.Model == "" {
+			return fmt.Errorf("auto.candidates[%d] requires id, channel_id, and model", i)
+		}
+		if _, exists := seen[candidate.ID]; exists {
+			return fmt.Errorf("auto.candidates[%d] duplicates id %q", i, candidate.ID)
+		}
+		seen[candidate.ID] = struct{}{}
+		defaultFound = defaultFound || candidate.ID == c.DefaultCandidate
+		if candidate.Rank < 0 {
+			return fmt.Errorf("auto.candidates[%d].rank cannot be negative", i)
+		}
+		if candidate.MaxConcurrency < 0 || candidate.MaxConcurrency > MaxAutoCandidateConcurrency {
+			return fmt.Errorf("auto.candidates[%d].max_concurrency must be between 0 and %d", i, MaxAutoCandidateConcurrency)
+		}
+		capacityIdentity := strconv.Itoa(candidate.ChannelID) + "\x00" + candidate.Model
+		if limit, exists := capacityLimits[capacityIdentity]; exists && limit != candidate.MaxConcurrency {
+			return fmt.Errorf("auto.candidates[%d].max_concurrency conflicts with another candidate for the same channel and model", i)
+		}
+		capacityLimits[capacityIdentity] = candidate.MaxConcurrency
+		switch candidate.TargetProtocol {
+		case AutoTargetOpenAIChat, AutoTargetResponses, AutoTargetClaude:
+		default:
+			return fmt.Errorf("auto.candidates[%d] has unsupported target_protocol %q", i, candidate.TargetProtocol)
+		}
+		if candidate.TargetDialect != "" && candidate.TargetDialect != AutoTargetOpenRouter {
+			return fmt.Errorf("auto.candidates[%d] has unsupported target_dialect %q", i, candidate.TargetDialect)
+		}
+		if !candidate.ZeroDataRetention && !candidate.ManagedSession {
+			return fmt.Errorf("auto.candidates[%d] must support at least one privacy mode", i)
+		}
+		if c.PrivacyMode == AutoPrivacyZeroDataRetention && !candidate.ZeroDataRetention {
+			return fmt.Errorf("auto.candidates[%d] does not support privacy_mode %q", i, c.PrivacyMode)
+		}
+		if c.PrivacyMode == AutoPrivacyManagedSession && !candidate.ManagedSession {
+			return fmt.Errorf("auto.candidates[%d] does not support privacy_mode %q", i, c.PrivacyMode)
+		}
+	}
+	if c.Contract.MinimumReadyCandidates > len(c.Candidates) {
+		return fmt.Errorf("auto.contract.minimum_ready_candidates cannot exceed candidate count")
+	}
+	if !defaultFound {
+		return fmt.Errorf("auto.default_candidate %q is not configured", c.DefaultCandidate)
+	}
+	return nil
+}
+
+func normalizeAutoEnumList(values []string, allowed []string, field string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	normalized := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" || !slices.Contains(allowed, value) {
+			return nil, fmt.Errorf("%s contains unsupported value %q", field, value)
+		}
+		if _, exists := seen[value]; exists {
+			return nil, fmt.Errorf("%s contains duplicate value %q", field, value)
+		}
+		seen[value] = struct{}{}
+		normalized = append(normalized, value)
+	}
+	return normalized, nil
 }
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {

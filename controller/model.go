@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -329,7 +330,16 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	aiModel, ok := openAIModelsMap[modelId]
+	if !ok {
+		groups, err := getModelListGroups(c)
+		if err == nil && slices.Contains(service.GetGroupsEnabledModels(groups.ownerGroups), modelId) {
+			owners := getPreferredModelOwners([]string{modelId}, groups.ownerGroups)
+			aiModel = buildOpenAIModel(modelId, owners)
+			ok = true
+		}
+	}
+	if ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{

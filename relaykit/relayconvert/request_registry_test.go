@@ -1,6 +1,7 @@
 package relayconvert
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -102,6 +103,43 @@ func TestRequestConverterRegistryListsSupportedTextConverters(t *testing.T) {
 			assert.Equal(t, tt.advancedCustom, dto.IsAdvancedCustomConverterAllowed(tt.converter))
 		})
 	}
+}
+
+func TestPreflightRequestReportsRouteWithoutExecutingConversion(t *testing.T) {
+	request := &dto.OpenAIResponsesRequest{
+		Model:                "coding-auto",
+		PromptCacheRetention: json.RawMessage(`"24h"`),
+	}
+
+	preflight, err := PreflightRequest(
+		&convmeta.Values{},
+		types.RelayFormatClaude,
+		request,
+	)
+	require.NoError(t, err)
+
+	assert.Equal(t, types.RelayFormat(types.RelayFormatOpenAIResponses), preflight.From)
+	assert.Equal(t, types.RelayFormat(types.RelayFormatClaude), preflight.To)
+	assert.Equal(t, RequestConverterQualityFair, preflight.Quality)
+	assert.NotEmpty(t, preflight.Converter)
+	require.Len(t, preflight.Dispositions, 1)
+	assert.Equal(t, RequestFieldDispositionDrop, preflight.Dispositions[0].Action)
+	assert.Equal(t, "coding-auto", request.Model)
+}
+
+func TestPreflightRequestNativeRouteIsGoodAndPreservesFields(t *testing.T) {
+	request := &dto.GeneralOpenAIRequest{
+		Model:          "coding-auto",
+		PromptCacheKey: "cache-key",
+	}
+
+	preflight, err := PreflightRequest(&convmeta.Values{}, types.RelayFormatOpenAI, request)
+	require.NoError(t, err)
+
+	assert.Equal(t, RequestConverterQualityGood, preflight.Quality)
+	assert.Empty(t, preflight.Converter)
+	require.Len(t, preflight.Dispositions, 1)
+	assert.Equal(t, RequestFieldDispositionPreserve, preflight.Dispositions[0].Action)
 }
 
 func TestConvertRequestToTargetRecordsConversionChain(t *testing.T) {
@@ -541,8 +579,9 @@ func TestConvertRequestResponsesToClaudeUsesDirectConverter(t *testing.T) {
 	assert.True(t, *claudeReq.Stream)
 	assert.Equal(t, maxOutputTokens, *claudeReq.MaxTokens)
 	require.NotNil(t, claudeReq.Thinking)
-	assert.Equal(t, "enabled", claudeReq.Thinking.Type)
-	assert.Equal(t, 2048, claudeReq.Thinking.GetBudgetTokens())
+	assert.Equal(t, "adaptive", claudeReq.Thinking.Type)
+	assert.Zero(t, claudeReq.Thinking.GetBudgetTokens())
+	assert.JSONEq(t, `{"effort":"medium"}`, string(claudeReq.OutputConfig))
 
 	tools, err := kitutil.Any2Type[[]*dto.Tool](claudeReq.Tools)
 	require.NoError(t, err)

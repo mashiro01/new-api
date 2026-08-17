@@ -1,0 +1,137 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models.go b/src/semantic-router/pkg/extproc/auto_allowed_models.go
+--- a/src/semantic-router/pkg/extproc/auto_allowed_models.go
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models.go
+@@ -10,8 +10,21 @@ const (
+ 	newAPIAutoControlsHeader       = "x-new-api-auto-controls"
+ 	newAPIAutoAllowedModelsHeader  = "x-new-api-auto-allowed-models"
+ 	newAPIAutoPreferredModelHeader = "x-new-api-auto-preferred-model"
++	newAPIAutoSelectionOnlyHeader  = "x-new-api-auto-selection-only"
+ 	newAPIAutoControlsVersion      = "v1"
+ 	maxNewAPIAutoAllowedModels     = 64
+ )
+ 
++func autoSelectionOnly(ctx *RequestContext) (bool, error) {
++	value := strings.TrimSpace(headerValueCI(ctx, newAPIAutoSelectionOnlyHeader))
++	if value == "" {
++		return false, nil
++	}
++	if value != newAPIAutoControlsVersion ||
++		strings.TrimSpace(headerValueCI(ctx, newAPIAutoControlsHeader)) != newAPIAutoControlsVersion {
++		return false, fmt.Errorf("%w: invalid selection-only control", ErrAutoRouteUnavailable)
++	}
++	return true, nil
++}
++
+ // filterAutoAllowedModelRefs intersects recipe candidates with the eligibility
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+--- a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+@@ -122,5 +122,15 @@ func (r *OpenAIRouter) runRequestPreRoutingStages(
+ 	if decisionErr != nil {
+ 		return requestDecisionState{}, r.decisionEvaluationErrorResponse(decisionErr)
+ 	}
++	selectionOnly, selectionErr := autoSelectionOnly(ctx)
++	if selectionErr != nil {
++		return requestDecisionState{}, r.decisionEvaluationErrorResponse(selectionErr)
++	}
++	if selectionOnly {
++		if selectedModel == "" {
++			return requestDecisionState{}, r.decisionEvaluationErrorResponse(ErrAutoRouteUnavailable)
++		}
++		return requestDecisionState{}, createAutoSelectionResponse(ctx)
++	}
+ 
+ 	metrics.RecordModelRequest(selectedModel)
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_only.go b/src/semantic-router/pkg/extproc/auto_selection_only.go
+new file mode 100644
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_selection_only.go
+@@ -0,0 +1,28 @@
++package extproc
++
++import (
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	ext_proc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
++	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
++)
++
++const newAPIAutoSelectionResponseHeader = "x-vsr-selection-only"
++
++func createAutoSelectionResponse(ctx *RequestContext) *ext_proc.ProcessingResponse {
++	headers := buildResponseHeaderMutation(ctx, true)
++	if headers == nil {
++		headers = &ext_proc.HeaderMutation{}
++	}
++	headers.SetHeaders = append(headers.SetHeaders, &core.HeaderValueOption{
++		Header: &core.HeaderValue{Key: newAPIAutoSelectionResponseHeader, RawValue: []byte(newAPIAutoControlsVersion)},
++	})
++	return &ext_proc.ProcessingResponse{
++		Response: &ext_proc.ProcessingResponse_ImmediateResponse{
++			ImmediateResponse: &ext_proc.ImmediateResponse{
++				Status:  &typev3.HttpStatus{Code: typev3.StatusCode_OK},
++				Headers: headers,
++				Body:    []byte("{}"),
++			},
++		},
++	}
++}
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+--- a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+@@ -3,4 +3,5 @@ package extproc
+ import (
+ 	"testing"
+ 
++	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+ 	"github.com/stretchr/testify/assert"
+@@ -117,3 +118,50 @@ func TestPreferredAutoModel(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestAutoSelectionOnlyRequiresInternalControls(t *testing.T) {
++	tests := []struct {
++		name    string
++		headers map[string]string
++		want    bool
++		wantErr string
++	}{
++		{name: "absent"},
++		{name: "enabled", headers: map[string]string{
++			newAPIAutoControlsHeader: newAPIAutoControlsVersion, newAPIAutoSelectionOnlyHeader: newAPIAutoControlsVersion,
++		}, want: true},
++		{name: "missing controls", headers: map[string]string{newAPIAutoSelectionOnlyHeader: newAPIAutoControlsVersion}, wantErr: "invalid selection-only control"},
++		{name: "unknown version", headers: map[string]string{
++			newAPIAutoControlsHeader: newAPIAutoControlsVersion, newAPIAutoSelectionOnlyHeader: "v2",
++		}, wantErr: "invalid selection-only control"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got, err := autoSelectionOnly(&RequestContext{Headers: test.headers})
++			if test.wantErr != "" {
++				require.ErrorContains(t, err, test.wantErr)
++				return
++			}
++			require.NoError(t, err)
++			assert.Equal(t, test.want, got)
++		})
++	}
++}
++
++func TestCreateAutoSelectionResponseReturnsDecisionWithoutUpstreamBody(t *testing.T) {
++	ctx := &RequestContext{
++		VSRSelectedModel: "opus48", VSRSelectedDecisionName: "coding-agent-auto",
++		VSRSelectionMethod: "router_dc", RoutingLatencyMS: 23,
++	}
++	response := createAutoSelectionResponse(ctx)
++	immediate := response.GetImmediateResponse()
++	require.NotNil(t, immediate)
++	assert.Equal(t, typev3.StatusCode_OK, immediate.GetStatus().GetCode())
++	assert.JSONEq(t, `{}`, string(immediate.GetBody()))
++	headers := headerValuesByName(immediate.GetHeaders().GetSetHeaders())
++	assert.Equal(t, "v1", headers[newAPIAutoSelectionResponseHeader])
++	assert.Equal(t, "opus48", headers["x-vsr-selected-model"])
++	assert.Equal(t, "coding-agent-auto", headers["x-vsr-selected-decision"])
++	assert.Equal(t, "router_dc", headers["x-vsr-selected-algorithm"])
++	assert.Equal(t, "23", headers["x-vsr-routing-latency-ms"])
++}

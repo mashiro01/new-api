@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
@@ -21,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type ThinkingContentInfo struct {
@@ -163,6 +165,15 @@ type RelayInfo struct {
 	BillingRequestInput   *billingexpr.RequestInput
 
 	Request dto.Request
+	// CanonicalState is the provider-neutral request snapshot used by Auto
+	// routing, protocol projection, and later execution/cache settlement.
+	CanonicalState          *canonical.State
+	CanonicalExecution      canonical.Execution
+	CanonicalExecutionError string
+	CanonicalConversation   *CanonicalConversationMeta
+	VirtualCacheQuote       *canonical.CacheQuote
+	VirtualCacheCheckpoints []canonical.PrefixCheckpoint
+	VirtualCacheDegraded    bool
 
 	// RequestConversionChain records request format conversions in order, e.g.
 	// ["openai", "openai_responses"] or ["openai", "claude"].
@@ -170,6 +181,8 @@ type RelayInfo struct {
 	// 最终请求到上游的格式。可由 adaptor 显式设置；
 	// 若为空，调用 GetFinalRequestRelayFormat 会回退到 RequestConversionChain 的最后一项或 RelayFormat。
 	FinalRequestRelayFormat types.RelayFormat
+	RequestAttempts         []RequestAttempt
+	activeRequestAttempt    *int
 
 	StreamStatus *StreamStatus
 
@@ -183,6 +196,23 @@ type RelayInfo struct {
 	*ResponsesUsageInfo
 	*ChannelMeta
 	*TaskRelayInfo
+}
+
+// CanonicalConversationMeta binds the request's durable virtual conversation
+// parent to the exact physical branch used by the active supplier attempt.
+// It deliberately contains no provider credential or customer prompt data.
+type CanonicalConversationMeta struct {
+	TenantScope      string
+	VirtualModel     string
+	ConversationID   string
+	ResponseID       string
+	ParentResponseID string
+	ParentRevision   string
+	CreatedAt        int64
+	BranchProvider   string
+	BranchProtocol   string
+	BranchProfile    string
+	AdapterRevision  string
 }
 
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
@@ -239,6 +269,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	} else {
 		info.ReasoningEffort = reasoningEffortFromRequest(info.Request)
 	}
+	info.RefreshCurrentRequestAttemptChannelMeta()
 
 	// reset some fields based on channel meta
 	// 重置某些字段，例如模型名称等
@@ -806,6 +837,11 @@ func (info *RelayInfo) IncrSendResponseCount() {
 		return
 	}
 	info.SendResponseCount++
+	if info.SendResponseCount == 1 && info.CanonicalExecution.Status == canonical.StatusUpstreamStarted {
+		if err := info.CanonicalExecution.Advance(canonical.StatusStreaming); err != nil {
+			info.CanonicalExecutionError = err.Error()
+		}
+	}
 }
 
 // ConvOptions snapshots host settings for the converters. Rebuilt on each
@@ -830,8 +866,9 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 			SupportsImagine:                       model_setting.IsGeminiModelSupportImagine,
 			SafetySetting:                         model_setting.GetGeminiSafetySetting,
 		},
-		OpenRouterDialect:      info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
-		PreserveThinkingSuffix: model_setting.ShouldPreserveThinkingSuffix,
+		OpenRouterDialect:           info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
+		PromptCacheOptionsSupported: info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
+		PreserveThinkingSuffix:      model_setting.ShouldPreserveThinkingSuffix,
 	}
 	if info != nil {
 		info.convOptions = options
@@ -973,77 +1010,48 @@ func FailTaskInfo(reason string) *TaskInfo {
 // store: 数据存储授权字段，涉及用户隐私（仅 OpenAI、Responses API 支持，默认允许透传，禁用后可能导致 Codex 无法使用）
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
-func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled {
-		return jsonData, nil
-	}
+func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, _ bool) ([]byte, error) {
 	if !hasRemovableDisabledField(jsonData, channelOtherSettings) {
 		return jsonData, nil
 	}
 
-	var data map[string]interface{}
-	if err := common.Unmarshal(jsonData, &data); err != nil {
-		common.SysError("RemoveDisabledFields Unmarshal error :" + err.Error())
-		return jsonData, nil
-	}
-
-	// 默认移除 service_tier，除非明确允许（避免额外计费风险）
+	paths := make([]string, 0, 6)
 	if !channelOtherSettings.AllowServiceTier {
-		if _, exists := data["service_tier"]; exists {
-			delete(data, "service_tier")
-		}
+		paths = append(paths, "service_tier")
 	}
-
-	// 默认移除 inference_geo，除非明确允许（避免在未授权情况下透传数据驻留区域）
 	if !channelOtherSettings.AllowInferenceGeo {
-		if _, exists := data["inference_geo"]; exists {
-			delete(data, "inference_geo")
-		}
+		paths = append(paths, "inference_geo")
 	}
-
-	// 默认移除 speed，除非明确允许（避免意外切换 Claude 推理速度模式）
 	if !channelOtherSettings.AllowSpeed {
-		if _, exists := data["speed"]; exists {
-			delete(data, "speed")
-		}
+		paths = append(paths, "speed")
 	}
-
-	// 默认允许 store 透传，除非明确禁用（禁用可能影响 Codex 使用）
 	if channelOtherSettings.DisableStore {
-		if _, exists := data["store"]; exists {
-			delete(data, "store")
-		}
+		paths = append(paths, "store")
 	}
-
-	// 默认移除 safety_identifier，除非明确允许（保护用户隐私，避免向 OpenAI 报告用户信息）
 	if !channelOtherSettings.AllowSafetyIdentifier {
-		if _, exists := data["safety_identifier"]; exists {
-			delete(data, "safety_identifier")
-		}
+		paths = append(paths, "safety_identifier")
 	}
-
-	// 默认移除 stream_options.include_obfuscation，除非明确允许（避免关闭响应流混淆保护）
 	if !channelOtherSettings.AllowIncludeObfuscation {
-		if streamOptionsAny, exists := data["stream_options"]; exists {
-			if streamOptions, ok := streamOptionsAny.(map[string]interface{}); ok {
-				if _, includeExists := streamOptions["include_obfuscation"]; includeExists {
-					delete(streamOptions, "include_obfuscation")
-				}
-				if len(streamOptions) == 0 {
-					delete(data, "stream_options")
-				} else {
-					data["stream_options"] = streamOptions
-				}
-			}
-		}
+		paths = append(paths, "stream_options.include_obfuscation")
 	}
 
-	jsonDataAfter, err := common.Marshal(data)
-	if err != nil {
-		common.SysError("RemoveDisabledFields Marshal error :" + err.Error())
-		return jsonData, nil
+	var err error
+	for _, path := range paths {
+		if !gjson.GetBytes(jsonData, path).Exists() {
+			continue
+		}
+		jsonData, err = sjson.DeleteBytes(jsonData, path)
+		if err != nil {
+			return nil, fmt.Errorf("remove disabled field %s: %w", path, err)
+		}
 	}
-	return jsonDataAfter, nil
+	if streamOptions := gjson.GetBytes(jsonData, "stream_options"); streamOptions.IsObject() && streamOptions.Raw == "{}" {
+		jsonData, err = sjson.DeleteBytes(jsonData, "stream_options")
+		if err != nil {
+			return nil, fmt.Errorf("remove empty stream_options: %w", err)
+		}
+	}
+	return jsonData, nil
 }
 
 func hasRemovableDisabledField(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings) bool {

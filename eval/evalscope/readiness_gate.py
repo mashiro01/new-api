@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Fail-closed preflight for an immutable EvalScope verifier holdout."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shlex
+from pathlib import Path
+import sys
+from typing import Any
+
+from quality_report import (
+    artifact_sha256,
+    build_report,
+    load_routes,
+    read_json,
+    review_artifacts,
+)
+
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+MARGIN = re.compile(r"^\s*operational_tie_break_margin\s*:\s*([^\s#]+)")
+
+
+def artifact_path(spec: dict[str, Any], label: str) -> Path:
+    path = Path(str(spec.get("path") or ""))
+    expected = str(spec.get("sha256") or "").strip().lower()
+    if not path.is_file() or not SHA256.fullmatch(expected):
+        raise ValueError(f"{label} must name an existing file and exact SHA-256")
+    actual = artifact_sha256(path)
+    if actual != expected:
+        raise ValueError(f"{label} SHA-256 mismatch: expected {expected}, got {actual}")
+    return path
+
+
+def production_margin(path: Path) -> float:
+    values = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = MARGIN.match(line)
+        if not match:
+            continue
+        try:
+            values.append(float(match.group(1)))
+        except ValueError as error:
+            raise ValueError("production config has a non-numeric operational tie-break margin") from error
+    if any(value != 0 for value in values):
+        raise ValueError("production operational tie-break margin must remain 0")
+    return 0.0
+
+
+def validate_profile_evidence(path: Path, candidates: set[str], evaluation_time: int) -> int:
+    evidence = read_json(path)
+    if evidence.get("schema_version") != 1:
+        raise ValueError("profile evidence schema_version must be 1")
+    records = evidence.get("candidates")
+    if not isinstance(records, list) or not records:
+        raise ValueError("profile evidence must contain candidate records")
+    observed = set()
+    for record in records:
+        candidate = str(record.get("candidate") or "").strip()
+        if not candidate or candidate in observed:
+            raise ValueError("profile evidence candidates must be unique and non-empty")
+        observed.add(candidate)
+        if record.get("status") != "eligible":
+            raise ValueError(f"candidate {candidate!r} does not have eligible profile evidence")
+        if not isinstance(record.get("profile_id"), int) or record["profile_id"] <= 0:
+            raise ValueError(f"candidate {candidate!r} has invalid profile_id")
+        if not isinstance(record.get("profile_revision"), int) or record["profile_revision"] <= 0:
+            raise ValueError(f"candidate {candidate!r} has invalid profile_revision")
+        if not SHA256.fullmatch(str(record.get("identity_hash") or "")):
+            raise ValueError(f"candidate {candidate!r} has invalid identity_hash")
+        if not SHA256.fullmatch(str(record.get("revision_hash") or "")):
+            raise ValueError(f"candidate {candidate!r} has invalid revision_hash")
+        checked_at = record.get("checked_at")
+        expires_at = record.get("expires_at")
+        if (
+            not isinstance(checked_at, int)
+            or not isinstance(expires_at, int)
+            or checked_at <= 0
+            or checked_at > evaluation_time
+            or expires_at <= evaluation_time
+        ):
+            raise ValueError(f"candidate {candidate!r} profile evidence is stale or future-dated")
+    if observed != candidates:
+        raise ValueError(
+            "profile evidence candidate set differs from frozen suite: "
+            f"missing={sorted(candidates - observed)}, extra={sorted(observed - candidates)}"
+        )
+    return len(records)
+
+
+def validate_capacity_evidence(
+    path: Path,
+    candidates: set[str],
+    evaluation_time: int,
+    required_context_tokens: int,
+) -> int:
+    evidence = read_json(path)
+    if evidence.get("schema_version") != 1:
+        raise ValueError("capacity evidence schema_version must be 1")
+    records = evidence.get("candidates")
+    if not isinstance(records, list) or not records:
+        raise ValueError("capacity evidence must contain candidate records")
+    observed = set()
+    for record in records:
+        candidate = str(record.get("candidate") or "").strip()
+        if not candidate or candidate in observed:
+            raise ValueError("capacity evidence candidates must be unique and non-empty")
+        observed.add(candidate)
+        if not SHA256.fullmatch(str(record.get("capacity_identity_hash") or "")):
+            raise ValueError(f"candidate {candidate!r} has invalid capacity_identity_hash")
+        if not SHA256.fullmatch(str(record.get("capacity_revision_hash") or "")):
+            raise ValueError(f"candidate {candidate!r} has invalid capacity_revision_hash")
+        claimed = record.get("claimed_context_tokens")
+        verified = record.get("verified_context_tokens")
+        level = record.get("verification_level")
+        if (
+            not isinstance(claimed, int)
+            or isinstance(claimed, bool)
+            or claimed <= 0
+            or not isinstance(verified, int)
+            or isinstance(verified, bool)
+            or verified <= 0
+            or verified > claimed
+        ):
+            raise ValueError(f"candidate {candidate!r} has invalid claimed/verified context tokens")
+        if level not in {"lower_bound", "claimed_window"}:
+            raise ValueError(f"candidate {candidate!r} has invalid capacity verification_level")
+        if level == "claimed_window" and verified != claimed:
+            raise ValueError(
+                f"candidate {candidate!r} claimed_window must verify the complete claimed window"
+            )
+        checked_at = record.get("checked_at")
+        expires_at = record.get("expires_at")
+        if (
+            not isinstance(checked_at, int)
+            or not isinstance(expires_at, int)
+            or checked_at <= 0
+            or checked_at > evaluation_time
+            or expires_at <= evaluation_time
+        ):
+            raise ValueError(f"candidate {candidate!r} capacity evidence is stale or future-dated")
+        if (
+            level != "claimed_window"
+            or claimed < required_context_tokens
+            or verified < required_context_tokens
+        ):
+            raise ValueError(
+                f"candidate {candidate!r} lacks claimed_window verification for advertised contract"
+            )
+    if observed != candidates:
+        raise ValueError(
+            "capacity evidence candidate set differs from frozen suite: "
+            f"missing={sorted(candidates - observed)}, extra={sorted(observed - candidates)}"
+        )
+    return len(records)
+
+
+def evaluate(gate_path: Path) -> dict[str, Any]:
+    gate = read_json(gate_path)
+    if gate.get("schema_version") != 1:
+        raise ValueError("readiness manifest schema_version must be 1")
+    classification = gate.get("data_classification") or {}
+    if (
+        classification.get("role") != "immutable_verifier_holdout"
+        or classification.get("immutable") is not True
+        or classification.get("used_for_calibration") is not False
+        or not str(classification.get("holdout_id") or "").strip()
+        or not str(classification.get("frozen_at") or "").strip()
+    ):
+        raise ValueError(
+            "data_classification must attest an immutable verifier holdout never used for calibration"
+        )
+    evaluation_time = gate.get("evaluation_time")
+    if not isinstance(evaluation_time, int) or evaluation_time <= 0:
+        raise ValueError("evaluation_time must be a positive frozen Unix timestamp")
+    contract = gate.get("advertised_contract") or {}
+    public_model = str(contract.get("public_model") or "").strip()
+    required_context_tokens = contract.get("context_window_tokens")
+    if (
+        not public_model
+        or not isinstance(required_context_tokens, int)
+        or isinstance(required_context_tokens, bool)
+        or required_context_tokens <= 0
+    ):
+        raise ValueError("advertised_contract requires public_model and positive context_window_tokens")
+
+    artifacts = gate.get("artifacts") or {}
+    suite_path = artifact_path(artifacts.get("suite") or {}, "suite")
+    manifest_path = artifact_path(artifacts.get("manifest") or {}, "manifest")
+    routes_path = artifact_path(artifacts.get("routes") or {}, "routes")
+    profile_path = artifact_path(artifacts.get("profile_evidence") or {}, "profile evidence")
+    capacity_path = artifact_path(artifacts.get("capacity_evidence") or {}, "capacity evidence")
+    production_config_path = artifact_path(
+        artifacts.get("production_config") or {}, "production config"
+    )
+    suite = read_json(suite_path)
+    manifest = read_json(manifest_path)
+    if manifest.get("suite_sha256") != artifact_sha256(suite_path):
+        raise ValueError("execution manifest suite_sha256 does not match the frozen suite")
+
+    expected_reviews = artifacts.get("reviews")
+    if not isinstance(expected_reviews, list) or not expected_reviews:
+        raise ValueError("readiness manifest must freeze at least one EvalScope review artifact")
+    frozen_reviews = {}
+    for index, spec in enumerate(expected_reviews):
+        path = artifact_path(spec, f"review[{index}]")
+        key = str(path)
+        if key in frozen_reviews:
+            raise ValueError(f"duplicate frozen review path: {key}")
+        frozen_reviews[key] = artifact_sha256(path)
+    discovered_reviews = {
+        item["path"]: item["sha256"] for item in review_artifacts(manifest)
+    }
+    if frozen_reviews != discovered_reviews:
+        raise ValueError("frozen review set does not exactly match completed manifest runs")
+
+    frozen_hashes = {
+        artifact_sha256(path)
+        for path in (suite_path, manifest_path, routes_path, profile_path, capacity_path)
+    } | set(frozen_reviews.values())
+    calibration_hashes = gate.get("calibration_artifact_sha256")
+    if not isinstance(calibration_hashes, list) or any(
+        not isinstance(value, str) or not SHA256.fullmatch(value) for value in calibration_hashes
+    ):
+        raise ValueError("calibration_artifact_sha256 must be a list of SHA-256 digests")
+    overlap = frozen_hashes & set(calibration_hashes)
+    if overlap:
+        raise ValueError(f"immutable holdout reuses calibration artifacts: {sorted(overlap)}")
+
+    fixed_candidates = {
+        str(arm.get("candidate") or "").strip()
+        for arm in suite.get("arms") or []
+        if arm.get("mode") == "fixed"
+    }
+    if not fixed_candidates or "" in fixed_candidates:
+        raise ValueError("suite has no complete fixed candidate set")
+    semantic_models = [
+        str(arm.get("model") or "").strip()
+        for arm in suite.get("arms") or []
+        if arm.get("mode") == "semantic-auto"
+    ]
+    if semantic_models != [public_model]:
+        raise ValueError("advertised public_model must exactly match the suite semantic-auto model")
+    profile_count = validate_profile_evidence(profile_path, fixed_candidates, evaluation_time)
+    capacity_count = validate_capacity_evidence(
+        capacity_path, fixed_candidates, evaluation_time, required_context_tokens
+    )
+    report = build_report(suite, manifest, load_routes(routes_path), 0.0)
+    if report["overall"]["samples"] <= 0 or report["overall"]["unscored_reasons"]:
+        raise ValueError("frozen routes do not form a complete zero-tolerance verifier matrix")
+    margin = production_margin(production_config_path)
+    profile = str(manifest.get("profile") or "smoke")
+    return {
+        "schema_version": 1,
+        "ready": True,
+        "holdout_id": classification["holdout_id"],
+        "evaluation_time": evaluation_time,
+        "gate_manifest_sha256": artifact_sha256(gate_path),
+        "checks": {
+            "data_role": "immutable_verifier_holdout",
+            "suite_manifest_hash_match": True,
+            "review_artifacts": len(frozen_reviews),
+            "scored_routes": report["overall"]["scored_routes"],
+            "profile_evidence_candidates": profile_count,
+            "capacity_evidence_candidates": capacity_count,
+            "advertised_context_window_tokens": required_context_tokens,
+            "production_operational_margin": margin,
+            "generation_invoked": False,
+        },
+        "live_command": shlex.join([
+            "eval/evalscope/run.sh", "run", "--profile", profile,
+            "--suite", str(suite_path), "--public-model", public_model,
+            "--allow-generation",
+        ]),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gate-manifest", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    arguments = parser.parse_args(argv or sys.argv[1:])
+    try:
+        result = evaluate(arguments.gate_manifest)
+        arguments.out.parent.mkdir(parents=True, exist_ok=True)
+        arguments.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

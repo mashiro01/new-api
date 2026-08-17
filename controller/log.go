@@ -3,12 +3,16 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
+
+const autoRouteShadowStatsMaxWindow = 7 * 24 * time.Hour
 
 func GetAllLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
@@ -120,6 +124,44 @@ func GetLogsStat(c *gin.Context) {
 		},
 	})
 	return
+}
+
+func GetAutoRouteShadowStats(c *gin.Context) {
+	endTimestamp := time.Now().Unix()
+	if value := c.Query("end_timestamp"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid end_timestamp"})
+			return
+		}
+		endTimestamp = parsed
+	}
+
+	startTimestamp := endTimestamp - int64((24 * time.Hour).Seconds())
+	if value := c.Query("start_timestamp"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid start_timestamp"})
+			return
+		}
+		startTimestamp = parsed
+	}
+	if endTimestamp < startTimestamp || endTimestamp-startTimestamp > int64(autoRouteShadowStatsMaxWindow.Seconds()) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "time range must be between 0 and 7 days"})
+		return
+	}
+
+	modelName := c.Query("model_name")
+	if len(modelName) > 256 {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "model_name is too long"})
+		return
+	}
+	stats, err := service.GetAutoRouteShadowStats(c.Request.Context(), startTimestamp, endTimestamp, modelName)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, stats)
 }
 
 func GetLogsSelfStat(c *gin.Context) {

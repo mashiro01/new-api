@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -15,9 +17,38 @@ const (
 	BillingSourceSubscription = "subscription"
 )
 
+func MarkBillingDispatched(relayInfo *relaycommon.RelayInfo) error {
+	if relayInfo == nil || relayInfo.Billing == nil {
+		return nil
+	}
+	session, ok := relayInfo.Billing.(interface{ MarkDispatched() error })
+	if !ok {
+		return nil
+	}
+	return session.MarkDispatched()
+}
+
+func MarkBillingFailed(relayInfo *relaycommon.RelayInfo) error {
+	if relayInfo == nil || relayInfo.Billing == nil {
+		return nil
+	}
+	session, ok := relayInfo.Billing.(interface{ MarkFailed() error })
+	if !ok {
+		return nil
+	}
+	return session.MarkFailed()
+}
+
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
 func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	if common.BillingLedgerEnabled && common.BatchUpdateEnabled {
+		return types.NewError(
+			fmt.Errorf("durable billing ledger cannot run with legacy batch quota updates"),
+			types.ErrorCodeUpdateDataError,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
 	if relayInfo != nil && relayInfo.QuotaClamp != nil {
 		return types.NewErrorWithStatusCode(
 			relayInfo.QuotaClamp,
@@ -34,7 +65,24 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
-	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
+	// A RelayInfo represents one request. Retry preparation may reach this
+	// boundary more than once; an existing session already owns its reservation
+	// and must not be replaced with a second pre-consume. A larger target only
+	// reserves the difference through the same idempotent session.
+	if relayInfo != nil && relayInfo.Billing != nil {
+		if err := relayInfo.Billing.Reserve(preConsumedQuota); err != nil {
+			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		}
+		relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
+		return nil
+	}
+	var session relaycommon.BillingSettler
+	var apiErr *types.NewAPIError
+	if useBillingLedger(relayInfo) {
+		session, apiErr = NewLedgerBillingSession(c, relayInfo, preConsumedQuota)
+	} else {
+		session, apiErr = NewBillingSession(c, relayInfo, preConsumedQuota)
+	}
 	if apiErr != nil {
 		return apiErr
 	}
@@ -49,6 +97,15 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
+	if actualQuota < 0 {
+		return fmt.Errorf("actual quota cannot be negative: %d", actualQuota)
+	}
+	if relayInfo == nil {
+		return fmt.Errorf("relayInfo is nil")
+	}
+	if err := prepareVirtualCacheSettlement(ctx, relayInfo); err != nil {
+		return err
+	}
 	if relayInfo.Billing != nil {
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
 		delta := actualQuota - preConsumed
@@ -91,5 +148,35 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 	if quotaDelta != 0 {
 		return PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
 	}
+	return nil
+}
+
+func SettleBillingWithConsumeLog(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int, recordUsage bool, params model.RecordConsumeLogParams) error {
+	if ledger, ok := relayInfo.Billing.(*LedgerBillingSession); ok && common.LogConsumeEnabled {
+		if err := prepareVirtualCacheSettlement(ctx, relayInfo); err != nil {
+			return err
+		}
+		preConsumed := ledger.GetPreConsumedQuota()
+		log := model.BuildConsumeLog(ctx, relayInfo.UserId, params)
+		if err := ledger.SettleWithConsumeLog(actualQuota, relayInfo.ChannelId, recordUsage, log); err != nil {
+			return err
+		}
+		if actualQuota != 0 {
+			if relayInfo.BillingSource == BillingSourceSubscription {
+				checkAndSendSubscriptionQuotaNotify(relayInfo)
+			} else {
+				checkAndSendQuotaNotify(relayInfo, actualQuota-preConsumed, preConsumed)
+			}
+		}
+		return nil
+	}
+	if recordUsage {
+		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, actualQuota)
+		model.UpdateChannelUsedQuota(relayInfo.ChannelId, actualQuota)
+	}
+	if err := SettleBilling(ctx, relayInfo, actualQuota); err != nil {
+		return err
+	}
+	model.RecordConsumeLog(ctx, relayInfo.UserId, params)
 	return nil
 }

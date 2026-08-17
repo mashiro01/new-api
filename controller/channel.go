@@ -484,10 +484,18 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel.Type == constant.ChannelTypeNewAPI && strings.TrimSpace(channel.GetBaseURL()) == "" {
 		return fmt.Errorf("New API channel base URL cannot be empty")
 	}
+	if channel.Type == constant.ChannelTypeAuto {
+		if strings.TrimSpace(channel.Models) == "" {
+			return fmt.Errorf("auto channel requires at least one public model")
+		}
+		if strings.TrimSpace(channel.Key) != "" || strings.TrimSpace(channel.GetBaseURL()) != "" {
+			return fmt.Errorf("auto channel cannot have an upstream key or base URL")
+		}
+	}
 
 	// 如果是添加操作，检查 channel 和 key 是否为空
 	if isAdd {
-		if channel.Key == "" {
+		if channel.Type != constant.ChannelTypeAuto && channel.Key == "" {
 			return fmt.Errorf("channel cannot be empty")
 		}
 
@@ -682,7 +690,7 @@ func AddChannel(c *gin.Context) {
 
 	channels := make([]model.Channel, 0, len(keys))
 	for _, key := range keys {
-		if key == "" {
+		if key == "" && addChannelRequest.Channel.Type != constant.ChannelTypeAuto {
 			continue
 		}
 		localChannel := addChannelRequest.Channel
@@ -1087,6 +1095,12 @@ func UpdateChannel(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if channel.Type == constant.ChannelTypeAuto {
+		if err := channel.ClearAutoChannelCredentials(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	model.InitChannelCache()
 	if proxyChanged {

@@ -1,0 +1,157 @@
+diff --git a/src/semantic-router/pkg/responseapi/translator.go b/src/semantic-router/pkg/responseapi/translator.go
+--- a/src/semantic-router/pkg/responseapi/translator.go
++++ b/src/semantic-router/pkg/responseapi/translator.go
+@@ -190,6 +190,20 @@ func (t *Translator) TranslateToResponseAPIResponse(
+ 
+ 	for _, choice := range resp.Choices {
+ 		msg := choice.Message
++		var extra struct {
++			ReasoningContent string `json:"reasoning_content"`
++		}
++		if json.Unmarshal([]byte(msg.RawJSON()), &extra) == nil && extra.ReasoningContent != "" {
++			output = append(output, OutputItem{
++				Type:   ItemTypeReasoning,
++				ID:     GenerateItemID(),
++				Status: StatusCompleted,
++				Content: []ContentPart{{
++					Type: ContentTypeReasoningText,
++					Text: extra.ReasoningContent,
++				}},
++			})
++		}
+ 
+ 		if msg.Content != "" {
+ 			outputText.WriteString(msg.Content)
+@@ -264,8 +278,20 @@ func (t *Translator) parseInput(input json.RawMessage) ([]openai.ChatCompletionM
+ 	}
+ 
+ 	var messages []openai.ChatCompletionMessageParamUnion
++	var pendingReasoning string
+ 	for i := 0; i < len(items); i++ {
+ 		item := items[i]
++		if item.Type == ItemTypeReasoning {
++			var parts []ContentPart
++			if json.Unmarshal(item.Content, &parts) == nil {
++				for _, part := range parts {
++					if part.Type == ContentTypeReasoningText {
++						pendingReasoning += part.Text
++					}
++				}
++			}
++			continue
++		}
+ 		if item.Type == ItemTypeFunctionCall {
+ 			toolCalls := make([]openai.ChatCompletionMessageToolCallParam, 0, 1)
+ 			for ; i < len(items) && items[i].Type == ItemTypeFunctionCall; i++ {
+@@ -279,9 +305,12 @@ func (t *Translator) parseInput(input json.RawMessage) ([]openai.ChatCompletionM
+ 					},
+ 				})
+ 			}
+-			messages = append(messages, openai.ChatCompletionMessageParamUnion{
+-				OfAssistant: &openai.ChatCompletionAssistantMessageParam{ToolCalls: toolCalls},
+-			})
++			assistant := openai.ChatCompletionAssistantMessageParam{ToolCalls: toolCalls}
++			if pendingReasoning != "" {
++				assistant.SetExtraFields(map[string]any{"reasoning_content": pendingReasoning})
++				pendingReasoning = ""
++			}
++			messages = append(messages, openai.ChatCompletionMessageParamUnion{OfAssistant: &assistant})
+ 			i--
+ 			continue
+ 		}
+@@ -290,6 +319,10 @@ func (t *Translator) parseInput(input json.RawMessage) ([]openai.ChatCompletionM
+ 		if err != nil {
+ 			continue
+ 		}
++		if pendingReasoning != "" && msg.OfAssistant != nil {
++			msg.OfAssistant.SetExtraFields(map[string]any{"reasoning_content": pendingReasoning})
++			pendingReasoning = ""
++		}
+ 		messages = append(messages, msg)
+ 	}
+ 
+diff --git a/src/semantic-router/pkg/responseapi/translator_test.go b/src/semantic-router/pkg/responseapi/translator_test.go
+--- a/src/semantic-router/pkg/responseapi/translator_test.go
++++ b/src/semantic-router/pkg/responseapi/translator_test.go
+@@ -211,6 +211,54 @@ func TestTranslateToCompletionRequest_GroupsParallelToolCalls(t *testing.T) {
+ 	}
+ }
+ 
++func TestTranslateToCompletionRequest_PreservesReasoningForParallelToolCalls(t *testing.T) {
++	tr := NewTranslator()
++	req := &ResponseAPIRequest{
++		Model: "deepseek-v4-flash",
++		Input: json.RawMessage(`[
++			{"role":"user","content":"Inspect these files"},
++			{"type":"reasoning","content":[{"type":"reasoning_text","text":"I should inspect both files."}]},
++			{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"a.go\"}"},
++			{"type":"function_call","call_id":"call_2","name":"read_file","arguments":"{\"path\":\"b.go\"}"},
++			{"type":"function_call_output","call_id":"call_1","output":"a"},
++			{"type":"function_call_output","call_id":"call_2","output":"b"}
++		]`),
++	}
++
++	result, err := tr.TranslateToCompletionRequest(req, nil)
++	require.NoError(t, err)
++	body, err := json.Marshal(result)
++	require.NoError(t, err)
++
++	assert.Contains(t, string(body), `"reasoning_content":"I should inspect both files."`)
++	require.Len(t, result.Messages, 4)
++	require.Len(t, result.Messages[1].OfAssistant.ToolCalls, 2)
++}
++
++func TestTranslateToResponseAPIResponse_PreservesReasoningContent(t *testing.T) {
++	tr := NewTranslator()
++	var response openai.ChatCompletion
++	err := json.Unmarshal([]byte(`{
++		"id":"chatcmpl_test","object":"chat.completion","created":1,"model":"deepseek-v4-flash",
++		"choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"I should inspect both files.","tool_calls":[
++			{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}},
++			{"id":"call_2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.go\"}"}}
++		]},"finish_reason":"tool_calls"}],
++		"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
++	}`), &response)
++	require.NoError(t, err)
++
++	result := tr.TranslateToResponseAPIResponse(&ResponseAPIRequest{Model: "coding-auto"}, &response, "")
++
++	require.Len(t, result.Output, 3)
++	assert.Equal(t, ItemTypeReasoning, result.Output[0].Type)
++	require.Len(t, result.Output[0].Content, 1)
++	assert.Equal(t, ContentTypeReasoningText, result.Output[0].Content[0].Type)
++	assert.Equal(t, "I should inspect both files.", result.Output[0].Content[0].Text)
++	assert.Equal(t, ItemTypeFunctionCall, result.Output[1].Type)
++	assert.Equal(t, ItemTypeFunctionCall, result.Output[2].Type)
++}
++
+ func TestTranslateToCompletionRequest_ImageGenToolStripped(t *testing.T) {
+ 	tr := NewTranslator()
+ 	req := &ResponseAPIRequest{
+diff --git a/src/semantic-router/pkg/responseapi/types_content.go b/src/semantic-router/pkg/responseapi/types_content.go
+--- a/src/semantic-router/pkg/responseapi/types_content.go
++++ b/src/semantic-router/pkg/responseapi/types_content.go
+@@ -155,6 +155,7 @@ const (
+ 	ItemTypeMessage             = "message"
+ 	ItemTypeFunctionCall        = "function_call"
+ 	ItemTypeFunctionCallOutput  = "function_call_output"
++	ItemTypeReasoning           = "reasoning"
+ 	ItemTypeItemReference       = "item_reference"
+ 	ItemTypeImageGenerationCall = "image_generation_call"
+ )
+@@ -198,10 +199,11 @@ type ImageGenerationToolParams struct {
+ 
+ // ContentType constants
+ const (
+-	ContentTypeInputText  = "input_text"
+-	ContentTypeOutputText = "output_text"
+-	ContentTypeInputImage = "input_image"
+-	ContentTypeInputFile  = "input_file"
++	ContentTypeInputText     = "input_text"
++	ContentTypeOutputText    = "output_text"
++	ContentTypeReasoningText = "reasoning_text"
++	ContentTypeInputImage    = "input_image"
++	ContentTypeInputFile     = "input_file"
+ )
+ 
+ // Role constants

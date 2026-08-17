@@ -1,0 +1,10 @@
+{
+  "experiment_id": "gate1-errors-2026-08-13",
+  "total": 3,
+  "passed": 3,
+  "results": [
+    {"scenario_id": "messages-invalid-max-tokens", "http_status": 400, "error_class": "expected_client_error", "request_id_present": true},
+    {"scenario_id": "chat-invalid-max-tokens", "http_status": 400, "error_class": "expected_client_error", "request_id_present": true},
+    {"scenario_id": "responses-invalid-max-output-tokens", "http_status": 400, "error_class": "expected_client_error", "request_id_present": true}
+  ]
+}

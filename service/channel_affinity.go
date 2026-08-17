@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -28,6 +29,7 @@ const (
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
+	autoCandidateAffinityCacheNamespace     = "new-api:auto_candidate_affinity:v1"
 )
 
 var (
@@ -36,6 +38,9 @@ var (
 
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
+
+	autoCandidateAffinityCacheOnce sync.Once
+	autoCandidateAffinityCache     *cachex.HybridCache[string]
 
 	channelAffinityRegexCache sync.Map // map[string]*regexp.Regexp
 )
@@ -106,6 +111,36 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 		})
 	})
 	return channelAffinityCache
+}
+
+func getAutoCandidateAffinityCache() *cachex.HybridCache[string] {
+	autoCandidateAffinityCacheOnce.Do(func() {
+		setting := operation_setting.GetChannelAffinitySetting()
+		capacity := setting.MaxEntries
+		if capacity <= 0 {
+			capacity = 100_000
+		}
+		defaultTTLSeconds := setting.DefaultTTLSeconds
+		if defaultTTLSeconds <= 0 {
+			defaultTTLSeconds = 3600
+		}
+
+		autoCandidateAffinityCache = cachex.NewHybridCache[string](cachex.HybridCacheConfig[string]{
+			Namespace: cachex.Namespace(autoCandidateAffinityCacheNamespace),
+			Redis:     common.RDB,
+			RedisEnabled: func() bool {
+				return common.RedisEnabled && common.RDB != nil
+			},
+			RedisCodec: cachex.StringCodec{},
+			Memory: func() *hot.HotCache[string, string] {
+				return hot.NewHotCache[string, string](hot.LRU, capacity).
+					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
+					WithJanitor().
+					Build()
+			},
+		})
+	})
+	return autoCandidateAffinityCache
 }
 
 func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
@@ -623,6 +658,44 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 	return 0, false
 }
 
+// GetPreferredAutoCandidateByAffinity returns the last successful physical
+// candidate for the matched session while keeping the public Auto channel as
+// the distributor-level affinity target.
+func GetPreferredAutoCandidateByAffinity(c *gin.Context) (string, bool) {
+	meta, ok := getChannelAffinityMeta(c)
+	if !ok || meta.CacheKey == "" || meta.ModelName == "" {
+		return "", false
+	}
+	key := common.Sha1([]byte(meta.ModelName + "\x00" + meta.CacheKey))
+	candidateID, found, err := getAutoCandidateAffinityCache().Get(key)
+	if err != nil {
+		common.SysError(fmt.Sprintf("auto candidate affinity cache get failed: err=%v", err))
+		return "", false
+	}
+	return candidateID, found && candidateID != ""
+}
+
+// RecordAutoCandidateAffinity stores only a bounded candidate identifier after
+// a successful Auto attempt. Request/session values remain inside the hashed key.
+func RecordAutoCandidateAffinity(c *gin.Context, candidateID string) {
+	candidateID = strings.TrimSpace(candidateID)
+	if c == nil || candidateID == "" || len(candidateID) > 128 {
+		return
+	}
+	meta, ok := getChannelAffinityMeta(c)
+	if !ok || meta.CacheKey == "" || meta.ModelName == "" {
+		return
+	}
+	ttlSeconds := meta.TTLSeconds
+	if ttlSeconds <= 0 {
+		ttlSeconds = 3600
+	}
+	key := common.Sha1([]byte(meta.ModelName + "\x00" + meta.CacheKey))
+	if err := getAutoCandidateAffinityCache().SetWithTTL(key, candidateID, time.Duration(ttlSeconds)*time.Second); err != nil {
+		common.SysError(fmt.Sprintf("auto candidate affinity cache set failed: err=%v", err))
+	}
+}
+
 func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 	if c == nil {
 		return false
@@ -718,7 +791,11 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if setting == nil || !setting.Enabled {
 		return
 	}
-	if setting.SwitchOnSuccess && c != nil {
+	autoRoute := false
+	if c != nil {
+		_, autoRoute = c.Get(string(constant.ContextKeyAutoRoutePlan))
+	}
+	if setting.SwitchOnSuccess && c != nil && !autoRoute {
 		if successChannelID := c.GetInt("channel_id"); successChannelID > 0 {
 			channelID = successChannelID
 		}

@@ -1,0 +1,497 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_route_fail_closed_test.go b/src/semantic-router/pkg/extproc/auto_route_fail_closed_test.go
+new file mode 100644
+index 00000000..77d4305d
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_route_fail_closed_test.go
+@@ -0,0 +1,53 @@
++package extproc
++
++import (
++	"context"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++)
++
++func TestAutoRouteRejectsRequestsWithoutRoutingSemantics(t *testing.T) {
++	router := newEntrypointFlowRouter(t)
++	for _, history := range []signalConversationHistory{
++		{},
++		{nonUserMessages: []string{" "}},
++	} {
++		_, _, _, selected, err := router.performDecisionEvaluation(
++			config.DefaultVSRAutoModelName,
++			history,
++			&RequestContext{TraceContext: context.Background(), Headers: map[string]string{}},
++		)
++		require.ErrorIs(t, err, ErrAutoRouteRequestInvalid)
++		assert.Empty(t, selected)
++	}
++}
++
++func TestAutoRouteWithoutSelectedRecipeFailsUnavailable(t *testing.T) {
++	router := newEntrypointFlowRouter(t)
++	ctx := &RequestContext{TraceContext: context.Background(), Headers: map[string]string{}}
++	ctx.Routing.SelectPassthrough()
++
++	_, _, _, selected, err := router.performDecisionEvaluation(
++		config.DefaultVSRAutoModelName,
++		signalConversationHistory{currentUserMessage: "route this"},
++		ctx,
++	)
++
++	require.ErrorIs(t, err, ErrAutoRouteUnavailable)
++	assert.Empty(t, selected)
++}
++
++func TestExplicitPhysicalModelWithoutRoutingSemanticsRemainsPassthrough(t *testing.T) {
++	router := newEntrypointFlowRouter(t)
++	_, _, _, selected, err := router.performDecisionEvaluation(
++		"model-a",
++		signalConversationHistory{},
++		&RequestContext{TraceContext: context.Background(), Headers: map[string]string{}},
++	)
++
++	require.NoError(t, err)
++	assert.Empty(t, selected)
++}
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+index 518675db..362bb8ac 100644
+--- a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+@@ -158,8 +158,10 @@ func (r *OpenAIRouter) decisionEvaluationErrorResponse(err error) *ext_proc.Proc
+ 		return r.createErrorResponse(499, "request canceled")
+ 	case errors.Is(err, context.DeadlineExceeded):
+ 		return r.createErrorResponse(504, "model selection timed out")
+-	case errors.Is(err, selection.ErrRouterDCUnavailable):
+-		logging.Errorf("[Request Body] RouterDC selection unavailable: %v", err)
++	case errors.Is(err, ErrAutoRouteRequestInvalid):
++		return r.createErrorResponse(400, err.Error())
++	case errors.Is(err, ErrAutoRouteUnavailable), errors.Is(err, selection.ErrRouterDCUnavailable):
++		logging.Errorf("[Request Body] Auto route unavailable: %v", err)
+ 		return r.createErrorResponse(503, err.Error())
+ 	default:
+ 		logging.Errorf("[Request Body] Authz evaluation failed: %v", err)
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification.go b/src/semantic-router/pkg/extproc/req_filter_classification.go
+index 500b3652..d9a10fce 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification.go
+@@ -1,6 +1,8 @@
+ package extproc
+ 
+ import (
++	"errors"
++	"fmt"
+ 	"strings"
+ 	"time"
+ 
+@@ -12,6 +14,11 @@ import (
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/utils/entropy"
+ )
+ 
++var (
++	ErrAutoRouteRequestInvalid = errors.New("auto route request has no routable semantics")
++	ErrAutoRouteUnavailable    = errors.New("auto route unavailable")
++)
++
+ // performDecisionEvaluation performs decision evaluation using DecisionEngine
+ // Returns (decisionName, confidence, reasoningDecision, selectedModel)
+ // This is the new approach that uses Decision-based routing with AND/OR rule combinations
+@@ -28,6 +35,9 @@ func (r *OpenAIRouter) performDecisionEvaluation(originalModel string, history s
+ 	// Check if there's content to evaluate
+ 	if len(history.nonUserMessages) == 0 && history.currentUserMessage == "" &&
+ 		!hasEnvelopeRoutingFacts(history) {
++		if r.requestModelActsAsAuto(originalModel) {
++			return "", 0.0, entropy.ReasoningDecision{}, "", ErrAutoRouteRequestInvalid
++		}
+ 		return "", 0.0, entropy.ReasoningDecision{}, "", nil
+ 	}
+ 
+@@ -38,6 +48,13 @@ func (r *OpenAIRouter) performDecisionEvaluation(originalModel string, history s
+ 		r.resolveEntrypointForRequest(originalModel, ctx)
+ 	}
+ 	if ctx.Routing.SelectedRecipe() == nil {
++		if r.requestModelActsAsAuto(originalModel) {
++			return "", 0.0, entropy.ReasoningDecision{}, "", fmt.Errorf(
++				"%w: no routing recipe selected for %q",
++				ErrAutoRouteUnavailable,
++				originalModel,
++			)
++		}
+ 		return "", 0.0, entropy.ReasoningDecision{}, "", nil
+ 	}
+ 
+@@ -45,8 +62,10 @@ func (r *OpenAIRouter) performDecisionEvaluation(originalModel string, history s
+ 	// Decisions field only carries the default recipe's.
+ 	if !r.Config.HasRoutingDecisions() {
+ 		if r.requestModelActsAsAuto(originalModel) {
+-			logging.Warnf("No decisions configured, using default model")
+-			return "", 0.0, entropy.ReasoningDecision{}, r.Config.DefaultModel, nil
++			return "", 0.0, entropy.ReasoningDecision{}, "", fmt.Errorf(
++				"%w: no routing decisions configured",
++				ErrAutoRouteUnavailable,
++			)
+ 		}
+ 		return "", 0.0, entropy.ReasoningDecision{}, "", nil
+ 	}
+@@ -54,7 +73,10 @@ func (r *OpenAIRouter) performDecisionEvaluation(originalModel string, history s
+ 	signalInput := r.prepareSignalEvaluationInput(history)
+ 	signalInput.requestFacts.Context = ctx.TraceContext
+ 	ctx.VSRConversationFacts = signalInput.conversationFacts
+-	if signalInput.evaluationText == "" && !hasEnvelopeRoutingFacts(history) {
++	if strings.TrimSpace(signalInput.evaluationText) == "" && !hasEnvelopeRoutingFacts(history) {
++		if r.requestModelActsAsAuto(originalModel) {
++			return "", 0.0, entropy.ReasoningDecision{}, "", ErrAutoRouteRequestInvalid
++		}
+ 		return "", 0.0, entropy.ReasoningDecision{}, "", nil
+ 	}
+ 
+@@ -64,12 +86,15 @@ func (r *OpenAIRouter) performDecisionEvaluation(originalModel string, history s
+ 		return "", 0, entropy.ReasoningDecision{}, "", authzErr
+ 	}
+ 
+-	result, defaultModel := r.runDecisionEngine(originalModel, ctx, signals, candidates)
++	result, err := r.runDecisionEngine(originalModel, ctx, signals, candidates)
++	if err != nil {
++		return "", 0.0, entropy.ReasoningDecision{}, "", err
++	}
+ 	if result == nil {
+-		return "", 0.0, entropy.ReasoningDecision{}, defaultModel, nil
++		return "", 0.0, entropy.ReasoningDecision{}, "", nil
+ 	}
+ 
+-	decisionName, evaluationConfidence, reasoningDecision, selectedModel, err := r.finalizeDecisionEvaluation(
++	decisionName, evaluationConfidence, reasoningDecision, selectedModel, err = r.finalizeDecisionEvaluation(
+ 		result,
+ 		originalModel,
+ 		history.currentUserMessage,
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+index aefa6f64..2eedd759 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+@@ -40,6 +40,13 @@ func (r *OpenAIRouter) evaluateSignalsForDecision(
+ 
+ 	classifier := r.classifierForRequest(ctx)
+ 	if classifier == nil {
++		if r.requestModelActsAsAuto(originalModel) {
++			return nil, fmt.Errorf(
++				"%w: classifier for routing recipe %q is unavailable",
++				ErrAutoRouteUnavailable,
++				ctx.Routing.RecipeName(),
++			)
++		}
+ 		return nil, fmt.Errorf("classifier for routing recipe %q is unavailable", ctx.Routing.RecipeName())
+ 	}
+ 
+@@ -140,7 +147,7 @@ func (r *OpenAIRouter) runDecisionEngine(
+ 	ctx *RequestContext,
+ 	signals *classification.SignalResults,
+ 	candidates []config.Decision,
+-) (*decision.DecisionResult, string) {
++) (*decision.DecisionResult, error) {
+ 	// llm_decision_evaluation_latency_seconds and llm_decision_match_total are
+ 	// emitted by decision.DecisionEngine.EvaluateDecisionsWithSignals; do not
+ 	// emit them here or both metrics will be double-counted.
+@@ -153,7 +160,10 @@ func (r *OpenAIRouter) runDecisionEngine(
+ 		})
+ 		tracing.EndDecisionSpan(decisionSpan, 0.0, []string{}, "")
+ 		ctx.TraceContext = decisionCtx
+-		return nil, r.defaultModelForUnmatchedDecision(originalModel)
++		if r.requestModelActsAsAuto(originalModel) {
++			return nil, fmt.Errorf("%w: routing classifier is unavailable", ErrAutoRouteUnavailable)
++		}
++		return nil, nil
+ 	}
+ 	strategy := classifier.Config.Strategy
+ 
+@@ -163,7 +173,10 @@ func (r *OpenAIRouter) runDecisionEngine(
+ 		if len(candidates) == 0 {
+ 			tracing.EndDecisionSpan(decisionSpan, 0.0, []string{}, string(strategy))
+ 			ctx.TraceContext = decisionCtx
+-			return nil, r.defaultModelForUnmatchedDecision(originalModel)
++			if r.requestModelActsAsAuto(originalModel) {
++				return nil, fmt.Errorf("%w: routing recipe has no decisions", ErrAutoRouteUnavailable)
++			}
++			return nil, nil
+ 		}
+ 		result, err = classifier.EvaluateDecisionWithEngineForDecisions(signals, candidates)
+ 	} else {
+@@ -177,24 +190,23 @@ func (r *OpenAIRouter) runDecisionEngine(
+ 		})
+ 		tracing.EndDecisionSpan(decisionSpan, 0.0, []string{}, string(strategy))
+ 		ctx.TraceContext = decisionCtx
+-		return nil, r.defaultModelForUnmatchedDecision(originalModel)
++		if r.requestModelActsAsAuto(originalModel) {
++			return nil, fmt.Errorf("%w: decision engine failed: %w", ErrAutoRouteUnavailable, err)
++		}
++		return nil, nil
+ 	}
+ 	if result == nil || result.Decision == nil {
+ 		tracing.EndDecisionSpan(decisionSpan, 0.0, []string{}, string(strategy))
+ 		ctx.TraceContext = decisionCtx
+-		return nil, r.defaultModelForUnmatchedDecision(originalModel)
++		if r.requestModelActsAsAuto(originalModel) {
++			return nil, fmt.Errorf("%w: decision engine produced no decision", ErrAutoRouteUnavailable)
++		}
++		return nil, nil
+ 	}
+ 
+ 	tracing.EndDecisionSpan(decisionSpan, result.Confidence, result.MatchedRules, string(strategy))
+ 	ctx.TraceContext = decisionCtx
+-	return result, ""
+-}
+-
+-func (r *OpenAIRouter) defaultModelForUnmatchedDecision(originalModel string) string {
+-	if r.requestModelActsAsAuto(originalModel) {
+-		return r.Config.DefaultModel
+-	}
+-	return ""
++	return result, nil
+ }
+ 
+ func (r *OpenAIRouter) finalizeDecisionEvaluation(
+@@ -271,8 +283,9 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 	evaluationConfidence float64,
+ 	ctx *RequestContext,
+ ) (string, entropy.ReasoningDecision, error) {
++	method := r.getSelectionMethod(result.Decision.Algorithm)
+ 	if len(result.Decision.ModelRefs) == 0 {
+-		if r.getSelectionMethod(result.Decision.Algorithm) == selection.MethodRouterDC {
++		if method == selection.MethodRouterDC {
+ 			return "", entropy.ReasoningDecision{}, fmt.Errorf(
+ 				"%w: decision %q has no candidate models",
+ 				selection.ErrRouterDCUnavailable,
+@@ -292,6 +305,13 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 	if result.Decision.GetFastResponseConfig() != nil {
+ 		selectedModel := firstDecisionModelName(result.Decision.ModelRefs)
+ 		if selectedModel == "" {
++			if method == selection.MethodRouterDC {
++				return "", entropy.ReasoningDecision{}, fmt.Errorf(
++					"%w: fast-response decision %q has no valid candidate models",
++					selection.ErrRouterDCUnavailable,
++					decisionName,
++				)
++			}
+ 			selectedModel = r.Config.DefaultModel
+ 		}
+ 		ctx.VSRSelectedModel = selectedModel
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go b/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
+index 14c91040..3fd58c86 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
+@@ -24,6 +24,8 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/classification"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/decision"
+@@ -222,6 +224,33 @@ func TestRouterDCDecisionWithoutModelRefsDoesNotUseGlobalDefault(t *testing.T) {
+ 	}
+ }
+ 
++func TestRouterDCFastResponseWithoutValidModelDoesNotUseGlobalDefault(t *testing.T) {
++	router := &OpenAIRouter{Config: &config.RouterConfig{
++		BackendModels: config.BackendModels{DefaultModel: "model-default"},
++	}}
++	selected, _, err := router.selectDecisionRuntimeModel(
++		&decision.DecisionResult{Decision: &config.Decision{
++			Name:      "router-dc-fast-empty",
++			Algorithm: &config.AlgorithmConfig{Type: string(selection.MethodRouterDC)},
++			ModelRefs: []config.ModelRef{{Model: " "}},
++			Plugins: []config.DecisionPlugin{{
++				Type: "fast_response",
++				Configuration: config.MustStructuredPayload(map[string]interface{}{
++					"message": "done",
++				}),
++			}},
++		}},
++		"router-dc-fast-empty",
++		"query",
++		"",
++		1,
++		&RequestContext{},
++	)
++
++	assert.Empty(t, selected)
++	require.ErrorIs(t, err, selection.ErrRouterDCUnavailable)
++}
++
+ func (s selectionResultSelector) UpdateFeedback(ctx context.Context, feedback *selection.Feedback) error {
+ 	return nil
+ }
+diff --git a/src/semantic-router/pkg/extproc/req_filter_entrypoint_test.go b/src/semantic-router/pkg/extproc/req_filter_entrypoint_test.go
+index 6d89b6dc..6f2c2ac1 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_entrypoint_test.go
++++ b/src/semantic-router/pkg/extproc/req_filter_entrypoint_test.go
+@@ -5,6 +5,8 @@ import (
+ 	"encoding/json"
+ 	"testing"
+ 
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/classification"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/publicmodels"
+@@ -182,11 +184,12 @@ func TestPerformDecisionEvaluationSelectsRecipeByEntrypoint(t *testing.T) {
+ 	router := newEntrypointFlowRouter(t)
+ 
+ 	cases := []struct {
+-		name         string
+-		model        string
+-		message      string
+-		wantDecision string
+-		wantModel    string
++		name            string
++		model           string
++		message         string
++		wantDecision    string
++		wantModel       string
++		wantUnavailable bool
+ 	}{
+ 		{
+ 			name:         "privacy entrypoint routes through the privacy recipe",
+@@ -197,11 +200,11 @@ func TestPerformDecisionEvaluationSelectsRecipeByEntrypoint(t *testing.T) {
+ 		},
+ 		{
+ 			// The privacy signal does not even run for the default recipe.
+-			name:         "auto model ignores other recipes' decisions",
+-			model:        config.DefaultVSRAutoModelName,
+-			message:      "my ssn is exposed",
+-			wantDecision: "",
+-			wantModel:    "model-a",
++			name:            "auto model ignores other recipes' decisions",
++			model:           config.DefaultVSRAutoModelName,
++			message:         "my ssn is exposed",
++			wantDecision:    "",
++			wantUnavailable: true,
+ 		},
+ 		{
+ 			name:         "auto model matches the default recipe decision",
+@@ -211,11 +214,10 @@ func TestPerformDecisionEvaluationSelectsRecipeByEntrypoint(t *testing.T) {
+ 			wantModel:    "model-a",
+ 		},
+ 		{
+-			name:         "privacy entrypoint falls back to the default model when its recipe matches nothing",
+-			model:        "vllm-sr/privacy",
+-			message:      "this is urgent",
+-			wantDecision: "",
+-			wantModel:    "model-a",
++			name:            "privacy entrypoint fails closed when its recipe matches nothing",
++			model:           "vllm-sr/privacy",
++			message:         "this is urgent",
++			wantUnavailable: true,
+ 		},
+ 		{
+ 			name:         "default recipe alias behaves like the auto model",
+@@ -246,9 +248,13 @@ func TestPerformDecisionEvaluationSelectsRecipeByEntrypoint(t *testing.T) {
+ 				signalConversationHistory{currentUserMessage: testCase.message},
+ 				ctx,
+ 			)
+-			if err != nil {
+-				t.Fatalf("performDecisionEvaluation failed: %v", err)
++			if testCase.wantUnavailable {
++				require.ErrorIs(t, err, ErrAutoRouteUnavailable)
++				assert.Empty(t, decisionName)
++				assert.Empty(t, selectedModel)
++				return
+ 			}
++			require.NoError(t, err)
+ 			if decisionName != testCase.wantDecision {
+ 				t.Fatalf("expected decision %q, got %q", testCase.wantDecision, decisionName)
+ 			}
+@@ -404,11 +410,12 @@ func TestPerformDecisionEvaluationRecipesOnlyConfig(t *testing.T) {
+ 	router := &OpenAIRouter{Config: cfg, Classifier: classifiers.Default(), RecipeClassifiers: classifiers}
+ 
+ 	cases := []struct {
+-		name         string
+-		model        string
+-		message      string
+-		wantDecision string
+-		wantModel    string
++		name            string
++		model           string
++		message         string
++		wantDecision    string
++		wantModel       string
++		wantUnavailable bool
+ 	}{
+ 		{
+ 			name:         "entrypoint routes through its recipe despite empty flat decisions",
+@@ -418,11 +425,10 @@ func TestPerformDecisionEvaluationRecipesOnlyConfig(t *testing.T) {
+ 			wantModel:    "model-b",
+ 		},
+ 		{
+-			name:         "auto model keeps the default profile fallback",
+-			model:        config.DefaultVSRAutoModelName,
+-			message:      "my ssn is exposed",
+-			wantDecision: "",
+-			wantModel:    "model-a",
++			name:            "auto model fails closed without a matching decision",
++			model:           config.DefaultVSRAutoModelName,
++			message:         "my ssn is exposed",
++			wantUnavailable: true,
+ 		},
+ 	}
+ 	for _, testCase := range cases {
+@@ -438,9 +444,13 @@ func TestPerformDecisionEvaluationRecipesOnlyConfig(t *testing.T) {
+ 				signalConversationHistory{currentUserMessage: testCase.message},
+ 				ctx,
+ 			)
+-			if err != nil {
+-				t.Fatalf("performDecisionEvaluation failed: %v", err)
++			if testCase.wantUnavailable {
++				require.ErrorIs(t, err, ErrAutoRouteUnavailable)
++				assert.Empty(t, decisionName)
++				assert.Empty(t, selectedModel)
++				return
+ 			}
++			require.NoError(t, err)
+ 			if decisionName != testCase.wantDecision {
+ 				t.Fatalf("expected decision %q, got %q", testCase.wantDecision, decisionName)
+ 			}
+@@ -526,15 +536,9 @@ func TestDecisionlessRecipeStaysIsolatedFromDefaultDecisions(t *testing.T) {
+ 		signalConversationHistory{currentUserMessage: "this is urgent"},
+ 		flowCtx,
+ 	)
+-	if err != nil {
+-		t.Fatalf("performDecisionEvaluation failed: %v", err)
+-	}
+-	if decisionName != "" {
+-		t.Fatalf("a decision-less recipe must not select the default profile's decision, got %q", decisionName)
+-	}
+-	if selectedModel != "model-a" {
+-		t.Fatalf("expected the default-model fallback, got %q", selectedModel)
+-	}
++	require.ErrorIs(t, err, ErrAutoRouteUnavailable)
++	assert.Empty(t, decisionName)
++	assert.Empty(t, selectedModel)
+ }
+ 
+ func TestSemanticCacheScopeStaysRouteLocalForRecipesOnlyConfig(t *testing.T) {
+diff --git a/src/semantic-router/pkg/extproc/router_dc_fail_closed_test.go b/src/semantic-router/pkg/extproc/router_dc_fail_closed_test.go
+index e4f37170..92a53e28 100644
+--- a/src/semantic-router/pkg/extproc/router_dc_fail_closed_test.go
++++ b/src/semantic-router/pkg/extproc/router_dc_fail_closed_test.go
+@@ -25,6 +25,16 @@ func TestDecisionEvaluationErrorResponseMapsRouterDCFailures(t *testing.T) {
+ 			err:  fmt.Errorf("select: %w", selection.ErrRouterDCUnavailable),
+ 			want: typev3.StatusCode_ServiceUnavailable,
+ 		},
++		{
++			name: "auto route unavailable",
++			err:  fmt.Errorf("route: %w", ErrAutoRouteUnavailable),
++			want: typev3.StatusCode_ServiceUnavailable,
++		},
++		{
++			name: "request has no routing semantics",
++			err:  fmt.Errorf("route: %w", ErrAutoRouteRequestInvalid),
++			want: typev3.StatusCode_BadRequest,
++		},
+ 		{
+ 			name: "deadline exceeded",
+ 			err:  fmt.Errorf("select: %w", context.DeadlineExceeded),
+

@@ -8,31 +8,71 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 )
 
-func normalizeChatImageURLToString(v any) any {
-	switch vv := v.(type) {
-	case string:
-		return vv
-	case map[string]any:
-		if url := kitutil.Interface2String(vv["url"]); url != "" {
-			return url
-		}
-		return v
-	case dto.MessageImageUrl:
-		if vv.Url != "" {
-			return vv.Url
-		}
-		return v
-	case *dto.MessageImageUrl:
-		if vv != nil && vv.Url != "" {
-			return vv.Url
-		}
-		return v
-	default:
-		return v
+func chatContentPartsForResponses(content any) ([]dto.MediaContent, error) {
+	raw, err := kitutil.Marshal(content)
+	if err != nil {
+		return nil, fmt.Errorf("marshal chat content: %w", err)
 	}
+	if kitutil.GetJsonType(raw) != "array" {
+		return nil, fmt.Errorf("chat multimodal content must be an array")
+	}
+
+	var parts []dto.MediaContent
+	if err := kitutil.Unmarshal(raw, &parts); err != nil {
+		return nil, fmt.Errorf("decode chat content parts: %w", err)
+	}
+	for _, part := range parts {
+		switch part.Type {
+		case dto.ContentTypeText, dto.ContentTypeImageURL, dto.ContentTypeInputAudio, dto.ContentTypeFile, dto.ContentTypeVideoUrl:
+			continue
+		default:
+			return nil, fmt.Errorf("unsupported chat content type %q", part.Type)
+		}
+	}
+	return parts, nil
+}
+
+func chatImagePartToResponses(part dto.MediaContent) (map[string]any, error) {
+	imagePart := map[string]any{"type": "input_image"}
+	switch imageURL := part.ImageUrl.(type) {
+	case string:
+		if imageURL == "" {
+			return nil, errors.New("chat image_url is empty")
+		}
+		imagePart["image_url"] = imageURL
+	case dto.MessageImageUrl:
+		if imageURL.Url == "" {
+			return nil, errors.New("chat image_url is empty")
+		}
+		imagePart["image_url"] = imageURL.Url
+		if imageURL.Detail != "" {
+			imagePart["detail"] = imageURL.Detail
+		}
+	case *dto.MessageImageUrl:
+		if imageURL == nil || imageURL.Url == "" {
+			return nil, errors.New("chat image_url is empty")
+		}
+		imagePart["image_url"] = imageURL.Url
+		if imageURL.Detail != "" {
+			imagePart["detail"] = imageURL.Detail
+		}
+	case map[string]any:
+		url := strings.TrimSpace(kitutil.Interface2String(imageURL["url"]))
+		if url == "" {
+			return nil, errors.New("chat image_url is missing url")
+		}
+		imagePart["image_url"] = url
+		if detail := strings.TrimSpace(kitutil.Interface2String(imageURL["detail"])); detail != "" {
+			imagePart["detail"] = detail
+		}
+	default:
+		return nil, fmt.Errorf("unsupported chat image_url payload %T", part.ImageUrl)
+	}
+	return imagePart, nil
 }
 
 func convertChatResponseFormatToResponsesText(reqFormat *dto.ResponseFormat) json.RawMessage {
@@ -81,7 +121,7 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 		return nil, errors.New("model is required")
 	}
 	if lo.FromPtrOr(req.N, 1) > 1 {
-		return nil, fmt.Errorf("n>1 is not supported in responses compatibility mode")
+		return nil, &types.RouteIneligibleError{Reason: "n>1 is not supported in responses compatibility mode"}
 	}
 
 	var instructionsParts []string
@@ -136,14 +176,22 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 				}
 				continue
 			}
-			parts := msg.ParseContent()
+			parts, err := chatContentPartsForResponses(msg.Content)
+			if err != nil {
+				return nil, err
+			}
 			var sb strings.Builder
 			for _, part := range parts {
-				if part.Type == dto.ContentTypeText && strings.TrimSpace(part.Text) != "" {
-					if sb.Len() > 0 {
-						sb.WriteString("\n")
+				switch part.Type {
+				case dto.ContentTypeText:
+					if strings.TrimSpace(part.Text) != "" {
+						if sb.Len() > 0 {
+							sb.WriteString("\n")
+						}
+						sb.WriteString(part.Text)
 					}
-					sb.WriteString(part.Text)
+				default:
+					return nil, fmt.Errorf("unsupported %s content type %q in instructions", role, part.Type)
 				}
 			}
 			if s := strings.TrimSpace(sb.String()); s != "" {
@@ -210,7 +258,10 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 			continue
 		}
 
-		parts := msg.ParseContent()
+		parts, err := chatContentPartsForResponses(msg.Content)
+		if err != nil {
+			return nil, err
+		}
 		contentParts := make([]map[string]any, 0, len(parts))
 		for _, part := range parts {
 			switch part.Type {
@@ -224,29 +275,37 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 					"text": part.Text,
 				})
 			case dto.ContentTypeImageURL:
-				contentParts = append(contentParts, map[string]any{
-					"type":      "input_image",
-					"image_url": normalizeChatImageURLToString(part.ImageUrl),
-				})
+				imagePart, err := chatImagePartToResponses(part)
+				if err != nil {
+					return nil, err
+				}
+				contentParts = append(contentParts, imagePart)
 			case dto.ContentTypeInputAudio:
+				if part.InputAudio == nil {
+					return nil, errors.New("chat input_audio payload is missing")
+				}
 				contentParts = append(contentParts, map[string]any{
 					"type":        "input_audio",
 					"input_audio": part.InputAudio,
 				})
 			case dto.ContentTypeFile:
+				if part.File == nil {
+					return nil, errors.New("chat file payload is missing")
+				}
 				contentParts = append(contentParts, map[string]any{
 					"type": "input_file",
 					"file": part.File,
 				})
 			case dto.ContentTypeVideoUrl:
+				if part.VideoUrl == nil {
+					return nil, errors.New("chat video_url payload is missing")
+				}
 				contentParts = append(contentParts, map[string]any{
 					"type":      "input_video",
 					"video_url": part.VideoUrl,
 				})
 			default:
-				contentParts = append(contentParts, map[string]any{
-					"type": part.Type,
-				})
+				return nil, fmt.Errorf("unsupported chat content type %q", part.Type)
 			}
 		}
 		item["content"] = contentParts
@@ -381,26 +440,30 @@ func ChatCompletionsRequestToResponsesRequest(req *dto.GeneralOpenAIRequest) (*d
 	}
 
 	out := &dto.OpenAIResponsesRequest{
-		Model:             req.Model,
-		Input:             inputRaw,
-		Instructions:      instructionsRaw,
-		Stream:            req.Stream,
-		Temperature:       req.Temperature,
-		Text:              textRaw,
-		ToolChoice:        toolChoiceRaw,
-		Tools:             toolsRaw,
-		TopP:              topP,
-		FrequencyPenalty:  frequencyPenaltyRaw,
-		PresencePenalty:   presencePenaltyRaw,
-		User:              req.User,
-		ParallelToolCalls: parallelToolCallsRaw,
-		Store:             req.Store,
-		Metadata:          req.Metadata,
-		EnableThinking:    req.EnableThinking,
-		ThinkingBudget:    req.ThinkingBudget,
+		Model:                req.Model,
+		Input:                inputRaw,
+		Instructions:         instructionsRaw,
+		Stream:               req.Stream,
+		Temperature:          req.Temperature,
+		Text:                 textRaw,
+		ToolChoice:           toolChoiceRaw,
+		Tools:                toolsRaw,
+		TopP:                 topP,
+		FrequencyPenalty:     frequencyPenaltyRaw,
+		PresencePenalty:      presencePenaltyRaw,
+		User:                 req.User,
+		ParallelToolCalls:    parallelToolCallsRaw,
+		Store:                req.Store,
+		PromptCacheRetention: req.PromptCacheRetention,
+		Metadata:             req.Metadata,
+		EnableThinking:       req.EnableThinking,
+		ThinkingBudget:       req.ThinkingBudget,
 	}
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		out.MaxOutputTokens = lo.ToPtr(maxOutputTokens)
+	}
+	if req.PromptCacheKey != "" {
+		out.PromptCacheKey, _ = kitutil.Marshal(req.PromptCacheKey)
 	}
 
 	if req.ReasoningEffort != "" {

@@ -31,9 +31,36 @@ type BillingSession struct {
 	extraReserved    int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool // 是否命中信任额度旁路
 	fundingSettled   bool // funding.Settle 已成功，资金来源已提交
+	tokenSettled     bool // token 差额已成功提交，避免 durable 标记失败重试时重复调整
 	settled          bool // Settle 全部完成（资金 + 令牌）
 	refunded         bool // Refund 已调用
 	mu               sync.Mutex
+}
+
+// MarkDispatched persists the point after which automatic crash recovery must
+// fail closed. Wallet sessions have no durable reservation ledger yet, so they
+// cannot claim automatic recovery; subscription sessions do.
+func (s *BillingSession) MarkDispatched() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	durable, ok := s.funding.(durableFundingSource)
+	if !ok {
+		return nil
+	}
+	return durable.MarkDispatched()
+}
+
+// MarkFailed records a failure observed by the live request handler. A process
+// crash cannot execute this transition, so dispatched records left behind by a
+// crash remain unknown and are never timeout-refunded.
+func (s *BillingSession) MarkFailed() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	durable, ok := s.funding.(durableFundingSource)
+	if !ok {
+		return nil
+	}
+	return durable.MarkFailed()
 }
 
 // Settle 根据实际消耗额度进行结算。
@@ -47,6 +74,11 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	}
 	delta := actualQuota - s.preConsumedQuota
 	if delta == 0 {
+		if durable, ok := s.funding.(durableFundingSource); ok {
+			if err := durable.MarkSettled(); err != nil {
+				return err
+			}
+		}
 		s.settled = true
 		return nil
 	}
@@ -57,26 +89,33 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 		s.fundingSettled = true
 	}
-	// 2) 调整令牌额度
-	var tokenErr error
-	if !s.relayInfo.IsPlayground {
-		if delta > 0 {
-			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
-		} else {
-			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+	// 2) 调整令牌额度。成功后单独记忆，durable 状态写失败重试时不得重复调整。
+	if !s.tokenSettled {
+		if !s.relayInfo.IsPlayground {
+			var tokenErr error
+			if delta > 0 {
+				tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
+			} else {
+				tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+			}
+			if tokenErr != nil {
+				common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
+					s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
+				return tokenErr
+			}
 		}
-		if tokenErr != nil {
-			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-			common.SysLog(fmt.Sprintf("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
+		s.tokenSettled = true
+		if s.funding.Source() == BillingSourceSubscription {
+			s.relayInfo.SubscriptionPostDelta += int64(delta)
 		}
 	}
-	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
-	if s.funding.Source() == BillingSourceSubscription {
-		s.relayInfo.SubscriptionPostDelta += int64(delta)
+	if durable, ok := s.funding.(durableFundingSource); ok {
+		if err := durable.MarkSettled(); err != nil {
+			return err
+		}
 	}
 	s.settled = true
-	return tokenErr
+	return nil
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
@@ -85,6 +124,17 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	if s.settled || s.refunded || !s.needsRefundLocked() {
 		s.mu.Unlock()
 		return
+	}
+	// Refund is reached only after the live request has a known terminal
+	// failure. Persist that fact before starting the asynchronous refund so a
+	// crash in between can be recovered safely. A process that dies without
+	// reaching this point leaves the record dispatched and fail-closed.
+	if durable, ok := s.funding.(durableFundingSource); ok {
+		if err := durable.MarkFailed(); err != nil {
+			s.mu.Unlock()
+			common.SysLog("error marking billing request failed before refund: " + err.Error())
+			return
+		}
 	}
 	s.refunded = true
 	s.mu.Unlock()
@@ -108,6 +158,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog("error refunding billing source: " + err.Error())
+			return
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
@@ -295,8 +346,12 @@ func (s *BillingSession) reserveToken(delta int) error {
 
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
+	return shouldTrustBilling(c, s.relayInfo, s.funding.Source())
+}
+
+func shouldTrustBilling(c *gin.Context, relayInfo *relaycommon.RelayInfo, fundingSource string) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume {
+	if relayInfo.ForcePreConsume {
 		return false
 	}
 
@@ -306,7 +361,7 @@ func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	}
 
 	// 检查令牌是否充足
-	tokenTrusted := s.relayInfo.TokenUnlimited
+	tokenTrusted := relayInfo.TokenUnlimited
 	if !tokenTrusted {
 		tokenQuota := c.GetInt("token_quota")
 		tokenTrusted = tokenQuota > trustQuota
@@ -315,9 +370,9 @@ func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 		return false
 	}
 
-	switch s.funding.Source() {
+	switch fundingSource {
 	case BillingSourceWallet:
-		return s.relayInfo.UserQuota > trustQuota
+		return relayInfo.UserQuota > trustQuota
 	case BillingSourceSubscription:
 		// 订阅不能启用信任旁路。原因：
 		// 1. PreConsumeUserSubscription 要求 amount>0 来创建预扣记录并锁定订阅
@@ -403,6 +458,13 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				userId:    relayInfo.UserId,
 				modelName: relayInfo.OriginModelName,
 				amount:    subConsume,
+				tokenId:   relayInfo.TokenId,
+				tokenConsumed: func() int {
+					if relayInfo.IsPlayground {
+						return 0
+					}
+					return int(subConsume)
+				}(),
 			},
 		}
 		// 必须传 subConsume 而非 preConsumedQuota，保证 SubscriptionFunding.amount、

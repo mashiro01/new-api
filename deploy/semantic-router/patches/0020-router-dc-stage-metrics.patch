@@ -1,0 +1,322 @@
+diff --git a/src/semantic-router/pkg/selection/metrics.go b/src/semantic-router/pkg/selection/metrics.go
+index 73112a3..4dd8fa2 100644
+--- a/src/semantic-router/pkg/selection/metrics.go
++++ b/src/semantic-router/pkg/selection/metrics.go
+@@ -104,14 +104,20 @@ var (
+ 
+ 	// RouterDCSemanticChunkCacheTotal tracks bounded semantic chunk cache outcomes.
+ 	// Labels: result (hit/miss/shared)
+-	RouterDCSemanticChunkCacheTotal *prometheus.CounterVec
++	RouterDCSemanticChunkCacheTotal      *prometheus.CounterVec
++	RouterDCSemanticChunkCacheBytesTotal *prometheus.CounterVec
+ 
+ 	// RouterDCSemanticChunkEmbeddingDuration tracks actual embedding work on cache misses.
+-	RouterDCSemanticChunkEmbeddingDuration prometheus.Histogram
++	RouterDCSemanticChunkEmbeddingDuration   prometheus.Histogram
++	RouterDCSemanticChunkEmbeddingInputBytes prometheus.Counter
++	RouterDCSemanticChunkEmbeddingInputItems prometheus.Counter
+ 
+ 	// RouterDCSemanticChunkSingleflightWaitDuration tracks time spent waiting on shared work.
+ 	RouterDCSemanticChunkSingleflightWaitDuration prometheus.Histogram
+ 
++	// RouterDCStageDuration attributes RouterDC latency to bounded pipeline stages.
++	RouterDCStageDuration *prometheus.HistogramVec
++
+ 	// --- RL-Driven-specific metrics (arXiv:2506.09033, arXiv:2511.08590) ---
+ 
+ 	// RLDrivenBetaAlpha tracks the Alpha parameter of Beta distribution per model
+@@ -333,18 +339,41 @@ func registerAlgorithmMetrics() {
+ 		},
+ 		[]string{"result"},
+ 	)
++	RouterDCSemanticChunkCacheBytesTotal = promauto.NewCounterVec(
++		prometheus.CounterOpts{
++			Name: "llm_model_routerdc_semantic_chunk_cache_bytes_total",
++			Help: "RouterDC semantic chunk bytes by cache outcome",
++		},
++		[]string{"result"},
++	)
+ 
+ 	RouterDCSemanticChunkEmbeddingDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+ 		Name:    "llm_model_routerdc_semantic_chunk_embedding_duration_seconds",
+ 		Help:    "Duration of actual RouterDC semantic chunk embedding work",
+ 		Buckets: []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
+ 	})
++	RouterDCSemanticChunkEmbeddingInputBytes = promauto.NewCounter(prometheus.CounterOpts{
++		Name: "llm_model_routerdc_semantic_chunk_embedding_input_bytes_total",
++		Help: "Bytes sent to the RouterDC embedding provider after cache lookup",
++	})
++	RouterDCSemanticChunkEmbeddingInputItems = promauto.NewCounter(prometheus.CounterOpts{
++		Name: "llm_model_routerdc_semantic_chunk_embedding_input_items_total",
++		Help: "Semantic chunks sent to the RouterDC embedding provider after cache lookup",
++	})
+ 
+ 	RouterDCSemanticChunkSingleflightWaitDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+ 		Name:    "llm_model_routerdc_semantic_chunk_singleflight_wait_duration_seconds",
+ 		Help:    "Duration RouterDC semantic chunk requests wait for shared embedding work",
+ 		Buckets: []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
+ 	})
++	RouterDCStageDuration = promauto.NewHistogramVec(
++		prometheus.HistogramOpts{
++			Name:    "llm_model_routerdc_stage_duration_seconds",
++			Help:    "RouterDC latency attributed to bounded pipeline stages",
++			Buckets: []float64{0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 180},
++		},
++		[]string{"stage"},
++	)
+ 
+ 	// RL-Driven-specific metrics
+ 	RLDrivenBetaAlpha = promauto.NewGaugeVec(
+@@ -446,8 +475,12 @@ func preInitializeMetrics() {
+ 	// Initialize RouterDC metrics
+ 	RouterDCSimilarity.WithLabelValues("_init")
+ 	RouterDCAffinity.WithLabelValues("_init").Set(0)
+-	for _, result := range []string{"hit", "miss", "shared"} {
++	for _, result := range []string{"hit", "miss", "shared", "l2_hit", "l2_shared", "l2_error", "l2_write_error", "l2_coordination_error"} {
+ 		RouterDCSemanticChunkCacheTotal.WithLabelValues(result)
++		RouterDCSemanticChunkCacheBytesTotal.WithLabelValues(result)
++	}
++	for _, stage := range []string{"semantic_view_build", "cache_lookup", "coordination_wait", "embedding_provider", "pool_normalize", "candidate_score", "route_total"} {
++		RouterDCStageDuration.WithLabelValues(stage)
+ 	}
+ 
+ 	// Initialize RL-Driven metrics
+@@ -724,6 +757,13 @@ func RecordRouterDCSemanticChunkCache(result string) {
+ 	RouterDCSemanticChunkCacheTotal.WithLabelValues(result).Inc()
+ }
+ 
++func RecordRouterDCSemanticChunkCacheBytes(result string, bytes int) {
++	if !metricsEnabled || bytes <= 0 {
++		return
++	}
++	RouterDCSemanticChunkCacheBytesTotal.WithLabelValues(result).Add(float64(bytes))
++}
++
+ func RecordRouterDCSemanticChunkEmbeddingDuration(duration time.Duration) {
+ 	if !metricsEnabled {
+ 		return
+@@ -731,6 +771,21 @@ func RecordRouterDCSemanticChunkEmbeddingDuration(duration time.Duration) {
+ 	RouterDCSemanticChunkEmbeddingDuration.Observe(duration.Seconds())
+ }
+ 
++func RecordRouterDCSemanticChunkEmbeddingInput(items, bytes int) {
++	if !metricsEnabled {
++		return
++	}
++	RouterDCSemanticChunkEmbeddingInputItems.Add(float64(items))
++	RouterDCSemanticChunkEmbeddingInputBytes.Add(float64(bytes))
++}
++
++func RecordRouterDCStageDuration(stage string, duration time.Duration) {
++	if !metricsEnabled {
++		return
++	}
++	RouterDCStageDuration.WithLabelValues(stage).Observe(duration.Seconds())
++}
++
+ func RecordRouterDCSemanticChunkSingleflightWait(duration time.Duration) {
+ 	if !metricsEnabled {
+ 		return
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 0203f94..5de48af 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -318,6 +318,10 @@ func (r *RouterDCSelector) ValidateConfig(modelConfig map[string]config.ModelPar
+ 
+ // Select chooses the best model using dual-contrastive matching
+ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext) (*SelectionResult, error) {
++	routeStarted := time.Now()
++	defer func() {
++		RecordRouterDCStageDuration("route_total", time.Since(routeStarted))
++	}()
+ 	if err := ValidateSelectionContext(selCtx); err != nil {
+ 		return nil, err
+ 	}
+@@ -348,6 +352,10 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 	allScores := make(map[string]float64)
+ 	var bestModel *config.ModelRef
+ 	var bestScore float64
++	scoreStarted := time.Now()
++	defer func() {
++		RecordRouterDCStageDuration("candidate_score", time.Since(scoreStarted))
++	}()
+ 
+ 	r.embeddingMu.RLock()
+ 	defer r.embeddingMu.RUnlock()
+@@ -426,6 +434,7 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ // turns. The canonical history already contains the current request, so the
+ // context remains visible even when the current turn receives the larger share.
+ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, history []string, query string) ([]float32, error) {
++	viewStarted := time.Now()
+ 	var text strings.Builder
+ 	for _, message := range history {
+ 		message = strings.TrimSpace(message)
+@@ -452,10 +461,15 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ 	chunks := make([]string, 0, len(contextChunks)+len(currentChunks))
+ 	chunks = append(chunks, contextChunks...)
+ 	chunks = append(chunks, currentChunks...)
++	RecordRouterDCStageDuration("semantic_view_build", time.Since(viewStarted))
+ 	embeddings, err := r.embedSemanticChunks(ctx, chunks)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	poolStarted := time.Now()
++	defer func() {
++		RecordRouterDCStageDuration("pool_normalize", time.Since(poolStarted))
++	}()
+ 	contextEmbedding, err := poolSemanticChunkEmbeddings(ctx, contextChunks, embeddings[:len(contextChunks)])
+ 	if err != nil {
+ 		return nil, err
+@@ -491,7 +505,9 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ // view. No content is truncated, including a current turn larger than one model
+ // embedding window.
+ func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) ([]float32, error) {
++	viewStarted := time.Now()
+ 	chunks := splitSemanticRoutingText(text, routerDCSemanticChunkBytes)
++	RecordRouterDCStageDuration("semantic_view_build", time.Since(viewStarted))
+ 	if len(chunks) == 0 {
+ 		return r.embeddingProvider.Embed(ctx, text)
+ 	}
+@@ -500,7 +516,12 @@ func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) (
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return poolSemanticChunkEmbeddings(ctx, chunks, embeddings)
++	poolStarted := time.Now()
++	defer func() {
++		RecordRouterDCStageDuration("pool_normalize", time.Since(poolStarted))
++	}()
++	pooled, err := poolSemanticChunkEmbeddings(ctx, chunks, embeddings)
++	return pooled, err
+ }
+ 
+ func poolSemanticChunkEmbeddings(ctx context.Context, chunks []string, embeddings [][]float32) ([]float32, error) {
+@@ -566,6 +587,7 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 		return [][]float32{}, nil
+ 	}
+ 
++	cacheLookupStarted := time.Now()
+ 	results := make([][]float32, len(chunks))
+ 	digests := make([][sha256.Size]byte, len(chunks))
+ 	l2Digests := make([][sha256.Size]byte, 0, len(chunks))
+@@ -581,6 +603,7 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 		r.semanticChunkMu.RUnlock()
+ 		if ok {
+ 			RecordRouterDCSemanticChunkCache("hit")
++			RecordRouterDCSemanticChunkCacheBytes("hit", len(chunk))
+ 			results[i] = cached
+ 			continue
+ 		}
+@@ -610,10 +633,12 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 				}
+ 				r.rememberSemanticChunk(digest, embedding)
+ 				RecordRouterDCSemanticChunkCache("l2_hit")
++				RecordRouterDCSemanticChunkCacheBytes("l2_hit", len(chunks[i]))
+ 				results[i] = embedding
+ 			}
+ 		}
+ 	}
++	RecordRouterDCStageDuration("cache_lookup", time.Since(cacheLookupStarted))
+ 
+ 	refs := make([]routerDCEmbeddingRef, 0, len(chunks))
+ 	newFlights := make([]*routerDCEmbeddingFlight, 0, len(chunks))
+@@ -634,6 +659,7 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 		if ok {
+ 			r.semanticChunkFlightMu.Unlock()
+ 			RecordRouterDCSemanticChunkCache("hit")
++			RecordRouterDCSemanticChunkCacheBytes("hit", len(chunk))
+ 			results[i] = cached
+ 			continue
+ 		}
+@@ -653,6 +679,7 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 			r.semanticChunkFlights[digest] = flight
+ 			newFlights = append(newFlights, flight)
+ 			RecordRouterDCSemanticChunkCache("miss")
++			RecordRouterDCSemanticChunkCacheBytes("miss", len(chunk))
+ 		}
+ 		r.semanticChunkFlightMu.Unlock()
+ 		refs = append(refs, routerDCEmbeddingRef{flight: flight, shared: shared, waitStarted: time.Now()})
+@@ -676,6 +703,7 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 		}
+ 		if ref.shared {
+ 			RecordRouterDCSemanticChunkCache("shared")
++			RecordRouterDCSemanticChunkCacheBytes("shared", len(ref.flight.text))
+ 			RecordRouterDCSemanticChunkSingleflightWait(time.Since(ref.waitStarted))
+ 		}
+ 		if ref.flight.err != nil {
+@@ -738,7 +766,9 @@ func (r *RouterDCSelector) runSemanticChunkBatch(batch *routerDCEmbeddingBatch)
+ 
+ 	var releaseLease func(context.Context) error
+ 	if coordinator, ok := r.semanticChunkL2.(semanticEmbeddingBatchCoordinator); ok {
++		coordinationStarted := time.Now()
+ 		cached, release, err := coordinator.WaitOrAcquire(batch.ctx, digests)
++		RecordRouterDCStageDuration("coordination_wait", time.Since(coordinationStarted))
+ 		if err != nil {
+ 			if batch.ctx.Err() != nil {
+ 				r.completeSemanticChunkBatch(batch, nil, batch.ctx.Err(), 0, false)
+@@ -753,6 +783,7 @@ func (r *RouterDCSelector) runSemanticChunkBatch(batch *routerDCEmbeddingBatch)
+ 			for i, digest := range digests {
+ 				embeddings[i] = cached[digest]
+ 				RecordRouterDCSemanticChunkCache("l2_shared")
++				RecordRouterDCSemanticChunkCacheBytes("l2_shared", len(texts[i]))
+ 			}
+ 			r.completeSemanticChunkBatch(batch, embeddings, nil, 0, false)
+ 			return nil
+@@ -773,9 +804,15 @@ func (r *RouterDCSelector) runSemanticChunkBatch(batch *routerDCEmbeddingBatch)
+ 		}()
+ 	}
+ 
++	inputBytes := 0
++	for _, text := range texts {
++		inputBytes += len(text)
++	}
++	RecordRouterDCSemanticChunkEmbeddingInput(len(texts), inputBytes)
+ 	embeddingStarted := time.Now()
+ 	embeddings, err := r.embeddingProvider.EmbedBatch(batch.ctx, texts)
+ 	duration := time.Since(embeddingStarted)
++	RecordRouterDCStageDuration("embedding_provider", duration)
+ 	if err == nil && len(embeddings) != len(batch.flights) {
+ 		err = fmt.Errorf("embedding provider returned %d embeddings for %d semantic chunks", len(embeddings), len(batch.flights))
+ 	}
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index 498b88b..0575e36 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -99,6 +99,14 @@ func histogramSampleCount(t *testing.T, metric prometheus.Metric) uint64 {
+ 	return value.GetHistogram().GetSampleCount()
+ }
+ 
++func histogramVecSampleCount(t *testing.T, metric *prometheus.HistogramVec, labels ...string) uint64 {
++	t.Helper()
++	observer := metric.WithLabelValues(labels...)
++	prometheusMetric, ok := observer.(prometheus.Metric)
++	require.True(t, ok)
++	return histogramSampleCount(t, prometheusMetric)
++}
++
+ func setRouterDCTestEmbeddingProvider(
+ 	t *testing.T,
+ 	selector *RouterDCSelector,
+@@ -306,6 +314,10 @@ func TestRouterDCRecordsSemanticChunkCacheHitAndEmbeddingDuration(t *testing.T)
+ 	hitBefore := testutil.ToFloat64(RouterDCSemanticChunkCacheTotal.WithLabelValues("hit"))
+ 	missBefore := testutil.ToFloat64(RouterDCSemanticChunkCacheTotal.WithLabelValues("miss"))
+ 	embeddingsBefore := histogramSampleCount(t, RouterDCSemanticChunkEmbeddingDuration)
++	providerStagesBefore := histogramVecSampleCount(t, RouterDCStageDuration, "embedding_provider")
++	cacheBytesBefore := testutil.ToFloat64(RouterDCSemanticChunkCacheBytesTotal.WithLabelValues("hit"))
++	inputItemsBefore := testutil.ToFloat64(RouterDCSemanticChunkEmbeddingInputItems)
++	inputBytesBefore := testutil.ToFloat64(RouterDCSemanticChunkEmbeddingInputBytes)
+ 	selector := NewRouterDCSelector(nil)
+ 	setRouterDCTestEmbeddingProvider(t, selector, func(context.Context, string) ([]float32, error) {
+ 		return []float32{1, 0}, nil
+@@ -320,6 +332,10 @@ func TestRouterDCRecordsSemanticChunkCacheHitAndEmbeddingDuration(t *testing.T)
+ 	assert.Equal(t, missBefore+1, testutil.ToFloat64(RouterDCSemanticChunkCacheTotal.WithLabelValues("miss")))
+ 	assert.Equal(t, hitBefore+1, testutil.ToFloat64(RouterDCSemanticChunkCacheTotal.WithLabelValues("hit")))
+ 	assert.Equal(t, embeddingsBefore+1, histogramSampleCount(t, RouterDCSemanticChunkEmbeddingDuration))
++	assert.Equal(t, providerStagesBefore+1, histogramVecSampleCount(t, RouterDCStageDuration, "embedding_provider"))
++	assert.Equal(t, cacheBytesBefore+float64(len("cache metric chunk")), testutil.ToFloat64(RouterDCSemanticChunkCacheBytesTotal.WithLabelValues("hit")))
++	assert.Equal(t, inputItemsBefore+1, testutil.ToFloat64(RouterDCSemanticChunkEmbeddingInputItems))
++	assert.Equal(t, inputBytesBefore+float64(len("cache metric chunk")), testutil.ToFloat64(RouterDCSemanticChunkEmbeddingInputBytes))
+ }
+ 
+ func TestRouterDCL2HitAvoidsEmbeddingAndPromotesToL1(t *testing.T) {
+

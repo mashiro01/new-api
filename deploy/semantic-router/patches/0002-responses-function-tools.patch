@@ -1,0 +1,233 @@
+diff --git a/src/semantic-router/pkg/extproc/req_filter_response_api.go b/src/semantic-router/pkg/extproc/req_filter_response_api.go
+index b454f3c..86d1eb3 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_response_api.go
++++ b/src/semantic-router/pkg/extproc/req_filter_response_api.go
+@@ -189,6 +189,11 @@ func (f *ResponseAPIFilter) TranslateResponse(ctx context.Context, respCtx *Resp
+ 	if !ok {
+ 		return body, nil
+ 	}
++	translatedBody, err := responseapi.MergeUsageExtensions(translatedBody, body)
++	if err != nil {
++		logging.Warnf("Response API: Failed to preserve usage extensions: %v", err)
++		return body, nil
++	}
+ 
+ 	return translatedBody, nil
+ }
+diff --git a/src/semantic-router/pkg/responseapi/translator.go b/src/semantic-router/pkg/responseapi/translator.go
+index 5c403fc..3af13ee 100644
+--- a/src/semantic-router/pkg/responseapi/translator.go
++++ b/src/semantic-router/pkg/responseapi/translator.go
+@@ -19,6 +19,43 @@ func NewTranslator() *Translator {
+ 	return &Translator{}
+ }
+ 
++// MergeUsageExtensions preserves provider usage fields that are not part of
++// the standard Responses API counters, such as cache and billing details.
++func MergeUsageExtensions(translatedBody, completionBody []byte) ([]byte, error) {
++	var completionEnvelope struct {
++		Usage map[string]json.RawMessage `json:"usage"`
++	}
++	if err := json.Unmarshal(completionBody, &completionEnvelope); err != nil {
++		return nil, err
++	}
++	if len(completionEnvelope.Usage) == 0 {
++		return translatedBody, nil
++	}
++
++	var translatedEnvelope map[string]json.RawMessage
++	if err := json.Unmarshal(translatedBody, &translatedEnvelope); err != nil {
++		return nil, err
++	}
++	translatedUsage := make(map[string]json.RawMessage)
++	if rawUsage := translatedEnvelope["usage"]; len(rawUsage) > 0 {
++		if err := json.Unmarshal(rawUsage, &translatedUsage); err != nil {
++			return nil, err
++		}
++	}
++	for name, value := range completionEnvelope.Usage {
++		if name == "input_tokens" || name == "output_tokens" || name == "total_tokens" {
++			continue
++		}
++		translatedUsage[name] = value
++	}
++	rawUsage, err := json.Marshal(translatedUsage)
++	if err != nil {
++		return nil, err
++	}
++	translatedEnvelope["usage"] = rawUsage
++	return json.Marshal(translatedEnvelope)
++}
++
+ // resolveInstructions returns the effective system instructions, falling back to
+ // the most recent non-empty instructions in the conversation history.
+ func resolveInstructions(req *ResponseAPIRequest, history []*StoredResponse) string {
+@@ -109,6 +146,9 @@ func (t *Translator) TranslateToCompletionRequest(
+ 	if req.ToolChoice != nil {
+ 		completionReq.ToolChoice = convertToolChoice(req.ToolChoice)
+ 	}
++	if req.ParallelToolCalls != nil {
++		completionReq.ParallelToolCalls = openai.Bool(*req.ParallelToolCalls)
++	}
+ 
+ 	return completionReq, nil
+ }
+@@ -201,6 +241,7 @@ func (t *Translator) TranslateToResponseAPIResponse(
+ 		MaxOutputTokens:    req.MaxOutputTokens,
+ 		Tools:              req.Tools,
+ 		ToolChoice:         req.ToolChoice,
++		ParallelToolCalls:  req.ParallelToolCalls,
+ 	}
+ }
+ 
+@@ -238,6 +279,14 @@ func (t *Translator) parseInput(input json.RawMessage) ([]openai.ChatCompletionM
+ // Handles both plain string content and multimodal content arrays
+ // (text + image_url) by building the appropriate SDK union variant.
+ func (t *Translator) inputItemToMessage(item InputItem) (openai.ChatCompletionMessageParamUnion, error) {
++	switch item.Type {
++	case ItemTypeFunctionCall, ItemTypeFunctionCallOutput:
++		return t.outputItemToMessage(OutputItem{
++			Type: item.Type, Name: item.Name, CallID: item.CallID,
++			Arguments: item.Arguments, Output: item.Output,
++		})
++	}
++
+ 	role := item.Role
+ 	if role == "" {
+ 		role = RoleUser
+@@ -356,10 +405,20 @@ func (t *Translator) outputItemToMessage(item OutputItem) (openai.ChatCompletion
+ func (t *Translator) convertTools(tools []Tool) []openai.ChatCompletionToolParam {
+ 	result := make([]openai.ChatCompletionToolParam, 0, len(tools))
+ 	for _, tool := range tools {
+-		if tool.Type != ToolTypeFunction || tool.Function == nil {
++		if tool.Type != ToolTypeFunction {
+ 			continue
+ 		}
+-		result = append(result, convertFunctionTool(tool.Function))
++		function := tool.Function
++		if function == nil && tool.Name != "" {
++			function = &FunctionDef{
++				Name:        tool.Name,
++				Description: tool.Description,
++				Parameters:  tool.Parameters,
++			}
++		}
++		if function != nil {
++			result = append(result, convertFunctionTool(function))
++		}
+ 	}
+ 	return result
+ }
+diff --git a/src/semantic-router/pkg/responseapi/translator_test.go b/src/semantic-router/pkg/responseapi/translator_test.go
+index f7f7fd4..03cde19 100644
+--- a/src/semantic-router/pkg/responseapi/translator_test.go
++++ b/src/semantic-router/pkg/responseapi/translator_test.go
+@@ -131,6 +131,54 @@ func TestTranslateToCompletionRequest_WithFunctionTools(t *testing.T) {
+ 	assert.Equal(t, "get_weather", result.Tools[0].Function.Name)
+ }
+ 
++func TestTranslateToCompletionRequest_WithResponsesFunctionToolShorthand(t *testing.T) {
++	tr := NewTranslator()
++	parallel := false
++	req := &ResponseAPIRequest{
++		Model: "gpt-4o",
++		Input: json.RawMessage(`"What's the weather?"`),
++		Tools: []Tool{{
++			Type: ToolTypeFunction, Name: "get_weather", Description: "Get weather",
++			Parameters: map[string]interface{}{"type": "object"},
++		}},
++		ParallelToolCalls: &parallel,
++	}
++
++	result, err := tr.TranslateToCompletionRequest(req, nil)
++	require.NoError(t, err)
++
++	require.Len(t, result.Tools, 1)
++	assert.Equal(t, "get_weather", result.Tools[0].Function.Name)
++	assert.Equal(t, "Get weather", result.Tools[0].Function.Description.Value)
++	assert.False(t, result.ParallelToolCalls.Value)
++	body, err := json.Marshal(result)
++	require.NoError(t, err)
++	assert.Contains(t, string(body), `"parallel_tool_calls":false`)
++}
++
++func TestTranslateToCompletionRequest_WithToolTurnInput(t *testing.T) {
++	tr := NewTranslator()
++	req := &ResponseAPIRequest{
++		Model: "gpt-4o",
++		Input: json.RawMessage(`[
++			{"role":"user","content":[{"type":"input_text","text":"Inspect the workspace"}]},
++			{"type":"function_call","call_id":"call_123","name":"list_files","arguments":"{}"},
++			{"type":"function_call_output","call_id":"call_123","output":"main.go"}
++		]`),
++	}
++
++	result, err := tr.TranslateToCompletionRequest(req, nil)
++	require.NoError(t, err)
++
++	require.Len(t, result.Messages, 3)
++	require.NotNil(t, result.Messages[1].OfAssistant)
++	require.Len(t, result.Messages[1].OfAssistant.ToolCalls, 1)
++	assert.Equal(t, "list_files", result.Messages[1].OfAssistant.ToolCalls[0].Function.Name)
++	require.NotNil(t, result.Messages[2].OfTool)
++	assert.Equal(t, "call_123", result.Messages[2].OfTool.ToolCallID)
++	assert.Equal(t, "main.go", result.Messages[2].OfTool.Content.OfString.Value)
++}
++
+ func TestTranslateToCompletionRequest_ImageGenToolStripped(t *testing.T) {
+ 	tr := NewTranslator()
+ 	req := &ResponseAPIRequest{
+@@ -254,6 +302,26 @@ func TestTranslateToResponseAPIResponse_UsageMapping(t *testing.T) {
+ 	assert.Equal(t, 150, result.Usage.TotalTokens)
+ }
+ 
++func TestMergeUsageExtensionsPreservesCacheAndBillingDetails(t *testing.T) {
++	translated := []byte(`{"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}`)
++	completion := []byte(`{"usage":{"prompt_tokens":100,"completion_tokens":20,"input_tokens":0,"output_tokens":0,"total_tokens":0,"claude_cache_creation_5_m_tokens":60,"billing_usage":{"claude_usage":{"cache_read_input_tokens":40}}}}`)
++
++	merged, err := MergeUsageExtensions(translated, completion)
++	require.NoError(t, err)
++
++	assert.JSONEq(t, `{
++		"usage": {
++			"input_tokens":100,
++			"output_tokens":20,
++			"prompt_tokens":100,
++			"completion_tokens":20,
++			"total_tokens":120,
++			"claude_cache_creation_5_m_tokens":60,
++			"billing_usage":{"claude_usage":{"cache_read_input_tokens":40}}
++		}
++	}`, string(merged))
++}
++
+ func TestTranslateToResponseAPIResponse_ResponseIDFormat(t *testing.T) {
+ 	tr := NewTranslator()
+ 	req := &ResponseAPIRequest{Model: "gpt-4o"}
+diff --git a/src/semantic-router/pkg/responseapi/types.go b/src/semantic-router/pkg/responseapi/types.go
+index 85c1542..cbd996f 100644
+--- a/src/semantic-router/pkg/responseapi/types.go
++++ b/src/semantic-router/pkg/responseapi/types.go
+@@ -45,6 +45,9 @@ type ResponseAPIRequest struct {
+ 	// ToolChoice controls how tools are selected
+ 	ToolChoice interface{} `json:"tool_choice,omitempty"`
+ 
++	// ParallelToolCalls controls whether the model may call tools in parallel.
++	ParallelToolCalls *bool `json:"parallel_tool_calls,omitempty"`
++
+ 	// Metadata is user-defined key-value pairs
+ 	Metadata map[string]string `json:"metadata,omitempty"`
+ 
+@@ -149,6 +152,12 @@ type InputItem struct {
+ 
+ 	// Status of the item
+ 	Status string `json:"status,omitempty"`
++
++	// Function call fields used when clients carry tool turns in Input.
++	Name      string `json:"name,omitempty"`
++	CallID    string `json:"call_id,omitempty"`
++	Arguments string `json:"arguments,omitempty"`
++	Output    string `json:"output,omitempty"`
+ }
+ 
+ // OutputItem represents an output item in a Response API response.

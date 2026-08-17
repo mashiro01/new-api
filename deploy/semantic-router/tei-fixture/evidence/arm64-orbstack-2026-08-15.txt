@@ -1,0 +1,121 @@
+RouterDC TEI isolation fixture — raw host evidence
+Date: 2026-08-15 Asia/Shanghai
+
+Host/container runtime
+----------------------
+$ docker version
+Client OS/Arch: darwin/arm64
+Server OS/Arch: linux/arm64
+Docker context: orbstack
+
+$ docker info --format '{{json .MemTotal}} {{json .Architecture}} {{json .OperatingSystem}}'
+16807628800 "aarch64" "OrbStack"
+
+Image resolution
+----------------
+$ docker buildx imagetools inspect ghcr.io/huggingface/text-embeddings-inference:cpu-arm64-1.9
+ERROR: ghcr.io/huggingface/text-embeddings-inference:cpu-arm64-1.9: not found
+
+$ docker buildx imagetools inspect ghcr.io/huggingface/text-embeddings-inference:cpu-arm64-latest
+Name:      ghcr.io/huggingface/text-embeddings-inference:cpu-arm64-latest
+MediaType: application/vnd.oci.image.index.v1+json
+Digest:    sha256:35c50d7494de22deecdb783b8f5b7e1d05765709bd90071b03469b9440d28656
+Manifest:  sha256:7e0ad922d10ef6f728b521d1a47e83004480687bd4073c97f079c806e3e92a41
+Platform:  linux/arm64
+
+The compose fixture uses the resolved OCI index digest, not the floating tag.
+
+Mounted public model identity
+-----------------------------
+$ sha256sum <mounted public model files>
+5b6a4c3b9aadf82cdfa0fe2279d5b4b418b5c3dba40ddfa63eda5c4c32650e3e  config.json
+5b14c7584d507951e1723f53f4e82cc76db81b7c0df3dc3c48bed45954b0277c  tokenizer.json
+173eb71beab911ddccf5c23d46129890894f1b741bedbf15e6d0f46084da3391  model.safetensors
+
+Static checks
+-------------
+$ sh deploy/semantic-router/tei-fixture/static-check.sh
+TEI fixture static attestation passed
+
+$ docker compose --profile tei -f deploy/semantic-router/tei-fixture/docker-compose.yml config --quiet
+exit status 0
+
+Single-32K startup reproduction
+-------------------------------
+$ docker run -d --name routerdc-tei-32768-evidence \
+    --read-only --tmpfs /tmp:size=64m,mode=1777 \
+    -v new-api-routerdc-fixture-only_fixture_only_models:/models:ro \
+    ghcr.io/huggingface/text-embeddings-inference@sha256:35c50d7494de22deecdb783b8f5b7e1d05765709bd90071b03469b9440d28656 \
+    --model-id /models/mmbert-embed-32k-2d-matryoshka \
+    --served-model-name router-mmbert-22l-768d \
+    --dtype float32 --pooling mean --auto-truncate=false \
+    --max-batch-tokens 32768 --max-batch-requests 1 \
+    --max-client-batch-size 1 --max-concurrent-requests 1 \
+    --payload-limit 4194304 --json-output
+835b0277d797e1d417467e150f17a880fa6feb4e0e79326a5b5f2cebe7995043
+
+$ docker logs routerdc-tei-32768-evidence
+{"timestamp":"2026-08-15T01:25:01.336257Z","level":"INFO","message":"Args { model_id: \"/mod***/******-*****-***-**-*******hka\", revision: None, tokenization_workers: None, dtype: Some(Float32), served_model_name: Some(\"router-mmbert-22l-768d\"), pooling: Some(Mean), max_concurrent_requests: 1, max_batch_tokens: 32768, max_batch_requests: Some(1), max_client_batch_size: 1, auto_truncate: false, default_prompt_name: None, default_prompt: None, dense_path: None, hf_api_token: None, hf_token: None, hostname: \"835b0277d797\", port: 80, uds_path: \"/tmp/text-embeddings-inference-server\", huggingface_hub_cache: Some(\"/data\"), payload_limit: 4194304, api_key: None, json_output: true, disable_spans: false, otlp_endpoint: None, otlp_service_name: \"text-embeddings-inference.server\", prometheus_port: 9000, cors_allow_origin: None }"}
+{"timestamp":"2026-08-15T01:25:01.930362Z","level":"WARN","message":"Could not find a Sentence Transformers config"}
+{"timestamp":"2026-08-15T01:25:01.930420Z","level":"INFO","message":"Maximum number of tokens per request: 32768"}
+{"timestamp":"2026-08-15T01:25:01.930767Z","level":"ERROR","message":"Could not start ORT backend: Could not start backend: File at `/models/mmbert-embed-32k-2d-matryoshka/onnx/model.onnx` does not exist"}
+{"timestamp":"2026-08-15T01:25:01.933390Z","level":"INFO","message":"Starting ModernBert model on Cpu"}
+{"timestamp":"2026-08-15T01:25:02.368031Z","level":"INFO","message":"Warming up model"}
+
+$ docker inspect routerdc-tei-32768-evidence --format '{{json .State}}'
+{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":true,"Dead":false,"Pid":0,"ExitCode":137,"Error":"","StartedAt":"2026-08-15T01:25:01.242026987Z","FinishedAt":"2026-08-15T01:25:10.036982979Z"}
+
+This run permits only one client item and one batch request, with a total batch
+budget equal to exactly one 32K input. It is independent evidence that the host
+cannot pass TEI's single-32K ModernBERT warmup; the larger RouterDC batch budget
+is not the cause of this first OOM.
+
+Full RouterDC batch-contract startup attempt
+--------------------------------------------
+$ docker compose --profile tei -f deploy/semantic-router/tei-fixture/docker-compose.yml up -d --force-recreate tei
+
+Relevant TEI log fields (condensed from the retained container output):
+{"level":"INFO","message":"Args { model_id: \"/models/mmbert-embed-32k-2d-matryoshka\", revision: None, dtype: Some(Float32), served_model_name: Some(\"router-mmbert-22l-768d\"), pooling: Some(Mean), max_concurrent_requests: 1, max_batch_tokens: 262176, max_batch_requests: Some(16), max_client_batch_size: 16, auto_truncate: false, payload_limit: 4194304, api_key: None }"}
+{"level":"WARN","message":"Could not find a Sentence Transformers config"}
+{"level":"INFO","message":"Maximum number of tokens per request: 32768"}
+{"level":"ERROR","message":"Could not start ORT backend: Could not start backend: File at `/models/mmbert-embed-32k-2d-matryoshka/onnx/model.onnx` does not exist"}
+{"level":"INFO","message":"Starting ModernBert model on Cpu"}
+{"level":"INFO","message":"Warming up model"}
+
+$ docker inspect new-api-routerdc-tei-fixture-tei-1 --format '{{json .State}}'
+{"Status":"exited","Running":false,"OOMKilled":true,"ExitCode":137,"Health":{"Status":"unhealthy"}}
+
+$ curl -sS -D - http://127.0.0.1:18080/info
+curl: (7) Failed to connect to 127.0.0.1 port 18080: Couldn't connect to server
+
+Both the isolated single-32K configuration (`max_batch_tokens=32768`, one item)
+and the RouterDC-compatible batch configuration (`max_batch_tokens=262176`, 16
+items) ended with `OOMKilled=true`, exit code 137, during the same ModernBERT CPU
+warmup phase. Blocker: on this 16.8 GB ARM64 Docker host, the official TEI
+Candle ModernBERT backend cannot complete even the single-32K startup warmup
+before it binds HTTP. Therefore
+`/info`, the two-input batch, 32768-token acceptance, and 32769-token rejection
+cannot be executed on this host. The repeatable verifier remains in
+`verify_tei.py`; it must be run unchanged on hardware able to pass warmup.
+
+VSR remote-provider fail-closed proof
+-------------------------------------
+$ docker compose --profile tei -f deploy/semantic-router/tei-fixture/docker-compose.yml build semantic-router
+The Docker build applied patches 0001 through 0011. The build-stage tests passed,
+including:
+  github.com/vllm-project/semantic-router/src/semantic-router/pkg/modelruntime  ok
+
+$ docker compose --profile tei -f deploy/semantic-router/tei-fixture/docker-compose.yml up -d --no-deps semantic-router
+
+Relevant raw VSR log lines:
+{"level":"info","msg":"required_models_check_skipped","reason":"no_local_models_configured","mode":"api_only"}
+{"level":"info","msg":"remote_embedding_init_started","backend":"openai_compatible","model":"router-mmbert-22l-768d"}
+{"level":"error","msg":"remote_embedding_init_failed","backend":"openai_compatible","error":"embedding provider request failed after 1 attempt(s): Post \"http://tei:80/v1/embeddings\": dial tcp: lookup tei on 127.0.0.11:53: server misbehaving"}
+{"level":"error","msg":"runtime_lifecycle_task_failed","best_effort":false,"task":"router.embedding.remote_provider"}
+{"level":"fatal","msg":"startup_failed","message":"Failed to initialize runtime dependencies: task router.embedding.remote_provider failed: failed to probe remote embedding provider"}
+
+$ docker inspect new-api-routerdc-tei-fixture-semantic-router-1 --format '{{json .State}}'
+{"Status":"exited","Running":false,"OOMKilled":false,"ExitCode":1,"Health":{"Status":"unhealthy"}}
+
+This proves the VSR fixture has no local embedding fallback and does not report
+ready when its required remote provider is absent.

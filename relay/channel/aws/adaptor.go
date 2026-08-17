@@ -162,6 +162,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		claudeAdaptor := claude.Adaptor{}
 		usage, err = claudeAdaptor.DoResponse(c, resp, info)
 	} else {
+		if dispatchErr := service.MarkSupplierAttemptDispatched(info); dispatchErr != nil {
+			return nil, types.NewError(dispatchErr, types.ErrorCodeDoRequestFailed)
+		}
 		if a.IsNova {
 			err, usage = handleNovaRequest(c, info, a)
 		} else {

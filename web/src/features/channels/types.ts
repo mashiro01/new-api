@@ -109,6 +109,71 @@ export interface ChannelOtherSettings {
   upstream_model_update_last_check_time?: number
   upstream_model_update_last_detected_models?: string[]
   advanced_custom?: AdvancedCustomConfig
+  auto?: AutoChannelConfig
+}
+
+export interface AutoChannelConfig {
+  default_candidate: string
+  privacy_mode?: 'zero-data-retention' | 'managed-session'
+  contract?: AutoVirtualModelContract
+  candidates: AutoChannelCandidate[]
+  router?: AutoRouterTarget
+  rollout?: AutoRouteRolloutConfig
+}
+
+export interface AutoRouterTarget {
+  channel_id: number
+  model: string
+  target_protocol: 'openai-chat' | 'openai-responses'
+  target_dialect?: 'openrouter'
+}
+
+export interface AutoVirtualModelContract {
+  ingress_protocols?: Array<
+    'openai-chat' | 'openai-responses' | 'anthropic-messages'
+  >
+  context_window_tokens: number
+  max_output_tokens: number
+  thinking_modes?: Array<'auto' | 'on' | 'off'>
+  effort_levels?: Array<
+    'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  >
+  default_thinking_mode?: 'auto' | 'on' | 'off'
+  default_effort?:
+    | 'none'
+    | 'minimal'
+    | 'low'
+    | 'medium'
+    | 'high'
+    | 'xhigh'
+    | 'max'
+  minimum_ready_candidates?: number
+  supports_tools?: boolean
+  supports_parallel_tools?: boolean
+  supports_structured_output?: boolean
+  supports_streaming?: boolean
+  supports_cache_read?: boolean
+  supports_cache_write_5m?: boolean
+  supports_cache_write_1h?: boolean
+}
+
+export interface AutoRouteRolloutConfig {
+  groups?: string[]
+  token_ids?: number[]
+}
+
+export interface AutoChannelCandidate {
+  id: string
+  channel_id: number
+  model: string
+  rank: number
+  target_protocol: 'openai-chat' | 'openai-responses' | 'anthropic-messages'
+  target_dialect?: 'openrouter'
+  semantic_categories?: string[]
+  allow_lossy?: boolean
+  max_concurrency?: number
+  zero_data_retention?: boolean
+  managed_session?: boolean
 }
 
 export interface AdvancedCustomConfig {

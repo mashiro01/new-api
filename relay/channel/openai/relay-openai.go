@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -25,13 +26,17 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 		return nil
 	}
 
-	if !forceFormat && !thinkToContent {
+	publicModel := relaycommon.ResponseModelName(c, info, "")
+	if !forceFormat && !thinkToContent && publicModel == "" {
 		return helper.StringData(c, data)
 	}
 
 	var lastStreamResponse dto.ChatCompletionsStreamResponse
 	if err := common.UnmarshalJsonStr(data, &lastStreamResponse); err != nil {
 		return err
+	}
+	if publicModel != "" {
+		lastStreamResponse.Model = publicModel
 	}
 
 	if !thinkToContent {
@@ -126,6 +131,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	isAudioModel := strings.Contains(strings.ToLower(model), "audio")
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if err := recordCanonicalChatChunk(info, data); err != nil {
+			sr.Stop(err)
+			return
+		}
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog("error handling stream format: " + err.Error())
@@ -146,6 +155,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		}
 	})
+	if err := info.StreamStatus.ValidateProtocolEnd(false); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeBadResponse)
+	}
+	if err := service.CompleteCanonicalStream(info); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeBadResponse)
+	}
 
 	// 对音频模型，从倒数第二个stream data中提取usage信息
 	if isAudioModel && secondLastStreamData != "" {
@@ -172,26 +187,68 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		logger.LogError(c, fmt.Sprintf("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
 	}
 
-	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
-		}
-	}
-
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
 	}
 
 	applyUsagePostProcessing(info, usage, common.StringToByteSlice(lastStreamData))
+	if publicUsage := service.VirtualCachePublicUsage(info, usage); publicUsage != nil && info.VirtualCacheQuote != nil && lastStreamData != "" {
+		var finalChunk dto.ChatCompletionsStreamResponse
+		if err := common.UnmarshalJsonStr(lastStreamData, &finalChunk); err == nil && finalChunk.Usage != nil {
+			finalChunk.Usage = publicUsage
+			if encoded, marshalErr := common.Marshal(finalChunk); marshalErr == nil {
+				lastStreamData = string(encoded)
+			}
+		}
+	}
 
 	for _, name := range streamFunctionCallNames {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
+	if err := service.CommitCanonicalStream(info, usage); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	}
 
+	if info.RelayFormat == types.RelayFormatOpenAI && shouldSendLastResp {
+		if err := sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			return nil, types.NewError(err, types.ErrorCodeBadResponse)
+		}
+	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
 	return usage, nil
+}
+
+func recordCanonicalChatChunk(info *relaycommon.RelayInfo, data string) error {
+	var response dto.ChatCompletionsStreamResponse
+	if err := common.UnmarshalJsonStr(data, &response); err != nil {
+		return fmt.Errorf("decode canonical chat stream chunk: %w", err)
+	}
+	for _, choice := range response.Choices {
+		if choice.Index != 0 {
+			continue
+		}
+		if err := service.AppendCanonicalTextDelta(info, "assistant", choice.Delta.GetReasoningContent(), true); err != nil {
+			return err
+		}
+		if err := service.AppendCanonicalTextDelta(info, "assistant", choice.Delta.GetContentString(), false); err != nil {
+			return err
+		}
+		if err := service.AppendCanonicalRefusalDelta(info, "assistant", choice.Delta.GetRefusalContent()); err != nil {
+			return err
+		}
+		for position, call := range choice.Delta.ToolCalls {
+			index := position
+			if call.Index != nil {
+				index = *call.Index
+			}
+			if err := service.AppendCanonicalToolCallDelta(info, index, call.ID, call.Function.Name, call.Function.Arguments); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func collectStreamFunctionCallNames(data string, seen map[string]struct{}, names *[]string) {
@@ -252,6 +309,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
+	publicModel := relaycommon.ResponseModelName(c, info, "")
+	if publicModel != "" {
+		simpleResponse.Model = publicModel
+	}
 
 	for _, choice := range simpleResponse.Choices {
 		if choice.FinishReason == constant.FinishReasonContentFilter {
@@ -289,9 +350,30 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
+	providerUsage := simpleResponse.Usage
+	if info.CanonicalExecution.ResponseID != "" && len(simpleResponse.Choices) > 0 {
+		responseState, canonicalErr := canonical.Parse(&dto.GeneralOpenAIRequest{
+			Messages: []dto.Message{simpleResponse.Choices[0].Message},
+		})
+		if canonicalErr != nil {
+			return nil, types.NewError(canonicalErr, types.ErrorCodeBadResponseBody)
+		}
+		if canonicalErr = service.CommitCanonicalResponse(info, responseState, &providerUsage); canonicalErr != nil {
+			return nil, types.NewError(canonicalErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if publicUsage := service.VirtualCachePublicUsage(info, &providerUsage); publicUsage != nil {
+		simpleResponse.Usage = *publicUsage
+		if info.VirtualCacheQuote != nil {
+			forceFormat = true
+		}
+	}
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
+		if publicModel != "" {
+			forceFormat = true
+		}
 		if usageModified {
 			var bodyMap map[string]interface{}
 			err = common.Unmarshal(responseBody, &bodyMap)
@@ -333,5 +415,5 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	return &simpleResponse.Usage, nil
+	return &providerUsage, nil
 }

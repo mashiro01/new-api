@@ -23,6 +23,12 @@ type FundingSource interface {
 	Refund() error
 }
 
+type durableFundingSource interface {
+	MarkDispatched() error
+	MarkFailed() error
+	MarkSettled() error
+}
+
 // ---------------------------------------------------------------------------
 // WalletFunding — 钱包资金来源实现
 // ---------------------------------------------------------------------------
@@ -82,6 +88,8 @@ type SubscriptionFunding struct {
 	userId         int
 	modelName      string
 	amount         int64 // 预扣的订阅额度（subConsume）
+	tokenId        int
+	tokenConsumed  int
 	subscriptionId int
 	preConsumed    int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
@@ -95,7 +103,7 @@ func (s *SubscriptionFunding) Source() string { return BillingSourceSubscription
 
 func (s *SubscriptionFunding) PreConsume(_ int) error {
 	// amount 参数被忽略，使用内部 s.amount（已在构造时根据 preConsumedQuota 计算）
-	res, err := model.PreConsumeUserSubscription(s.requestId, s.userId, s.modelName, 0, s.amount)
+	res, err := model.PreConsumeUserSubscriptionWithToken(s.requestId, s.userId, s.modelName, 0, s.amount, s.tokenId, s.tokenConsumed)
 	if err != nil {
 		return err
 	}
@@ -125,6 +133,18 @@ func (s *SubscriptionFunding) Refund() error {
 	return refundWithRetry(func() error {
 		return model.RefundSubscriptionPreConsume(s.requestId)
 	})
+}
+
+func (s *SubscriptionFunding) MarkDispatched() error {
+	return model.MarkSubscriptionPreConsumeDispatched(s.requestId)
+}
+
+func (s *SubscriptionFunding) MarkSettled() error {
+	return model.MarkSubscriptionPreConsumeSettled(s.requestId)
+}
+
+func (s *SubscriptionFunding) MarkFailed() error {
+	return model.MarkSubscriptionPreConsumeFailed(s.requestId)
 }
 
 // refundWithRetry 尝试多次执行退款操作以提高成功率，只能用于基于事务的退款函数！！！！！！

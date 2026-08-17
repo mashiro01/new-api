@@ -1,0 +1,34 @@
+{
+  "experiment_id": "agent-quality-v2-deepseek-official-20260814",
+  "candidate_config_hash": "54825236bb908cd986e648917a600e44e836b9aacc53ed9fbc01ad3018fcbc4d",
+  "router_image": "new-api-vsr-semantic-view:prefix-cache-v13@sha256:189686edaacd110073f54f871f8bf84f54e88fcadefd9c4e714d4a5af642420a",
+  "router_config_hash": "ec6a959136b3223315c1246e45bef865018829ab97d01e8f65fec0b6b0159474",
+  "router_threshold": "router-dc-temperature-0.07",
+  "taxonomy_version": "coding-agent-quality-v2",
+  "repetitions": 1,
+  "max_turns": 20,
+  "max_output_tokens": 2048,
+  "max_total_tokens_per_case": 20000,
+  "turn_timeout_seconds": 45,
+  "arms": [
+    {"id": "fixed-opus48", "model": "claude-opus-4-8", "mode": "fixed"},
+    {"id": "fixed-sonnet5", "model": "claude-sonnet-5", "mode": "fixed"},
+    {"id": "fixed-opus46", "model": "claude-opus-4-6", "mode": "fixed"},
+    {"id": "fixed-deepseekv4-flash", "model": "deepseek-v4-flash", "mode": "fixed"},
+    {"id": "semantic-auto", "model": "coding-auto-eval", "mode": "semantic-auto"}
+  ],
+  "tasks": [
+    {
+      "id": "quick-edit-add",
+      "fixture": "fixtures/quick-edit-add",
+      "prompt": "prompts/quick-edit-add.txt",
+      "tags": ["quick-edit"]
+    },
+    {
+      "id": "general-coding-unique",
+      "fixture": "fixtures/general-coding-unique",
+      "prompt": "prompts/general-coding-unique.txt",
+      "tags": ["general-coding", "tool-loop"]
+    }
+  ]
+}

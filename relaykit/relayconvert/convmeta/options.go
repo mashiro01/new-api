@@ -13,6 +13,10 @@ type Options struct {
 	// system parts) that converters emit only for that dialect. The host sets
 	// it from the channel type.
 	OpenRouterDialect bool
+	// PromptCacheOptionsSupported is an explicit target capability declaration.
+	// It permits Responses prompt_cache_options on a Chat-compatible target;
+	// converters must not infer this capability from model names.
+	PromptCacheOptionsSupported bool
 
 	// PreserveThinkingSuffix reports models whose -thinking/-nothinking/effort
 	// suffix must be kept on the outgoing model name (host blacklist lookup).

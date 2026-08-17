@@ -106,10 +106,15 @@ func fixtureRequests() map[types.RelayFormat]any {
 		"model": "gpt-test",
 		"max_tokens": 1024,
 		"stream": true,
+		"cache_control": {"type": "ephemeral"},
+		"prompt_cache_key": "mock-cache-key",
+		"prompt_cache_retention": "24h",
 		"messages": [
-			{"role": "system", "content": "You are a helpful assistant."},
+			{"role": "system", "content": [
+				{"type": "text", "text": "You are a helpful assistant.", "cache_control": {"type": "ephemeral"}}
+			]},
 			{"role": "user", "content": [
-				{"type": "text", "text": "What is in this image?"},
+				{"type": "text", "text": "What is in this image?", "cache_control": {"type": "ephemeral"}},
 				{"type": "image_url", "image_url": {"url": "https://example.com/cat.png", "detail": "high"}}
 			]},
 			{"role": "assistant", "tool_calls": [{"id": "call_abc", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]},
@@ -125,10 +130,13 @@ func fixtureRequests() map[types.RelayFormat]any {
 		"model": "claude-test",
 		"max_tokens": 1024,
 		"stream": true,
-		"system": "You are a helpful assistant.",
+		"cache_control": {"type": "ephemeral"},
+		"system": [
+			{"type": "text", "text": "You are a helpful assistant.", "cache_control": {"type": "ephemeral"}}
+		],
 		"messages": [
 			{"role": "user", "content": [
-				{"type": "text", "text": "What is in this image?"},
+				{"type": "text", "text": "What is in this image?", "cache_control": {"type": "ephemeral"}},
 				{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
 			]},
 			{"role": "assistant", "content": [
@@ -143,6 +151,7 @@ func fixtureRequests() map[types.RelayFormat]any {
 
 	gemini := &dto.GeminiChatRequest{}
 	mustUnmarshalFixture(`{
+		"cachedContent": "cachedContents/mock-prefix",
 		"contents": [
 			{"role": "user", "parts": [
 				{"text": "What is in this image?"},
@@ -161,6 +170,9 @@ func fixtureRequests() map[types.RelayFormat]any {
 		"model": "gpt-test",
 		"stream": true,
 		"max_output_tokens": 1024,
+		"prompt_cache_key": "mock-cache-key",
+		"prompt_cache_options": {"mode": "explicit"},
+		"prompt_cache_retention": "24h",
 		"instructions": "You are a helpful assistant.",
 		"input": [
 			{"type": "message", "role": "user", "content": [

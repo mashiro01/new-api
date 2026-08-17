@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/routeplan"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -32,6 +33,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+const maxAutoRouteAttempts = 3
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
@@ -101,6 +104,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					"type":  "error",
 					"error": newAPIError.ToClaudeError(),
 				})
+			case types.RelayFormatGemini:
+				c.JSON(newAPIError.StatusCode, gin.H{
+					"error": newAPIError.ToGeminiError(),
+				})
 			default:
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"error": newAPIError.ToOpenAIError(),
@@ -115,8 +122,24 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, common.ErrRequestBodyTooLarge) {
 			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
 		} else {
-			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest)
+			newAPIError = types.NewOpenAIError(
+				err,
+				types.ErrorCodeInvalidRequest,
+				http.StatusBadRequest,
+				types.ErrOptionWithSkipRetry(),
+				types.ErrOptionWithHideErrMsg("invalid request"),
+			)
 		}
+		return
+	}
+	if err := routeplan.ApplyAutoTransportControls(
+		request,
+		c.GetHeader(routeplan.AutoControlMarkerHeader),
+		c.GetHeader(routeplan.AutoThinkingModeHeader),
+		c.GetHeader(routeplan.AutoReasoningEffortHeader),
+	); err != nil {
+		newAPIError = types.NewOpenAIError(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry())
 		return
 	}
 
@@ -152,7 +175,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	relayInfo.SetEstimatePromptTokens(tokens)
-
 	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	if err != nil {
 		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
@@ -181,6 +203,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	if routeErr := prepareAutoRoutePlan(c, relayInfo, request, meta, tokens); routeErr != nil {
+		newAPIError = routeErr
+		if evaluationErr := service.RecordAutoRouteEvaluation(c, relayInfo, routeErr); evaluationErr != nil {
+			logger.LogError(c, "record auto route planning failure: "+evaluationErr.Error())
+		}
+		return
+	}
+
 	retryParam := &service.RetryParam{
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
@@ -190,17 +220,61 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	errorLogRecorded := false
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	for ; relayHasRemainingAttempts(c, relayInfo, retryParam); retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
-			newAPIError = channelErr
+			if relayInfo.LastError != nil {
+				newAPIError = relayInfo.LastError
+			} else if newAPIError == nil {
+				newAPIError = channelErr
+			}
 			break
 		}
+		attemptIndex := len(relayInfo.RequestAttempts)
+		relayInfo.BeginRequestAttempt(attemptIndex)
+		c.Set(common.UpstreamRequestIdKey, "")
+		if record, ok := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan); ok {
+			targets := append([]routeplan.Target{record.Plan.Selected}, record.Plan.Fallbacks...)
+			if attemptIndex < len(targets) {
+				target := targets[attemptIndex]
+				relayInfo.SetCurrentRequestAttemptRoute(target.CandidateID, channel.Id, target.Model,
+					target.ProfileID, int64(target.ProfileRevision), target.PricingVersion, target.TargetProtocol, target.TargetDialect, target.MaxConcurrency)
+			}
+		}
 		addUsedChannel(c, channel.Id)
+		if attemptErr := service.StartSupplierAttempt(relayInfo); attemptErr != nil {
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 0)
+			newAPIError = types.NewError(attemptErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+			break
+		}
+		if attemptErr := service.BeginAutoCandidateAttempt(c.Request.Context(), relayInfo); attemptErr != nil {
+			if errors.Is(attemptErr, model.ErrAutoCandidateCircuitOpen) || errors.Is(attemptErr, service.ErrAutoCandidateCapacityFull) ||
+				errors.Is(attemptErr, service.ErrAutoCandidateRateLimited) {
+				circuitErr := types.NewOpenAIError(attemptErr, types.ErrorCodeNoCompatibleChannel, http.StatusServiceUnavailable)
+				if finishErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeRouteIneligible, circuitErr); finishErr != nil {
+					logger.LogError(c, "finish supplier attempt: "+finishErr.Error())
+				}
+				relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeRouteIneligible, relaycommon.RequestFailureScopeRoute, 0)
+				retryParam.ExcludeChannel(channel.Id)
+				retryParam.ResetRetryNextTry()
+				continue
+			}
+			if finishErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, nil); finishErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+finishErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 0)
+			newAPIError = types.NewError(attemptErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+			break
+		}
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, billingErr); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 0)
 			newAPIError = billingErr
 			break
 		}
@@ -213,9 +287,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			} else {
 				newAPIError = types.NewErrorWithStatusCode(bodyErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			}
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 0)
 			break
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
+		if billingErr := service.MarkBillingDispatched(relayInfo); billingErr != nil {
+			newAPIError = types.NewError(billingErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 0)
+			break
+		}
 
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
@@ -227,20 +313,84 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		default:
 			newAPIError = relayHandler(c, relayInfo)
 		}
-
 		if newAPIError == nil {
+			if c.Writer.Written() {
+				relayInfo.MarkCurrentRequestAttemptOutputStarted()
+			}
+			if executionErr := service.FinishCanonicalExecution(relayInfo, true, c.Writer.Written()); executionErr != nil {
+				logger.LogError(c, "finish canonical execution: "+executionErr.Error())
+			}
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeSuccess, nil); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			if attempt := relayInfo.CurrentRequestAttempt(); attempt != nil {
+				service.RecordAutoCandidateAffinity(c, attempt.CandidateID)
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeSuccess, relaycommon.RequestFailureScopeNone, 1)
+			if evaluationErr := service.RecordAutoRouteEvaluation(c, relayInfo, nil); evaluationErr != nil {
+				logger.LogError(c, "record auto route evaluation: "+evaluationErr.Error())
+			}
 			relayInfo.LastError = nil
 			return
+		}
+		if billingErr := service.MarkBillingFailed(relayInfo); billingErr != nil {
+			newAPIError = types.NewError(billingErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 1)
+			break
+		}
+		outputStarted := c.Writer.Written()
+		if outputStarted {
+			relayInfo.MarkCurrentRequestAttemptOutputStarted()
+		}
+		if newAPIError.GetErrorCode() == types.ErrorCodeNoCompatibleChannel {
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeRouteIneligible, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeRouteIneligible, relaycommon.RequestFailureScopeRoute, 0)
+			errorLogRecorded = false
+			if outputStarted {
+				break
+			}
+			retryParam.ExcludeChannel(channel.Id)
+			if _, specificChannel := c.Get("specific_channel_id"); specificChannel {
+				break
+			}
+			retryParam.ResetRetryNextTry()
+			continue
+		}
+		if newAPIError.GetErrorCode() == types.ErrorCodeInvalidRequest {
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeRequestFailure, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeRequestFailure, relaycommon.RequestFailureScopeRequest, 0)
+		} else if newAPIError.GetErrorCode() == types.ErrorCodeConvertRequestFailed {
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeInternalFailure, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeInternalFailure, relaycommon.RequestFailureScopeInternal, 0)
+		} else {
+			if attemptErr := service.FinishSupplierAttempt(c, relayInfo, relaycommon.RequestAttemptOutcomeTransportFailure, newAPIError); attemptErr != nil {
+				logger.LogError(c, "finish supplier attempt: "+attemptErr.Error())
+			}
+			relayInfo.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeTransportFailure, relaycommon.RequestFailureScopeNone, 1)
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
-		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+		processChannelError(c, relayInfo, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+		errorLogRecorded = true
 
 		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
 			break
 		}
+	}
+	newAPIError = autoRouteExhaustionError(c, relayInfo, newAPIError)
+	if executionErr := service.FinishCanonicalExecution(relayInfo, false, c.Writer.Written()); executionErr != nil {
+		logger.LogError(c, "finish canonical execution: "+executionErr.Error())
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -249,10 +399,46 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		logger.LogInfo(c, retryLogStr)
 	}
 	if newAPIError != nil {
+		if evaluationErr := service.RecordAutoRouteEvaluation(c, relayInfo, newAPIError); evaluationErr != nil {
+			logger.LogError(c, "record auto route evaluation: "+evaluationErr.Error())
+		}
+		if !errorLogRecorded {
+			recordRelayErrorLog(c, relayInfo, newAPIError)
+		}
 		gopool.Go(func() {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
 	}
+}
+
+func autoRouteExhaustionError(c *gin.Context, info *relaycommon.RelayInfo, relayErr *types.NewAPIError) *types.NewAPIError {
+	if c == nil || info == nil || relayErr == nil || c.Writer.Written() {
+		return relayErr
+	}
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return relayErr
+	}
+	record, ok := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan)
+	if !ok || record.ErrorCode != "" {
+		return relayErr
+	}
+	attemptLimit := min(1+len(record.Plan.Fallbacks), maxAutoRouteAttempts)
+	if attemptLimit == 0 || len(info.RequestAttempts) < attemptLimit {
+		return relayErr
+	}
+	for _, attempt := range info.RequestAttempts[:attemptLimit] {
+		if attempt.Outcome != relaycommon.RequestAttemptOutcomeRouteIneligible &&
+			attempt.Outcome != relaycommon.RequestAttemptOutcomeTransportFailure {
+			return relayErr
+		}
+	}
+	return types.NewOpenAIError(
+		errors.New("auto channel candidates exhausted"),
+		types.ErrorCodeNoCompatibleChannel,
+		http.StatusServiceUnavailable,
+		types.ErrOptionWithSkipRetry(),
+		types.ErrOptionWithHideErrMsg("no compatible channel is available for this request"),
+	)
 }
 
 var upgrader = websocket.Upgrader{
@@ -298,6 +484,36 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
+	if record, ok := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan); ok && record.ErrorCode == "" {
+		targets := make([]routeplan.Target, 0, 1+len(record.Plan.Fallbacks))
+		targets = append(targets, record.Plan.Selected)
+		targets = append(targets, record.Plan.Fallbacks...)
+		// Attempt count, not the generic retry counter, is authoritative here.
+		// Route-ineligible conversions deliberately do not consume RetryTimes but
+		// must still advance to the next Auto candidate.
+		attemptLimit := min(len(targets), maxAutoRouteAttempts)
+		for index := len(info.RequestAttempts); index < attemptLimit; index = len(info.RequestAttempts) {
+			channel, setupErr := setupAutoRouteTarget(c, info, targets[index])
+			if setupErr == nil {
+				return channel, nil
+			}
+			if setupErr.GetErrorCode() != types.ErrorCodeGetChannelFailed {
+				return nil, setupErr
+			}
+			info.BeginRequestAttempt(index)
+			target := targets[index]
+			info.SetCurrentRequestAttemptRoute(target.CandidateID, target.ChannelID, target.Model,
+				target.ProfileID, int64(target.ProfileRevision), target.PricingVersion, target.TargetProtocol, target.TargetDialect, target.MaxConcurrency)
+			info.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeRouteIneligible, relaycommon.RequestFailureScopeRoute, 0)
+		}
+		return nil, types.NewOpenAIError(
+			errors.New("auto channel candidates exhausted"),
+			types.ErrorCodeNoCompatibleChannel,
+			http.StatusServiceUnavailable,
+			types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithHideErrMsg("no compatible channel is available for this request"),
+		)
+	}
 	if info.ChannelMeta == nil {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
@@ -316,7 +532,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
-		return nil, types.NewError(fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		return nil, types.NewOpenAIError(
+			fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName),
+			types.ErrorCodeNoCompatibleChannel,
+			http.StatusServiceUnavailable,
+			types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithHideErrMsg("no compatible channel is available for this request"),
+		)
 	}
 
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
@@ -328,12 +550,76 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	return channel, nil
 }
 
+func relayHasRemainingAttempts(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) bool {
+	if _, ok := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan); ok {
+		return autoRouteHasRemainingCandidates(c, info)
+	}
+	return retryParam != nil && retryParam.GetRetry() <= common.RetryTimes
+}
+
+func autoRouteHasRemainingCandidates(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if c == nil || info == nil {
+		return false
+	}
+	record, ok := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan)
+	if !ok || record.ErrorCode != "" {
+		return false
+	}
+	attemptLimit := min(1+len(record.Plan.Fallbacks), maxAutoRouteAttempts)
+	return len(info.RequestAttempts) < attemptLimit
+}
+
+func setupAutoRouteTarget(
+	c *gin.Context,
+	info *relaycommon.RelayInfo,
+	target routeplan.Target,
+) (*model.Channel, *types.NewAPIError) {
+	channel, err := model.CacheGetChannel(target.ChannelID)
+	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || channel.Type == constant.ChannelTypeAuto {
+		if err == nil {
+			err = errors.New("auto route target is unavailable")
+		}
+		return nil, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	}
+	if setupErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); setupErr != nil {
+		return nil, setupErr
+	}
+
+	modelMapping := make(map[string]string)
+	if configured := channel.GetModelMapping(); configured != "" && configured != "{}" {
+		if err := common.UnmarshalJsonStr(configured, &modelMapping); err != nil {
+			return nil, types.NewError(fmt.Errorf("invalid target channel model mapping: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		}
+	}
+	modelMapping[info.OriginModelName] = target.Model
+	encoded, err := common.Marshal(modelMapping)
+	if err != nil {
+		return nil, types.NewError(fmt.Errorf("encoding auto route model mapping: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
+	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, string(encoded))
+	return channel, nil
+}
+
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
 	if openaiErr == nil {
 		return false
 	}
+	// A cancelled client no longer has a consumer for another candidate. This
+	// applies even before the first response byte: retrying would spend upstream
+	// quota after the request owner has already abandoned the operation.
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return false
+	}
+	// Once any bytes are visible to the client, retrying can splice responses
+	// from different physical models into one logical stream.
+	if c.Writer.Written() {
+		return false
+	}
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		return false
+	}
+	if _, ok := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan); ok {
+		return shouldAutoRouteFallback(openaiErr)
 	}
 	if types.IsChannelError(openaiErr) {
 		return true
@@ -360,7 +646,51 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	return operation_setting.ShouldRetryByStatusCode(code)
 }
 
-func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError) {
+func shouldAutoRouteFallback(relayErr *types.NewAPIError) bool {
+	if relayErr == nil || types.IsSkipRetryError(relayErr) {
+		return false
+	}
+	if types.IsChannelError(relayErr) {
+		return true
+	}
+
+	switch relayErr.GetErrorCode() {
+	case types.ErrorCodeInvalidRequest,
+		types.ErrorCodeSensitiveWordsDetected,
+		types.ErrorCodeViolationFeeGrokCSAM,
+		types.ErrorCodeReadRequestBodyFailed,
+		types.ErrorCodeConvertRequestFailed,
+		types.ErrorCodeAccessDenied,
+		types.ErrorCodeBadRequestBody,
+		types.ErrorCodePromptBlocked,
+		types.ErrorCodeCountTokenFailed,
+		types.ErrorCodeModelPriceError,
+		types.ErrorCodeInsufficientUserQuota,
+		types.ErrorCodePreConsumeTokenQuotaFailed,
+		types.ErrorCodeQueryDataError,
+		types.ErrorCodeUpdateDataError:
+		return false
+	case types.ErrorCodeDoRequestFailed,
+		types.ErrorCodeReadResponseBodyFailed,
+		types.ErrorCodeBadResponse,
+		types.ErrorCodeBadResponseBody,
+		types.ErrorCodeEmptyResponse,
+		types.ErrorCodeAwsInvokeError,
+		types.ErrorCodeModelNotFound,
+		types.ErrorCodeChannelResponseTimeExceeded:
+		return true
+	}
+
+	switch relayErr.StatusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooEarly,
+		http.StatusTooManyRequests:
+		return true
+	}
+	return relayErr.StatusCode < 100 || relayErr.StatusCode >= 500
+}
+
+func processChannelError(c *gin.Context, relayInfo *relaycommon.RelayInfo, channelError types.ChannelError, err *types.NewAPIError) {
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
 	// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
@@ -370,41 +700,53 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		})
 	}
 
-	if constant.ErrorLogEnabled && types.IsRecordErrorLog(err) {
-		// 保存错误日志到mysql中
-		userId := c.GetInt("id")
-		tokenName := c.GetString("token_name")
-		modelName := c.GetString("original_model")
-		tokenId := c.GetInt("token_id")
-		userGroup := c.GetString("group")
-		channelId := c.GetInt("channel_id")
-		other := make(map[string]interface{})
-		if c.Request != nil && c.Request.URL != nil {
-			other["request_path"] = c.Request.URL.Path
-		}
-		other["error_type"] = err.GetErrorType()
-		other["error_code"] = err.GetErrorCode()
-		other["status_code"] = err.StatusCode
-		other["channel_id"] = channelId
-		other["channel_name"] = c.GetString("channel_name")
-		other["channel_type"] = c.GetInt("channel_type")
-		adminInfo := make(map[string]interface{})
-		adminInfo["use_channel"] = c.GetStringSlice("use_channel")
-		isMultiKey := common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
-		if isMultiKey {
-			adminInfo["is_multi_key"] = true
-			adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
-		}
-		service.AppendChannelAffinityAdminInfo(c, adminInfo)
-		other["admin_info"] = adminInfo
-		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
-		if startTime.IsZero() {
-			startTime = time.Now()
-		}
-		useTimeSeconds := int(time.Since(startTime).Seconds())
-		model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
-	}
+	recordRelayErrorLog(c, relayInfo, err)
+}
 
+func recordRelayErrorLog(c *gin.Context, relayInfo *relaycommon.RelayInfo, err *types.NewAPIError) {
+	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
+		return
+	}
+	// 保存错误日志到mysql中
+	userId := c.GetInt("id")
+	tokenName := c.GetString("token_name")
+	modelName := c.GetString("original_model")
+	tokenId := c.GetInt("token_id")
+	userGroup := c.GetString("group")
+	channelId := c.GetInt("channel_id")
+	other := make(map[string]interface{})
+	if c.Request != nil && c.Request.URL != nil {
+		other["request_path"] = c.Request.URL.Path
+	}
+	other["error_type"] = err.GetErrorType()
+	other["error_code"] = err.GetErrorCode()
+	other["status_code"] = err.StatusCode
+	other["channel_id"] = channelId
+	other["channel_name"] = c.GetString("channel_name")
+	other["channel_type"] = c.GetInt("channel_type")
+	adminInfo := make(map[string]interface{})
+	adminInfo["use_channel"] = c.GetStringSlice("use_channel")
+	isMultiKey := common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
+	if isMultiKey {
+		adminInfo["is_multi_key"] = true
+		adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
+	}
+	service.AppendChannelAffinityAdminInfo(c, adminInfo)
+	service.AppendAutoRoutePlanAdminInfo(c, adminInfo)
+	if relayInfo != nil && len(relayInfo.RequestAttempts) > 0 {
+		if _, isAuto := common.GetContextKeyType[routeplan.AuditRecord](c, constant.ContextKeyAutoRoutePlan); isAuto {
+			adminInfo["request_attempts"] = relayInfo.RequestAttempts
+		} else {
+			other["request_attempts"] = relayInfo.RequestAttempts
+		}
+	}
+	other["admin_info"] = adminInfo
+	startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+	useTimeSeconds := int(time.Since(startTime).Seconds())
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 }
 
 func RelayMidjourney(c *gin.Context) {
@@ -560,7 +902,7 @@ func RelayTask(c *gin.Context) {
 		}
 
 		if !taskErr.LocalError {
-			processChannelError(c,
+			processChannelError(c, relayInfo,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode))

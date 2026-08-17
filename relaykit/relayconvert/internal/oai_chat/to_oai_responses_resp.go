@@ -57,19 +57,26 @@ func ChatCompletionsResponseToResponsesResponse(resp *dto.OpenAITextResponse, id
 		out.IncompleteDetails = details
 	}
 
-	if text := choice.Message.StringContent(); text != "" {
+	text := choice.Message.StringContent()
+	refusal := choice.Message.GetRefusalContent()
+	if text != "" || refusal != "" {
+		content := make([]dto.ResponsesOutputContent, 0, 2)
+		if text != "" {
+			content = append(content, dto.ResponsesOutputContent{
+				Type:        "output_text",
+				Text:        text,
+				Annotations: []interface{}{},
+			})
+		}
+		if refusal != "" {
+			content = append(content, dto.ResponsesOutputContent{Type: "refusal", Refusal: refusal})
+		}
 		out.Output = append(out.Output, dto.ResponsesOutput{
-			Type:   responsesOutputTypeMessage,
-			ID:     fmt.Sprintf("%s_msg_0", id),
-			Status: responseOutputStatus(out),
-			Role:   "assistant",
-			Content: []dto.ResponsesOutputContent{
-				{
-					Type:        "output_text",
-					Text:        text,
-					Annotations: []interface{}{},
-				},
-			},
+			Type:    responsesOutputTypeMessage,
+			ID:      fmt.Sprintf("%s_msg_0", id),
+			Status:  responseOutputStatus(out),
+			Role:    "assistant",
+			Content: content,
 		})
 	}
 	if reasoning := choice.Message.GetReasoningContent(); reasoning != "" {

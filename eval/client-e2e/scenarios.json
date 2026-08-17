@@ -1,0 +1,209 @@
+[
+  {
+    "id": "messages-text",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "body": {"max_tokens": 32, "messages": [{"role": "user", "content": "Reply with the single word OK."}]}
+  },
+  {
+    "id": "messages-text-stream",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "stream": true,
+    "body": {"max_tokens": 32, "stream": true, "messages": [{"role": "user", "content": "Reply with the single word OK."}]}
+  },
+  {
+    "id": "chat-text",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "body": {"max_tokens": 32, "messages": [{"role": "user", "content": "Reply with the single word OK."}]}
+  },
+  {
+    "id": "chat-text-stream",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "stream": true,
+    "body": {"max_tokens": 32, "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "Reply with the single word OK."}]}
+  },
+  {
+    "id": "responses-text",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "body": {"max_output_tokens": 32, "input": "Reply with the single word OK."}
+  },
+  {
+    "id": "responses-text-stream",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "stream": true,
+    "body": {"max_output_tokens": 32, "stream": true, "input": "Reply with the single word OK."}
+  },
+  {
+    "id": "messages-tool",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "min_tool_calls": 1,
+    "body": {
+      "max_tokens": 128,
+      "messages": [{"role": "user", "content": "Use lookup_item for item alpha."}],
+      "tools": [{"name": "lookup_item", "description": "Look up a synthetic item", "input_schema": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}],
+      "tool_choice": {"type": "any"}
+    }
+  },
+  {
+    "id": "chat-tool",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "min_tool_calls": 1,
+    "body": {
+      "max_tokens": 128,
+      "messages": [{"role": "user", "content": "Use lookup_item for item alpha."}],
+      "tools": [{"type": "function", "function": {"name": "lookup_item", "description": "Look up a synthetic item", "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}}],
+      "tool_choice": "required"
+    }
+  },
+  {
+    "id": "responses-tool",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "min_tool_calls": 1,
+    "body": {
+      "max_output_tokens": 128,
+      "input": "Use lookup_item for item alpha.",
+      "tools": [{"type": "function", "name": "lookup_item", "description": "Look up a synthetic item", "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}],
+      "tool_choice": "required"
+    }
+  },
+  {
+    "id": "messages-parallel-tools",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "min_tool_calls": 2,
+    "body": {
+      "max_tokens": 192,
+      "messages": [{"role": "user", "content": "Use lookup_item once for alpha and once for beta. Return both tool calls together."}],
+      "tools": [{"name": "lookup_item", "description": "Look up one synthetic item", "input_schema": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}],
+      "tool_choice": {"type": "any"}
+    }
+  },
+  {
+    "id": "chat-parallel-tools",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "min_tool_calls": 2,
+    "body": {
+      "max_tokens": 192,
+      "parallel_tool_calls": true,
+      "messages": [{"role": "user", "content": "Use lookup_item once for alpha and once for beta. Return both tool calls together."}],
+      "tools": [{"type": "function", "function": {"name": "lookup_item", "description": "Look up one synthetic item", "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}}],
+      "tool_choice": "required"
+    }
+  },
+  {
+    "id": "responses-parallel-tools",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "min_tool_calls": 2,
+    "body": {
+      "max_output_tokens": 192,
+      "parallel_tool_calls": true,
+      "input": "Use lookup_item once for alpha and once for beta. Return both tool calls together.",
+      "tools": [{"type": "function", "name": "lookup_item", "description": "Look up one synthetic item", "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}],
+      "tool_choice": "required"
+    }
+  },
+  {
+    "id": "messages-tool-continuation",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "body": {
+      "max_tokens": 64,
+      "messages": [
+        {"role": "user", "content": "Use lookup_item for alpha, then summarize its result."},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_fixture_1", "name": "lookup_item", "input": {"item": "alpha"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_fixture_1", "content": "synthetic-result-alpha"}]}
+      ],
+      "tools": [{"name": "lookup_item", "description": "Look up one synthetic item", "input_schema": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}]
+    }
+  },
+  {
+    "id": "chat-tool-continuation",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "body": {
+      "max_tokens": 64,
+      "messages": [
+        {"role": "user", "content": "Use lookup_item for alpha, then summarize its result."},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "call_fixture_1", "type": "function", "function": {"name": "lookup_item", "arguments": "{\"item\":\"alpha\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_fixture_1", "content": "synthetic-result-alpha"}
+      ],
+      "tools": [{"type": "function", "function": {"name": "lookup_item", "description": "Look up one synthetic item", "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}}]
+    }
+  },
+  {
+    "id": "responses-tool-continuation",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "body": {
+      "max_output_tokens": 64,
+      "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "Use lookup_item for alpha, then summarize its result."}]},
+        {"type": "function_call", "call_id": "call_fixture_1", "name": "lookup_item", "arguments": "{\"item\":\"alpha\"}"},
+        {"type": "function_call_output", "call_id": "call_fixture_1", "output": "synthetic-result-alpha"}
+      ],
+      "tools": [{"type": "function", "name": "lookup_item", "description": "Look up one synthetic item", "parameters": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}]
+    }
+  },
+  {
+    "id": "messages-cache-5m",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "body": {
+      "max_tokens": 32,
+      "system": [{"type": "text", "text": "Stable synthetic prefix.", "cache_control": {"type": "ephemeral"}}],
+      "messages": [{"role": "user", "content": "Reply with OK."}]
+    }
+  },
+  {
+    "id": "chat-cache-5m",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "body": {
+      "max_tokens": 32,
+      "cache_control": {"type": "ephemeral"},
+      "messages": [{"role": "user", "content": "Reply with OK."}]
+    }
+  },
+  {
+    "id": "responses-cache-key",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "body": {
+      "max_output_tokens": 32,
+      "prompt_cache_key": "auto-route-e2e-stable-prefix",
+      "prompt_cache_retention": "24h",
+      "input": "Reply with OK."
+    }
+  },
+  {
+    "id": "messages-context-64k",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "synthetic_input_bytes": 65536,
+    "body": {"max_tokens": 16, "messages": [{"role": "user", "content": "synthetic"}]}
+  },
+  {
+    "id": "chat-context-64k",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "synthetic_input_bytes": 65536,
+    "body": {"max_tokens": 16, "messages": [{"role": "user", "content": "synthetic"}]}
+  },
+  {
+    "id": "responses-context-64k",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "synthetic_input_bytes": 65536,
+    "body": {"max_output_tokens": 16, "input": "synthetic"}
+  }
+]

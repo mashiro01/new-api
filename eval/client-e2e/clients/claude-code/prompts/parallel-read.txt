@@ -1,0 +1,1 @@
+Read README.md and calculator.go, preferably in parallel. Reply with only the fixture title and exported function name. Do not modify files.

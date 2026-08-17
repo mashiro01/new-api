@@ -1,0 +1,20 @@
+{
+  "identity": {
+    "experiment_id": "gate1-2026-08-13",
+    "harness_version": "client-e2e-v1",
+    "candidate_config_hash": "sha256:77d0d9859188fab871cd8cf483dd880c59277033194faeb737287c7d89c92671",
+    "router_image": "sha256:667c4d45e03fcee84d33792e6901fa3ac0e6a1f53e6a2674ecb1174e1decea64",
+    "router_config_hash": "sha256:ea48cc471b096b06290fdc444c1ef9403a57ea7ede96b5a6547d63e6999e71c4",
+    "router_threshold": "shadow-v1",
+    "taxonomy_version": "coding-v1"
+  },
+  "total": 15,
+  "passed": 15,
+  "protocols": ["anthropic-messages", "openai-chat", "openai-responses"],
+  "stream_cases": 3,
+  "tool_cases": 6,
+  "parallel_tool_cases": 3,
+  "physical_model_leaks": 0,
+  "truncated": 0,
+  "duration_ms": {"min": 1588, "median": 3008, "max": 3930}
+}

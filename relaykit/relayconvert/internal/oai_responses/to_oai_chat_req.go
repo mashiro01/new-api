@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 const (
@@ -25,6 +27,13 @@ const (
 )
 
 func ResponsesRequestToChatCompletionsRequest(req *dto.OpenAIResponsesRequest) (*dto.GeneralOpenAIRequest, error) {
+	return ResponsesRequestToChatCompletionsRequestWithOptions(req, &convmeta.Options{})
+}
+
+func ResponsesRequestToChatCompletionsRequestWithOptions(
+	req *dto.OpenAIResponsesRequest,
+	options *convmeta.Options,
+) (*dto.GeneralOpenAIRequest, error) {
 	if req == nil {
 		return nil, errors.New("request is nil")
 	}
@@ -103,6 +112,9 @@ func ResponsesRequestToChatCompletionsRequest(req *dto.OpenAIResponsesRequest) (
 			out.PromptCacheKey = promptCacheKey
 		}
 	}
+	if options != nil && options.PromptCacheOptionsSupported {
+		out.PromptCacheOptions = req.PromptCacheOptions
+	}
 
 	return out, nil
 }
@@ -122,7 +134,9 @@ func validateResponsesRequestChatUnsupportedFields(req *dto.OpenAIResponsesReque
 		unsupported = append(unsupported, "context_management")
 	}
 	if len(unsupported) > 0 {
-		return fmt.Errorf("responses to chat conversion does not support stateful fields: %s", strings.Join(unsupported, ", "))
+		return &types.RouteIneligibleError{
+			Reason: fmt.Sprintf("responses to chat conversion does not support stateful fields: %s", strings.Join(unsupported, ", ")),
+		}
 	}
 	return nil
 }
@@ -169,7 +183,7 @@ func responsesRequestMessagesToChat(req *dto.OpenAIResponsesRequest) ([]dto.Mess
 		}
 		return messages, nil
 	default:
-		return nil, fmt.Errorf("unsupported responses input type %q", kitutil.GetJsonType(req.Input))
+		return nil, types.NewRequestInvalidError("unsupported responses input type %q", kitutil.GetJsonType(req.Input))
 	}
 }
 
@@ -188,10 +202,14 @@ func responsesInputItemToChatMessages(item map[string]any, messages []dto.Messag
 			return nil, err
 		}
 		return appendToolCallToLastAssistant(messages, toolCall), nil
-	case responsesInputTypeFunctionCallOutput:
+	case responsesInputTypeFunctionCallOutput, responsesInputTypeCustomToolOutput:
 		callID := strings.TrimSpace(kitutil.Interface2String(item["call_id"]))
 		content := responseToolOutputToChatContent(item["output"])
 		return append(messages, dto.Message{Role: "tool", ToolCallId: callID, Content: content}), nil
+	case "", "message":
+		// Regular Responses message items carry their role/content directly.
+	default:
+		return nil, types.NewRequestInvalidError("unsupported responses input item type %q", itemType)
 	}
 
 	role := strings.TrimSpace(kitutil.Interface2String(item["role"]))
@@ -222,7 +240,7 @@ func responsesInputContentToChatContent(content any) (any, error) {
 		}
 		return responsesContentPartsToChatContent(parts)
 	default:
-		return content, nil
+		return nil, types.NewRequestInvalidError("unsupported responses message content type %T", content)
 	}
 }
 
@@ -234,9 +252,7 @@ func responsesContentPartsToChatContent(parts []any) (any, error) {
 	for _, rawPart := range parts {
 		part, ok := rawPart.(map[string]any)
 		if !ok {
-			onlyText = false
-			chatParts = append(chatParts, rawPart)
-			continue
+			return nil, types.NewRequestInvalidError("responses content part must be an object, got %T", rawPart)
 		}
 
 		partType := strings.TrimSpace(kitutil.Interface2String(part["type"]))
@@ -250,31 +266,37 @@ func responsesContentPartsToChatContent(parts []any) (any, error) {
 			})
 		case "input_image":
 			onlyText = false
+			imageURL, err := responsesImagePartToChatImageURL(part)
+			if err != nil {
+				return nil, err
+			}
 			chatParts = append(chatParts, map[string]any{
 				"type":      dto.ContentTypeImageURL,
-				"image_url": responsesImagePartToChatImageURL(part),
+				"image_url": imageURL,
 			})
 		case "input_file":
 			onlyText = false
-			chatParts = append(chatParts, map[string]any{
-				"type": dto.ContentTypeFile,
-				"file": responsesFilePartToChatFile(part),
-			})
+			filePart, err := responsesFilePartToChatMediaContent(part)
+			if err != nil {
+				return nil, err
+			}
+			chatParts = append(chatParts, filePart)
 		case "input_audio":
 			onlyText = false
-			chatParts = append(chatParts, map[string]any{
-				"type":        dto.ContentTypeInputAudio,
-				"input_audio": responsesPartPayload(part, "input_audio"),
-			})
+			audioPart, err := responsesAudioPartToChatMediaContent(part)
+			if err != nil {
+				return nil, err
+			}
+			chatParts = append(chatParts, audioPart)
 		case "input_video":
 			onlyText = false
-			chatParts = append(chatParts, map[string]any{
-				"type":      dto.ContentTypeVideoUrl,
-				"video_url": responsesVideoPartToChatVideoURL(part),
-			})
+			videoPart, err := responsesVideoPartToChatMediaContent(part)
+			if err != nil {
+				return nil, err
+			}
+			chatParts = append(chatParts, videoPart)
 		default:
-			onlyText = false
-			chatParts = append(chatParts, part)
+			return nil, types.NewRequestInvalidError("unsupported responses content part type %q", partType)
 		}
 	}
 
@@ -433,24 +455,48 @@ func RequestTextToChatResponseFormat(raw json.RawMessage) (*dto.ResponseFormat, 
 	return responsesRequestTextToChatResponseFormat(raw)
 }
 
-func responsesImagePartToChatImageURL(part map[string]any) any {
-	if imageURL, ok := part["image_url"]; ok {
-		return imageURL
-	}
+func responsesImagePartToChatImageURL(part map[string]any) (any, error) {
 	imageURL := map[string]any{}
-	for _, key := range []string{"url", "file_id", "detail"} {
-		if value, ok := part[key]; ok {
-			imageURL[key] = value
+	if value, ok := part["image_url"]; ok {
+		switch typed := value.(type) {
+		case string:
+			if strings.TrimSpace(typed) == "" {
+				return nil, types.NewRequestInvalidError("responses input_image image_url is empty")
+			}
+			imageURL["url"] = typed
+		case map[string]any:
+			for key, nestedValue := range typed {
+				imageURL[key] = nestedValue
+			}
+		default:
+			return nil, types.NewRequestInvalidError("responses input_image image_url has unsupported type %T", value)
 		}
 	}
-	if len(imageURL) == 0 {
-		return part
+	if _, ok := imageURL["url"]; !ok {
+		if url := strings.TrimSpace(kitutil.Interface2String(part["url"])); url != "" {
+			imageURL["url"] = url
+		}
 	}
-	return imageURL
+	if strings.TrimSpace(kitutil.Interface2String(imageURL["url"])) == "" {
+		return nil, types.NewRequestInvalidError("responses input_image is missing an image URL")
+	}
+	if detail := strings.TrimSpace(kitutil.Interface2String(part["detail"])); detail != "" {
+		imageURL["detail"] = detail
+	}
+	if mimeType := strings.TrimSpace(kitutil.Interface2String(part["mime_type"])); mimeType != "" {
+		imageURL["mime_type"] = mimeType
+	}
+	if len(imageURL) == 1 {
+		return imageURL["url"], nil
+	}
+	return imageURL, nil
 }
 
 func responsesFilePartToChatFile(part map[string]any) any {
 	if file, ok := part["file"]; ok {
+		if file == nil {
+			return nil
+		}
 		return file
 	}
 	file := map[string]any{}
@@ -460,9 +506,70 @@ func responsesFilePartToChatFile(part map[string]any) any {
 		}
 	}
 	if len(file) == 0 {
-		return part
+		return nil
 	}
 	return file
+}
+
+func responsesFilePartToChatMediaContent(part map[string]any) (dto.MediaContent, error) {
+	file := responsesFilePartToChatFile(part)
+	if file == nil {
+		return dto.MediaContent{}, types.NewRequestInvalidError("responses input_file is missing file data")
+	}
+	var typed dto.MessageFile
+	raw, err := kitutil.Marshal(file)
+	if err != nil {
+		return dto.MediaContent{}, err
+	}
+	if err := kitutil.Unmarshal(raw, &typed); err != nil {
+		return dto.MediaContent{}, err
+	}
+	if typed.FileId == "" && typed.FileData == "" && typed.FileName == "" {
+		return dto.MediaContent{}, types.NewRequestInvalidError("responses input_file has no supported file fields")
+	}
+	return dto.MediaContent{Type: dto.ContentTypeFile, File: &typed}, nil
+}
+
+func responsesAudioPartToChatMediaContent(part map[string]any) (dto.MediaContent, error) {
+	audio := responsesPartPayload(part, "input_audio")
+	if audio == nil {
+		return dto.MediaContent{}, types.NewRequestInvalidError("responses input_audio payload is missing")
+	}
+	var typed dto.MessageInputAudio
+	raw, err := kitutil.Marshal(audio)
+	if err != nil {
+		return dto.MediaContent{}, err
+	}
+	if err := kitutil.Unmarshal(raw, &typed); err != nil {
+		return dto.MediaContent{}, err
+	}
+	if typed.Data == "" || typed.Format == "" {
+		return dto.MediaContent{}, types.NewRequestInvalidError("responses input_audio payload is incomplete")
+	}
+	return dto.MediaContent{Type: dto.ContentTypeInputAudio, InputAudio: &typed}, nil
+}
+
+func responsesVideoPartToChatMediaContent(part map[string]any) (dto.MediaContent, error) {
+	video := responsesVideoPartToChatVideoURL(part)
+	if video == nil {
+		return dto.MediaContent{}, types.NewRequestInvalidError("responses input_video payload is missing")
+	}
+	var typed dto.MessageVideoUrl
+	if url, ok := video.(string); ok {
+		typed.Url = url
+	} else {
+		raw, err := kitutil.Marshal(video)
+		if err != nil {
+			return dto.MediaContent{}, err
+		}
+		if err := kitutil.Unmarshal(raw, &typed); err != nil {
+			return dto.MediaContent{}, err
+		}
+	}
+	if typed.Url == "" {
+		return dto.MediaContent{}, types.NewRequestInvalidError("responses input_video URL is empty")
+	}
+	return dto.MediaContent{Type: dto.ContentTypeVideoUrl, VideoUrl: &typed}, nil
 }
 
 func responsesVideoPartToChatVideoURL(part map[string]any) any {
@@ -490,6 +597,9 @@ func responsesPartPayload(part map[string]any, key string) any {
 			continue
 		}
 		payload[k] = value
+	}
+	if len(payload) == 0 {
+		return nil
 	}
 	return payload
 }

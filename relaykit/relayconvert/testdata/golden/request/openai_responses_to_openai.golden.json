@@ -59,5 +59,7 @@
         }
       }
     }
-  ]
+  ],
+  "prompt_cache_key": "mock-cache-key",
+  "prompt_cache_retention": "24h"
 }

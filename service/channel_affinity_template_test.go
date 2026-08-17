@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -261,6 +263,53 @@ func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 	require.False(t, ShouldSkipRetryAfterChannelAffinityFailure(ctx))
+}
+
+func TestAutoCandidateAffinityRoundTrip(t *testing.T) {
+	cacheKey := fmt.Sprintf("%s:auto-session-%d", channelAffinityCacheNamespace, time.Now().UnixNano())
+	ctx := buildChannelAffinityTemplateContextForTest(channelAffinityMeta{
+		CacheKey:   cacheKey,
+		TTLSeconds: 60,
+		ModelName:  "coding-auto",
+	})
+
+	RecordAutoCandidateAffinity(ctx, "quality")
+	candidateID, found := GetPreferredAutoCandidateByAffinity(ctx)
+
+	require.True(t, found)
+	require.Equal(t, "quality", candidateID)
+	key := common.Sha1([]byte("coding-auto\x00" + cacheKey))
+	t.Cleanup(func() { _, _ = getAutoCandidateAffinityCache().DeleteMany([]string{key}) })
+}
+
+func TestRecordChannelAffinityKeepsAutoChannelAsPublicAffinityTarget(t *testing.T) {
+	setting := operation_setting.GetChannelAffinitySetting()
+	require.NotNil(t, setting)
+	previousEnabled := setting.Enabled
+	previousSwitch := setting.SwitchOnSuccess
+	setting.Enabled = true
+	setting.SwitchOnSuccess = true
+	t.Cleanup(func() {
+		setting.Enabled = previousEnabled
+		setting.SwitchOnSuccess = previousSwitch
+	})
+
+	cacheKeySuffix := fmt.Sprintf("auto-public-target-%d", time.Now().UnixNano())
+	ctx := buildChannelAffinityTemplateContextForTest(channelAffinityMeta{
+		CacheKey:   channelAffinityCacheNamespace + ":" + cacheKeySuffix,
+		TTLSeconds: 60,
+		ModelName:  "coding-auto",
+	})
+	ctx.Set("channel_id", 42)
+	common.SetContextKey(ctx, constant.ContextKeyAutoRoutePlan, true)
+
+	RecordChannelAffinity(ctx, 10)
+
+	channelID, found, err := getChannelAffinityCache().Get(cacheKeySuffix)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, 10, channelID)
+	t.Cleanup(func() { _, _ = getChannelAffinityCache().DeleteMany([]string{cacheKeySuffix}) })
 }
 
 func TestChannelAffinityHitCodexTemplatePassHeadersEffective(t *testing.T) {

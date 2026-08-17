@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -119,6 +120,41 @@ func TestStreamStatus_HasErrors_Empty(t *testing.T) {
 	s := NewStreamStatus()
 	assert.False(t, s.HasErrors())
 	assert.Equal(t, 0, s.TotalErrorCount())
+}
+
+func TestStreamStatusValidateProtocolEndRejectsBareEOF(t *testing.T) {
+	t.Parallel()
+	status := NewStreamStatus()
+	status.SetEndReason(StreamEndReasonEOF, nil)
+	assert.ErrorIs(t, status.ValidateProtocolEnd(false), ErrStreamTerminatedUnexpectedly)
+	assert.ErrorIs(t, status.ValidateProtocolEnd(true), ErrStreamTerminatedUnexpectedly)
+
+	status.RecordTerminalEvent("message_stop", nil)
+	assert.NoError(t, status.ValidateProtocolEnd(true))
+
+	withDone := NewStreamStatus()
+	withDone.SetEndReason(StreamEndReasonDone, nil)
+	assert.NoError(t, withDone.ValidateProtocolEnd(false))
+	withScannerError := NewStreamStatus()
+	scannerErr := errors.New("connection reset")
+	withScannerError.SetEndReason(StreamEndReasonScannerErr, scannerErr)
+	assert.ErrorIs(t, withScannerError.ValidateProtocolEnd(false), scannerErr)
+}
+
+func TestStreamStatusDistinguishesObservedTerminalFromFlush(t *testing.T) {
+	t.Parallel()
+	status := NewStreamStatus()
+
+	status.RecordTerminalObserved("response.completed")
+
+	assert.Equal(t, "response.completed", status.TerminalEvent)
+	assert.False(t, status.TerminalFlushAttempted)
+	assert.False(t, status.TerminalFlushSucceeded)
+
+	status.RecordTerminalEvent("response.completed", nil)
+
+	assert.True(t, status.TerminalFlushAttempted)
+	assert.True(t, status.TerminalFlushSucceeded)
 }
 
 func TestStreamStatus_HasErrors_NilSafe(t *testing.T) {

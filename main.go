@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
+	"github.com/QuantumNous/new-api/observability"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -55,6 +56,24 @@ func main() {
 	err := InitResources()
 	if err != nil {
 		common.FatalLog("failed to initialize resources: " + err.Error())
+		return
+	}
+	langfuseShutdown, langfuseEnabled, langfuseErr := observability.InitLangfuse(context.Background())
+	if langfuseErr != nil {
+		common.SysError("failed to initialize Langfuse observability: " + langfuseErr.Error())
+	} else if langfuseEnabled {
+		common.SysLog("Langfuse observability enabled for auto routes")
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := langfuseShutdown(ctx); err != nil {
+				common.SysError("failed to flush Langfuse observations: " + err.Error())
+			}
+		}()
+	}
+	batchUpdateEnabled := os.Getenv("BATCH_UPDATE_ENABLED") == "true"
+	if common.BillingLedgerEnabled && batchUpdateEnabled {
+		common.FatalLog("BILLING_LEDGER_ENABLED and BATCH_UPDATE_ENABLED cannot be enabled together")
 		return
 	}
 
@@ -151,7 +170,7 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 
-	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
+	if batchUpdateEnabled {
 		common.BatchUpdateEnabled = true
 		common.SysLog("batch update enabled with interval " + strconv.Itoa(common.BatchUpdateInterval) + "s")
 		model.InitBatchUpdater()
@@ -337,6 +356,9 @@ func InitResources() error {
 	// Initialize Redis
 	err = common.InitRedisClient()
 	if err != nil {
+		return err
+	}
+	if err = service.InitVirtualCache(); err != nil {
 		return err
 	}
 

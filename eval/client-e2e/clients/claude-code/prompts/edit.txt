@@ -1,0 +1,1 @@
+Add a Sub(a, b int) int function to calculator.go and a deterministic unit test. Run no commands. Keep the change minimal.

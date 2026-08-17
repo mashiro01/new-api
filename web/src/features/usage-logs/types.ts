@@ -113,6 +113,81 @@ export interface ToolSurchargeItem {
   price: number
 }
 
+export type RequestDispositionAction =
+  | 'preserve'
+  | 'translate'
+  | 'drop'
+  | 'reject'
+  | string
+
+export interface RequestFieldDisposition {
+  path: string
+  destination_path?: string
+  stage: string
+  action: RequestDispositionAction
+  reason_code: string
+}
+
+export interface RequestAttempt {
+  attempt_id: string
+  attempt_index: number
+  provider_family?: string
+  dialect?: string
+  source_format: string
+  target_format?: string
+  mode?: string
+  failure_scope: string
+  converter_ids?: string[]
+  cache_field_paths_present?: string[]
+  disposition_stages?: RequestFieldDisposition[]
+  final_dispositions?: RequestFieldDisposition[]
+  transport_calls: number
+  outcome: string
+  final_request_format?: string
+}
+
+export interface AutoRouteInfo {
+  virtual_model: string
+  planner: string
+  selected_candidate: string
+  reason: string
+  switched: boolean
+  error_code?: string
+  requirements?: {
+    input_tokens?: number
+    max_output_tokens?: number
+    tools?: boolean
+    parallel_tools?: boolean
+    structured_output?: boolean
+    reasoning?: boolean
+    streaming?: boolean
+  }
+  rejections?: Array<{
+    candidate: string
+    reasons: string[]
+  }>
+  semantic_shadow?: {
+    status: string
+    candidate?: string
+    agrees?: boolean
+    category?: string
+    decision?: string
+    complexity?: string
+    advice_version?: string
+    advice_category?: string
+    suggested_thinking_mode?: string
+    suggested_effort?: string
+    advice_applied?: boolean
+    advice_apply_reason?: string
+    confidence?: number
+    latency_ms?: number
+    prompt_truncated?: boolean
+    replay_id?: string
+    signals?: Array<{ type: string; name: string }>
+    matched_rules?: string[]
+  }
+}
+
 export interface LogOtherData {
   admin_info?: {
     is_multi_key?: boolean
@@ -121,6 +196,7 @@ export interface LogOtherData {
     local_count_tokens?: boolean
     usage_billing_path?: UsageBillingPath | string
     channel_affinity?: ChannelAffinityInfo
+    auto_route?: AutoRouteInfo
     // Top-up audit fields (type=1, admin only)
     payment_method?: string
     callback_payment_method?: string
@@ -163,6 +239,7 @@ export interface LogOtherData {
   user_agent?: string
   request_path?: string
   request_conversion?: string[]
+  request_attempts?: RequestAttempt[]
   ws?: boolean
   audio?: boolean
   audio_input?: number

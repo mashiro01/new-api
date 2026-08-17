@@ -1,11 +1,14 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
+
+var ErrStreamTerminatedUnexpectedly = errors.New("upstream stream ended without a protocol terminal event")
 
 type StreamEndReason string
 
@@ -29,13 +32,46 @@ type StreamErrorEntry struct {
 }
 
 type StreamStatus struct {
-	EndReason StreamEndReason
-	EndError  error
-	endOnce   sync.Once
+	EndReason              StreamEndReason
+	EndError               error
+	endOnce                sync.Once
+	TerminalEvent          string
+	TerminalFlushAttempted bool
+	TerminalFlushSucceeded bool
+	HandlerReturned        bool
 
 	mu         sync.Mutex
 	Errors     []StreamErrorEntry
 	ErrorCount int
+}
+
+func (s *StreamStatus) RecordHandlerReturn() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.HandlerReturned = true
+}
+
+func (s *StreamStatus) RecordTerminalEvent(event string, flushErr error) {
+	if s == nil || event == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TerminalEvent = event
+	s.TerminalFlushAttempted = true
+	s.TerminalFlushSucceeded = flushErr == nil
+}
+
+func (s *StreamStatus) RecordTerminalObserved(event string) {
+	if s == nil || event == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TerminalEvent = event
 }
 
 func NewStreamStatus() *StreamStatus {
@@ -92,6 +128,30 @@ func (s *StreamStatus) IsNormalEnd() bool {
 	return s.EndReason == StreamEndReasonDone ||
 		s.EndReason == StreamEndReasonEOF ||
 		s.EndReason == StreamEndReasonHandlerStop
+}
+
+// ValidateProtocolEnd distinguishes transport EOF from a protocol-complete
+// stream. EOF alone is never sufficient for Agent protocols.
+func (s *StreamStatus) ValidateProtocolEnd(requireTerminalEvent bool) error {
+	if s == nil {
+		return ErrStreamTerminatedUnexpectedly
+	}
+	if s.EndError != nil {
+		return s.EndError
+	}
+	if requireTerminalEvent {
+		s.mu.Lock()
+		terminalEvent := s.TerminalEvent
+		s.mu.Unlock()
+		if terminalEvent == "" {
+			return ErrStreamTerminatedUnexpectedly
+		}
+		return nil
+	}
+	if s.EndReason != StreamEndReasonDone {
+		return ErrStreamTerminatedUnexpectedly
+	}
+	return nil
 }
 
 func (s *StreamStatus) Summary() string {

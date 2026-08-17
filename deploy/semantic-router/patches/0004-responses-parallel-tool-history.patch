@@ -1,0 +1,82 @@
+diff --git a/src/semantic-router/pkg/responseapi/translator.go b/src/semantic-router/pkg/responseapi/translator.go
+--- a/src/semantic-router/pkg/responseapi/translator.go
++++ b/src/semantic-router/pkg/responseapi/translator.go
+@@ -264,7 +264,28 @@ func (t *Translator) parseInput(input json.RawMessage) ([]openai.ChatCompletionM
+ 	}
+ 
+ 	var messages []openai.ChatCompletionMessageParamUnion
+-	for _, item := range items {
++	for i := 0; i < len(items); i++ {
++		item := items[i]
++		if item.Type == ItemTypeFunctionCall {
++			toolCalls := make([]openai.ChatCompletionMessageToolCallParam, 0, 1)
++			for ; i < len(items) && items[i].Type == ItemTypeFunctionCall; i++ {
++				call := items[i]
++				toolCalls = append(toolCalls, openai.ChatCompletionMessageToolCallParam{
++					ID:   call.CallID,
++					Type: "function",
++					Function: openai.ChatCompletionMessageToolCallFunctionParam{
++						Name:      call.Name,
++						Arguments: call.Arguments,
++					},
++				})
++			}
++			messages = append(messages, openai.ChatCompletionMessageParamUnion{
++				OfAssistant: &openai.ChatCompletionAssistantMessageParam{ToolCalls: toolCalls},
++			})
++			i--
++			continue
++		}
++
+ 		msg, err := t.inputItemToMessage(item)
+ 		if err != nil {
+ 			continue
+diff --git a/src/semantic-router/pkg/responseapi/translator_test.go b/src/semantic-router/pkg/responseapi/translator_test.go
+--- a/src/semantic-router/pkg/responseapi/translator_test.go
++++ b/src/semantic-router/pkg/responseapi/translator_test.go
+@@ -2,6 +2,7 @@ package responseapi
+ 
+ import (
+ 	"encoding/json"
++	"fmt"
+ 	"testing"
+ 
+ 	"github.com/openai/openai-go"
+@@ -179,6 +180,37 @@ func TestTranslateToCompletionRequest_WithToolTurnInput(t *testing.T) {
+ 	assert.Equal(t, "main.go", result.Messages[2].OfTool.Content.OfString.Value)
+ }
+ 
++func TestTranslateToCompletionRequest_GroupsParallelToolCalls(t *testing.T) {
++	tr := NewTranslator()
++	req := &ResponseAPIRequest{
++		Model: "gpt-4o",
++		Input: json.RawMessage(`[
++			{"role":"user","content":"Inspect these files"},
++			{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"a.go\"}"},
++			{"type":"function_call","call_id":"call_2","name":"read_file","arguments":"{\"path\":\"b.go\"}"},
++			{"type":"function_call","call_id":"call_3","name":"read_file","arguments":"{\"path\":\"c.go\"}"},
++			{"type":"function_call_output","call_id":"call_1","output":"a"},
++			{"type":"function_call_output","call_id":"call_2","output":"b"},
++			{"type":"function_call_output","call_id":"call_3","output":"c"}
++		]`),
++	}
++
++	result, err := tr.TranslateToCompletionRequest(req, nil)
++	require.NoError(t, err)
++
++	require.Len(t, result.Messages, 5)
++	require.NotNil(t, result.Messages[1].OfAssistant)
++	require.Len(t, result.Messages[1].OfAssistant.ToolCalls, 3)
++	for i, call := range result.Messages[1].OfAssistant.ToolCalls {
++		assert.Equal(t, fmt.Sprintf("call_%d", i+1), call.ID)
++		assert.Equal(t, "read_file", call.Function.Name)
++	}
++	for i := 0; i < 3; i++ {
++		require.NotNil(t, result.Messages[i+2].OfTool)
++		assert.Equal(t, fmt.Sprintf("call_%d", i+1), result.Messages[i+2].OfTool.ToolCallID)
++	}
++}
++
+ func TestTranslateToCompletionRequest_ImageGenToolStripped(t *testing.T) {
+ 	tr := NewTranslator()
+ 	req := &ResponseAPIRequest{

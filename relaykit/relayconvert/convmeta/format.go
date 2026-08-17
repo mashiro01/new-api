@@ -13,6 +13,10 @@ func GuessRelayFormatFromRequest(req any) (types.RelayFormat, bool) {
 		return types.RelayFormatOpenAI, true
 	case *dto.OpenAIResponsesRequest, dto.OpenAIResponsesRequest:
 		return types.RelayFormatOpenAIResponses, true
+	case *dto.OpenAIResponsesCompactionRequest, dto.OpenAIResponsesCompactionRequest:
+		// Compaction uses the Responses wire contract after the endpoint-specific
+		// request is normalized by ResponsesHelper.
+		return types.RelayFormatOpenAIResponses, true
 	case *dto.ClaudeRequest, dto.ClaudeRequest:
 		return types.RelayFormatClaude, true
 	case *dto.GeminiChatRequest, dto.GeminiChatRequest:

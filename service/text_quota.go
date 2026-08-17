@@ -396,16 +396,31 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
-	billingUsage := effectiveBillingUsage(usage)
+	providerBillingUsage := effectiveBillingUsage(usage)
+	if err := CommitVirtualCache(ctx, relayInfo); err != nil {
+		logger.LogWarn(ctx, "virtual cache commit degraded: "+err.Error())
+	}
+	billingUsage := virtualCacheBillingUsage(relayInfo, providerBillingUsage)
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
 	if originUsage != nil {
-		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
+		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, providerBillingUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
+	providerPromptTokens, providerCompletionTokens, providerReasoningTokens := 0, 0, 0
+	providerCacheReadTokens, providerCacheWriteTokens := 0, 0
+	if providerBillingUsage != nil {
+		providerPromptTokens = providerBillingUsage.PromptTokens
+		providerCompletionTokens = providerBillingUsage.CompletionTokens
+		providerReasoningTokens = providerBillingUsage.CompletionTokenDetails.ReasoningTokens
+		providerCacheReadTokens = providerBillingUsage.PromptTokensDetails.CachedTokens
+		providerCacheWriteTokens = providerBillingUsage.PromptTokensDetails.CacheCreationTokensTotal()
+	}
+	relayInfo.SetCurrentRequestAttemptUsage(providerPromptTokens, providerCompletionTokens, providerReasoningTokens,
+		providerCacheReadTokens, providerCacheWriteTokens, 0)
 
 	var tieredResult *billingexpr.TieredResult
 	tieredBillingApplied := false
@@ -440,16 +455,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, fmt.Sprintf("Audio Input 花费 %s", logger.LogQuota(common.QuotaFromDecimal(q))))
 	}
 
-	if !summary.hasBillableUsage() {
+	recordUsage := summary.hasBillableUsage()
+	if !recordUsage {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
 		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
-		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
-	}
-
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
 	}
 
 	logModel := summary.ModelName
@@ -523,7 +532,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
-	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
+	logParams := model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,
 		CompletionTokens: summary.CompletionTokens,
@@ -536,7 +545,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		IsStream:         relayInfo.IsStream,
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
-	})
+	}
+	if err := SettleBillingWithConsumeLog(ctx, relayInfo, summary.Quota, recordUsage, logParams); err != nil {
+		logger.LogError(ctx, "error settling billing: "+err.Error())
+	}
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))
 	})

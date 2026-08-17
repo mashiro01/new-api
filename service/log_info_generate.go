@@ -12,6 +12,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/routeplan"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -85,7 +86,9 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	}
 	if relayInfo.IsModelMapped {
 		other["is_model_mapped"] = true
-		other["upstream_model_name"] = relayInfo.UpstreamModelName
+		if _, isAuto := common.GetContextKeyType[routeplan.AuditRecord](ctx, constant.ContextKeyAutoRoutePlan); !isAuto {
+			other["upstream_model_name"] = relayInfo.UpstreamModelName
+		}
 	}
 
 	isSystemPromptOverwritten := common.GetContextKeyBool(ctx, constant.ContextKeySystemPromptOverride)
@@ -107,15 +110,218 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	}
 
 	AppendChannelAffinityAdminInfo(ctx, adminInfo)
+	AppendAutoRoutePlanAdminInfo(ctx, adminInfo)
+	appendVirtualCacheAdminInfo(relayInfo, adminInfo)
+	if _, isAuto := common.GetContextKeyType[routeplan.AuditRecord](ctx, constant.ContextKeyAutoRoutePlan); isAuto && relayInfo.IsModelMapped {
+		adminInfo["upstream_model_name"] = relayInfo.UpstreamModelName
+	}
 
 	other["admin_info"] = adminInfo
 	appendRequestPath(ctx, relayInfo, other)
+	appendRequestAttempts(relayInfo, other)
 	appendRequestConversionChain(relayInfo, other)
 	appendFinalRequestFormat(relayInfo, other)
 	appendBillingInfo(relayInfo, other)
 	appendParamOverrideInfo(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
+	if _, isAuto := common.GetContextKeyType[routeplan.AuditRecord](ctx, constant.ContextKeyAutoRoutePlan); isAuto {
+		for _, key := range []string{"request_attempts", "request_conversion", "claude"} {
+			if value, exists := other[key]; exists {
+				adminInfo[key] = value
+				delete(other, key)
+			}
+		}
+	}
 	return other
+}
+
+func appendVirtualCacheAdminInfo(relayInfo *relaycommon.RelayInfo, adminInfo map[string]interface{}) {
+	if relayInfo == nil || adminInfo == nil || relayInfo.VirtualCacheQuote == nil {
+		return
+	}
+	quote := relayInfo.VirtualCacheQuote
+	evidence := map[string]interface{}{
+		"policy_revision":    VirtualCachePolicyRevision,
+		"tokenizer_revision": VirtualCacheTokenizerRevision,
+		"prefix_hash":        quote.PrefixHash,
+		"status":             quote.Status,
+		"total_tokens":       quote.TotalTokens,
+		"read_tokens":        quote.ReadTokens,
+		"write_tokens":       quote.WriteTokens,
+		"degraded":           relayInfo.VirtualCacheDegraded,
+	}
+	for index := len(relayInfo.RequestAttempts) - 1; index >= 0; index-- {
+		attempt := relayInfo.RequestAttempts[index]
+		if attempt.Outcome != relaycommon.RequestAttemptOutcomeSuccess && attempt.Outcome != "" {
+			continue
+		}
+		evidence["provider_read_tokens"] = attempt.CacheReadTokens
+		evidence["provider_write_tokens"] = attempt.CacheWriteTokens5m + attempt.CacheWriteTokens1h
+		break
+	}
+	adminInfo["virtual_cache"] = evidence
+}
+
+// AppendAutoRoutePlanAdminInfo attaches the routing decision to admin-only log
+// metadata. It deliberately omits physical model names and channel IDs.
+func AppendAutoRoutePlanAdminInfo(ctx *gin.Context, adminInfo map[string]interface{}) {
+	if ctx == nil || adminInfo == nil {
+		return
+	}
+	record, ok := common.GetContextKeyType[routeplan.AuditRecord](ctx, constant.ContextKeyAutoRoutePlan)
+	if !ok {
+		return
+	}
+	plan := record.Plan
+	selectedCandidate := plan.Selected.CandidateID
+	if plan.Semantic != nil && plan.Semantic.CandidateID != "" {
+		selectedCandidate = plan.Semantic.CandidateID
+	}
+	rejections := make([]map[string]interface{}, 0, len(plan.Rejections))
+	for _, rejection := range plan.Rejections {
+		reasons := make([]string, 0, len(rejection.Reasons))
+		for _, reason := range rejection.Reasons {
+			reasons = append(reasons, string(reason))
+		}
+		rejections = append(rejections, map[string]interface{}{
+			"candidate": rejection.CandidateID,
+			"reasons":   reasons,
+		})
+	}
+	observations := make([]map[string]interface{}, 0, len(plan.Observations))
+	for _, observation := range plan.Observations {
+		reasons := make([]string, 0, len(observation.Reasons))
+		for _, reason := range observation.Reasons {
+			reasons = append(reasons, string(reason))
+		}
+		observations = append(observations, map[string]interface{}{
+			"candidate": observation.CandidateID,
+			"reasons":   reasons,
+		})
+	}
+	autoRoute := map[string]interface{}{
+		"virtual_model":      plan.VirtualModel,
+		"planner":            plan.Planner,
+		"canonical_schema":   record.CanonicalSchema,
+		"canonical_revision": record.CanonicalRevision,
+		"selected_candidate": selectedCandidate,
+		"reason":             string(plan.Reason),
+		"switched":           plan.Switched,
+		"error_code":         record.ErrorCode,
+		"requirements": map[string]interface{}{
+			"ingress_protocol":        record.Requirements.IngressProtocol,
+			"input_tokens":            record.Requirements.InputTokens,
+			"max_output_tokens":       record.Requirements.MaxOutputTokens,
+			"tools":                   record.Requirements.Tools,
+			"parallel_tools":          record.Requirements.ParallelTools,
+			"structured_output":       record.Requirements.StructuredOutput,
+			"reasoning":               record.Requirements.Reasoning,
+			"requested_thinking_mode": record.Requirements.RequestedThinkingMode,
+			"thinking_mode":           record.Requirements.ThinkingMode,
+			"requested_effort":        record.Requirements.RequestedEffort,
+			"resolved_effort":         record.Requirements.ResolvedEffort,
+			"streaming":               record.Requirements.Streaming,
+		},
+		"rejections":           rejections,
+		"profile_observations": observations,
+	}
+	if record.RouteTotalLatencyMS != nil {
+		autoRoute["route_total_ms"] = *record.RouteTotalLatencyMS
+	}
+	if record.SelectionLatencyMS != nil {
+		autoRoute["selection_latency_ms"] = *record.SelectionLatencyMS
+	}
+	if runtime := plan.Runtime[selectedCandidate]; runtime.Samples > 0 || runtime.InFlight > 0 {
+		autoRoute["selected_runtime"] = map[string]interface{}{
+			"samples":                         runtime.Samples,
+			"e2e_samples":                     runtime.E2ESamples,
+			"ttft_samples":                    runtime.TTFTSamples,
+			"response_header_samples":         runtime.ResponseHeaderSamples,
+			"success_rate_bps":                runtime.SuccessRateBPS,
+			"provider_failure_rate_bps":       runtime.ProviderFailureRateBPS,
+			"rate_limited_rate_bps":           runtime.RateLimitedRateBPS,
+			"server_error_rate_bps":           runtime.ServerErrorRateBPS,
+			"average_response_header_ms":      runtime.AverageResponseHeaderMS,
+			"p95_ttft_ms":                     runtime.P95TTFTMS,
+			"p95_ttft_overflow":               runtime.P95TTFTOverflow,
+			"p95_e2e_ms":                      runtime.P95E2EMS,
+			"p95_e2e_overflow":                runtime.P95E2EOverflow,
+			"tpot_samples":                    runtime.TPOTSamples,
+			"p95_tpot_micros":                 runtime.P95TPOTMicros,
+			"p95_tpot_overflow":               runtime.P95TPOTOverflow,
+			"in_flight":                       runtime.InFlight,
+			"cache_hit_rate_bps":              runtime.CacheHitRateBPS,
+			"throughput_milli_tokens_per_sec": runtime.ThroughputMilliTokensPerSecond,
+			"long_samples":                    runtime.LongSamples,
+			"long_success_rate_bps":           runtime.LongSuccessRateBPS,
+			"long_e2e_samples":                runtime.LongE2ESamples,
+			"long_p95_e2e_ms":                 runtime.LongP95E2EMS,
+			"long_p95_e2e_overflow":           runtime.LongP95E2EOverflow,
+			"long_tpot_samples":               runtime.LongTPOTSamples,
+			"long_p95_tpot_micros":            runtime.LongP95TPOTMicros,
+			"long_p95_tpot_overflow":          runtime.LongP95TPOTOverflow,
+			"capacity_known":                  runtime.CapacityLimit > 0,
+			"capacity_active":                 runtime.CapacityActive,
+			"capacity_limit":                  runtime.CapacityLimit,
+			"capacity_headroom_bps":           runtime.CapacityHeadroomBPS(),
+			"retry_after_until_ms":            runtime.RetryAfterUntilMS,
+			"durable_evidence":                runtime.DurableEvidence,
+			"evidence_truncated":              runtime.EvidenceTruncated,
+		}
+	}
+	semantic := plan.Semantic
+	if semantic != nil {
+		semanticInfo := map[string]interface{}{
+			"status":            semantic.Status,
+			"candidate":         semantic.CandidateID,
+			"agrees":            semantic.Agrees,
+			"category":          semantic.Category,
+			"confidence":        semantic.Confidence,
+			"prompt_truncated":  semantic.PromptTruncated,
+			"ranked_candidates": semantic.RankedCandidates,
+		}
+		if record.RouteTotalLatencyMS != nil {
+			semanticInfo["latency_ms"] = *record.RouteTotalLatencyMS
+		}
+		if semantic.Decision != "" {
+			semanticInfo["decision"] = semantic.Decision
+		}
+		if semantic.Complexity != "" {
+			semanticInfo["complexity"] = semantic.Complexity
+		}
+		if semantic.AdviceVersion != "" {
+			semanticInfo["advice_version"] = semantic.AdviceVersion
+		}
+		if semantic.AdviceCategory != "" {
+			semanticInfo["advice_category"] = semantic.AdviceCategory
+		}
+		if semantic.SuggestedThinkingMode != "" {
+			semanticInfo["suggested_thinking_mode"] = semantic.SuggestedThinkingMode
+		}
+		if semantic.SuggestedEffort != "" {
+			semanticInfo["suggested_effort"] = semantic.SuggestedEffort
+		}
+		if semantic.Applied {
+			semanticInfo["advice_applied"] = true
+		}
+		if semantic.ApplyReason != "" {
+			semanticInfo["advice_apply_reason"] = semantic.ApplyReason
+		}
+		if semantic.ReplayID != "" {
+			semanticInfo["replay_id"] = semantic.ReplayID
+		}
+		if len(semantic.Signals) > 0 {
+			semanticInfo["signals"] = semantic.Signals
+		}
+		if len(semantic.MatchedRules) > 0 {
+			semanticInfo["matched_rules"] = semantic.MatchedRules
+		}
+		if semantic.OperationalDecision != nil {
+			semanticInfo["operational_decision"] = semantic.OperationalDecision
+		}
+		autoRoute["semantic_shadow"] = semanticInfo
+	}
+	adminInfo["auto_route"] = autoRoute
 }
 
 func appendParamOverrideInfo(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
@@ -138,6 +344,12 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other map[string]inter
 		"status":     status,
 		"end_reason": string(ss.EndReason),
 	}
+	if ss.TerminalEvent != "" {
+		streamInfo["terminal_event"] = ss.TerminalEvent
+		streamInfo["terminal_flush_attempted"] = ss.TerminalFlushAttempted
+		streamInfo["terminal_flush_succeeded"] = ss.TerminalFlushSucceeded
+	}
+	streamInfo["handler_returned"] = ss.HandlerReturned
 	if ss.EndError != nil {
 		streamInfo["end_error"] = ss.EndError.Error()
 	}
@@ -206,15 +418,26 @@ func appendBillingInfo(relayInfo *relaycommon.RelayInfo, other map[string]interf
 	}
 }
 
+func appendRequestAttempts(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
+	if relayInfo == nil || other == nil || len(relayInfo.RequestAttempts) == 0 {
+		return
+	}
+	other["request_attempts"] = relayInfo.RequestAttempts
+}
+
 func appendRequestConversionChain(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
 	if relayInfo == nil || other == nil {
 		return
 	}
-	if len(relayInfo.RequestConversionChain) == 0 {
+	formats := relayInfo.RequestConversionChain
+	if len(relayInfo.RequestAttempts) > 0 {
+		formats = relayInfo.SuccessfulRequestConversion()
+	}
+	if len(formats) == 0 {
 		return
 	}
-	chain := make([]string, 0, len(relayInfo.RequestConversionChain))
-	for _, f := range relayInfo.RequestConversionChain {
+	chain := make([]string, 0, len(formats))
+	for _, f := range formats {
 		switch f {
 		case types.RelayFormatOpenAI:
 			chain = append(chain, "OpenAI Compatible")

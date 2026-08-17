@@ -1,0 +1,278 @@
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 5de48af..15adaa3 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -30,6 +30,7 @@ import (
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/embedding"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/observability/logging"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/promptcompression"
+ )
+ 
+ var ErrRouterDCUnavailable = errors.New("router_dc unavailable")
+@@ -94,6 +95,15 @@ type RouterDCConfig struct {
+ 	UseCapabilities bool `yaml:"use_capabilities,omitempty"`
+ 
+ 	EmbeddingCache *config.RouterDCEmbeddingCacheConfig `yaml:"embedding_cache,omitempty"`
++
++	SemanticViewCompression *RouterDCSemanticViewCompressionConfig `yaml:"semantic_view_compression,omitempty"`
++}
++
++type RouterDCSemanticViewCompressionConfig struct {
++	Revision     string `yaml:"revision"`
++	Profile      string `yaml:"profile"`
++	TargetTokens int    `yaml:"target_tokens"`
++	MaxTokens    int    `yaml:"max_tokens"`
+ }
+ 
+ // DefaultRouterDCConfig returns the default RouterDC configuration
+@@ -455,6 +464,15 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ 	if query == "" {
+ 		return r.embedSemanticText(ctx, contextText)
+ 	}
++	var err error
++	contextText, err = r.compressSemanticText(contextText)
++	if err != nil {
++		return nil, err
++	}
++	query, err = r.compressSemanticText(query)
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	contextChunks := splitSemanticRoutingText(contextText, routerDCSemanticChunkBytes)
+ 	currentChunks := splitSemanticRoutingText(query, routerDCSemanticChunkBytes)
+@@ -506,6 +524,10 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ // embedding window.
+ func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) ([]float32, error) {
+ 	viewStarted := time.Now()
++	text, err := r.compressSemanticText(strings.TrimSpace(text))
++	if err != nil {
++		return nil, err
++	}
+ 	chunks := splitSemanticRoutingText(text, routerDCSemanticChunkBytes)
+ 	RecordRouterDCStageDuration("semantic_view_build", time.Since(viewStarted))
+ 	if len(chunks) == 0 {
+@@ -524,6 +546,56 @@ func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) (
+ 	return pooled, err
+ }
+ 
++func (r *RouterDCSelector) compressSemanticText(text string) (string, error) {
++	compression := r.config.SemanticViewCompression
++	if compression == nil || compression.MaxTokens <= 0 {
++		return text, nil
++	}
++	if strings.TrimSpace(compression.Revision) == "" {
++		return "", fmt.Errorf("%w: semantic view compression revision is required", ErrRouterDCUnavailable)
++	}
++	originalTokens := estimateSemanticTokens(text)
++	if originalTokens <= compression.MaxTokens {
++		return text, nil
++	}
++	// Keep the extraction target separate from the conservative hard limit.
++	budget := compression.TargetTokens
++	if budget <= 0 || budget > compression.MaxTokens {
++		budget = compression.MaxTokens
++	}
++	compressedTokens := originalTokens
++	for range 8 {
++		result := promptcompression.Compress(
++			text,
++			promptcompression.ProfileConfig(compression.Profile, budget),
++		)
++		compressedTokens = estimateSemanticTokens(result.Compressed)
++		if result.Compressed != "" && compressedTokens <= compression.MaxTokens && compressedTokens < originalTokens {
++			return result.Compressed, nil
++		}
++		nextBudget := budget * compression.MaxTokens / max(1, compressedTokens)
++		if nextBudget >= budget {
++			nextBudget = budget - 1
++		}
++		if nextBudget <= 0 {
++			break
++		}
++		budget = nextBudget
++	}
++	return "", fmt.Errorf(
++		"%w: semantic view compression %q did not satisfy the %d-token estimate budget (%d -> %d)",
++		ErrRouterDCUnavailable,
++		compression.Revision,
++		compression.MaxTokens,
++		originalTokens,
++		compressedTokens,
++	)
++}
++
++func estimateSemanticTokens(text string) int {
++	return max(promptcompression.CountTokensApprox(text), (len(text)+3)/4)
++}
++
+ func poolSemanticChunkEmbeddings(ctx context.Context, chunks []string, embeddings [][]float32) ([]float32, error) {
+ 	var pooled []float64
+ 	var totalWeight float64
+diff --git a/src/semantic-router/pkg/config/selection_config.go b/src/semantic-router/pkg/config/selection_config.go
+index b8bf34a..85ebbd0 100644
+--- a/src/semantic-router/pkg/config/selection_config.go
++++ b/src/semantic-router/pkg/config/selection_config.go
+@@ -165,11 +165,19 @@ type RouterDCSelectionConfig struct {
+-	Temperature         float64                       `yaml:"temperature,omitempty"`
+-	DimensionSize       int                           `yaml:"dimension_size,omitempty"`
+-	MinSimilarity       float64                       `yaml:"min_similarity,omitempty"`
+-	UseQueryContrastive bool                          `yaml:"use_query_contrastive"`
+-	UseModelContrastive bool                          `yaml:"use_model_contrastive"`
+-	RequireDescriptions bool                          `yaml:"require_descriptions"`
+-	UseCapabilities     bool                          `yaml:"use_capabilities"`
+-	EmbeddingCache      *RouterDCEmbeddingCacheConfig `yaml:"embedding_cache,omitempty"`
++	Temperature             float64                                `yaml:"temperature,omitempty"`
++	DimensionSize           int                                    `yaml:"dimension_size,omitempty"`
++	MinSimilarity           float64                                `yaml:"min_similarity,omitempty"`
++	UseQueryContrastive     bool                                   `yaml:"use_query_contrastive"`
++	UseModelContrastive     bool                                   `yaml:"use_model_contrastive"`
++	RequireDescriptions     bool                                   `yaml:"require_descriptions"`
++	UseCapabilities         bool                                   `yaml:"use_capabilities"`
++	EmbeddingCache          *RouterDCEmbeddingCacheConfig          `yaml:"embedding_cache,omitempty"`
++	SemanticViewCompression *RouterDCSemanticViewCompressionConfig `yaml:"semantic_view_compression,omitempty"`
++}
++
++type RouterDCSemanticViewCompressionConfig struct {
++	Revision     string `yaml:"revision"`
++	Profile      string `yaml:"profile"`
++	TargetTokens int    `yaml:"target_tokens"`
++	MaxTokens    int    `yaml:"max_tokens"`
+ }
+ 
+ type RouterDCEmbeddingCacheConfig struct {
+diff --git a/src/semantic-router/pkg/extproc/router_selection.go b/src/semantic-router/pkg/extproc/router_selection.go
+index 6ddfc5e..8f04130 100644
+--- a/src/semantic-router/pkg/extproc/router_selection.go
++++ b/src/semantic-router/pkg/extproc/router_selection.go
+@@ -286,6 +286,14 @@ func buildRouterDCSelectionConfig(
+ 		UseCapabilities:     routerDCCfg.UseCapabilities,
+ 		EmbeddingCache:      routerDCCfg.EmbeddingCache,
+ 	}
++	if compression := routerDCCfg.SemanticViewCompression; compression != nil {
++		result.SemanticViewCompression = &selection.RouterDCSemanticViewCompressionConfig{
++			Revision:     compression.Revision,
++			Profile:      compression.Profile,
++			TargetTokens: compression.TargetTokens,
++			MaxTokens:    compression.MaxTokens,
++		}
++	}
+ 
+ 	if decisionCfg == nil {
+ 		return result
+@@ -299,6 +307,14 @@ func buildRouterDCSelectionConfig(
+ 	if decisionCfg.EmbeddingCache != nil {
+ 		result.EmbeddingCache = decisionCfg.EmbeddingCache
+ 	}
++	if compression := decisionCfg.SemanticViewCompression; compression != nil {
++		result.SemanticViewCompression = &selection.RouterDCSemanticViewCompressionConfig{
++			Revision:     compression.Revision,
++			Profile:      compression.Profile,
++			TargetTokens: compression.TargetTokens,
++			MaxTokens:    compression.MaxTokens,
++		}
++	}
+ 	return result
+ }
+ 
+diff --git a/src/semantic-router/pkg/extproc/router_selection_config_test.go b/src/semantic-router/pkg/extproc/router_selection_config_test.go
+index 077632a..8444a18 100644
+--- a/src/semantic-router/pkg/extproc/router_selection_config_test.go
++++ b/src/semantic-router/pkg/extproc/router_selection_config_test.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/selection"
++	"gopkg.in/yaml.v2"
+ )
+ 
+ func TestBuildModelSelectionConfigUsesDecisionScopedLearningState(t *testing.T) {
+@@ -132,6 +133,38 @@ func TestBuildModelSelectionConfigPreservesExplicitFalseOverrides(t *testing.T)
+ 	}
+ }
+ 
++func TestBuildRouterDCSelectionConfigPropagatesSemanticViewCompressionFromYAML(t *testing.T) {
++	var decisionCfg config.RouterDCSelectionConfig
++	err := yaml.Unmarshal([]byte(`
++semantic_view_compression:
++  revision: current-task-compressed-v1
++  profile: multi_turn
++  target_tokens: 512
++  max_tokens: 512
++`), &decisionCfg)
++	if err != nil {
++		t.Fatalf("unmarshal RouterDC config: %v", err)
++	}
++
++	cfg := config.DefaultGlobalConfig()
++	got := buildRouterDCSelectionConfig(&cfg, &decisionCfg)
++	if got.SemanticViewCompression == nil {
++		t.Fatal("expected semantic view compression config")
++	}
++	if got.SemanticViewCompression.Revision != "current-task-compressed-v1" {
++		t.Fatalf("revision = %q", got.SemanticViewCompression.Revision)
++	}
++	if got.SemanticViewCompression.Profile != "multi_turn" {
++		t.Fatalf("profile = %q", got.SemanticViewCompression.Profile)
++	}
++	if got.SemanticViewCompression.TargetTokens != 512 {
++		t.Fatalf("target_tokens = %d", got.SemanticViewCompression.TargetTokens)
++	}
++	if got.SemanticViewCompression.MaxTokens != 512 {
++		t.Fatalf("max_tokens = %d", got.SemanticViewCompression.MaxTokens)
++	}
++}
++
+ func TestBuildHybridSelectionConfigMergesDecisionOverrides(t *testing.T) {
+ 	cfg := config.DefaultGlobalConfig()
+ 
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index 0575e36..e52595d 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -161,6 +161,44 @@ func TestRouterDCCurrentTurnOutweighsCompleteContext(t *testing.T) {
+ 	assert.Greater(t, embedding[1], embedding[0])
+ }
+ 
++func TestRouterDCCompressesSemanticViewWithinConfiguredEstimateBudget(t *testing.T) {
++	selector := NewRouterDCSelector(&RouterDCConfig{
++		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{
++			Revision:  "current-task-compressed-v1",
++			Profile:   "multi_turn",
++			MaxTokens: 32,
++		},
++	})
++	var embedded string
++	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, text string) ([]float32, error) {
++		embedded = text
++		return []float32{1, 0}, nil
++	})
++
++	_, err := selector.embedSemanticText(t.Context(), strings.Repeat("Preserve billing invariants. ", 100))
++
++	require.NoError(t, err)
++	assert.LessOrEqual(t, estimateSemanticTokens(embedded), 32)
++}
++
++func TestRouterDCCompressionFailsClosedWhenInputCannotBeReduced(t *testing.T) {
++	selector := NewRouterDCSelector(&RouterDCConfig{
++		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{
++			Revision:  "current-task-compressed-v1",
++			Profile:   "multi_turn",
++			MaxTokens: 8,
++		},
++	})
++	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, text string) ([]float32, error) {
++		return []float32{1, 0}, nil
++	})
++
++	_, err := selector.embedSemanticText(t.Context(), strings.Repeat("unbroken", 100))
++
++	assert.ErrorIs(t, err, ErrRouterDCUnavailable)
++	assert.ErrorContains(t, err, "did not satisfy")
++}
++
+ func TestRouterDCChunksWithoutDroppingUTF8(t *testing.T) {
+ 	text := strings.Repeat("路由", routerDCSemanticChunkBytes)
+ 	chunks := splitSemanticRoutingText(text, routerDCSemanticChunkBytes)

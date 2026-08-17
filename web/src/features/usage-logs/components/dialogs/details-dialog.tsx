@@ -17,24 +17,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
-/*
-Copyright (C) 2023-2026 QuantumNous
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU Affero General Public License as
-published by the Free Software Foundation, either version 3 of the
-License, or (at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU Affero General Public License for more details.
-
-You should have received a copy of the GNU Affero General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
-
-For commercial licensing, please contact support@quantumnous.com
-*/
 import {
   Copy,
   Check,
@@ -82,7 +64,13 @@ import {
   isPerCallBilling,
   isTimingLogType,
 } from '../../lib/utils'
-import { USAGE_BILLING_PATH, type LogOtherData } from '../../types'
+import {
+  USAGE_BILLING_PATH,
+  type LogOtherData,
+  type AutoRouteInfo,
+  type RequestAttempt,
+  type RequestFieldDisposition,
+} from '../../types'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
 // to its i18n label key for display in the audit details.
@@ -470,6 +458,341 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   )
 }
 
+function requestAttemptTitle(attempt: RequestAttempt, t: TFunction): string {
+  return `${t('Attempt')} ${attempt.attempt_index + 1}: ${formatAttemptToken(
+    attempt.outcome,
+    t
+  )}`
+}
+
+function formatAttemptToken(value: string | undefined, t: TFunction): string {
+  if (!value) return '-'
+  return t(value.replaceAll('_', ' '))
+}
+
+function formatAttemptRoute(attempt: RequestAttempt): string {
+  const source = attempt.source_format || '-'
+  const target = attempt.target_format || attempt.final_request_format || '-'
+  return `${source} → ${target}`
+}
+
+function formatAttemptConverters(attempt: RequestAttempt): string {
+  if (!attempt.converter_ids || attempt.converter_ids.length === 0) {
+    return '-'
+  }
+  return attempt.converter_ids.join(' → ')
+}
+
+function formatDisposition(
+  disposition: RequestFieldDisposition,
+  t: TFunction
+): string {
+  const destination = disposition.destination_path
+    ? ` → ${disposition.destination_path}`
+    : ''
+  return `[${formatAttemptToken(disposition.stage, t)}] ${disposition.path}${destination}: ${formatAttemptToken(
+    disposition.action,
+    t
+  )} / ${formatAttemptToken(disposition.reason_code, t)}`
+}
+
+function RequestAttemptsDetails(props: {
+  attempts: RequestAttempt[]
+  t: TFunction
+}) {
+  if (props.attempts.length === 0) return null
+
+  return (
+    <div className='mt-2 min-w-0 space-y-2 border-t pt-2'>
+      <div className='text-muted-foreground text-xs font-medium'>
+        {props.t('Request Attempts')}
+      </div>
+      {props.attempts.map((attempt) => (
+        <div
+          key={attempt.attempt_id || attempt.attempt_index}
+          className='bg-background/60 min-w-0 space-y-1 rounded border p-2'
+        >
+          <div className='text-xs font-medium'>
+            {requestAttemptTitle(attempt, props.t)}
+          </div>
+          <DetailRow
+            label={props.t('Route')}
+            value={formatAttemptRoute(attempt)}
+            mono
+          />
+          {(attempt.provider_family || attempt.dialect) && (
+            <DetailRow
+              label={props.t('Provider')}
+              value={[attempt.provider_family, attempt.dialect]
+                .filter(Boolean)
+                .join(' / ')}
+              mono
+            />
+          )}
+          <DetailRow
+            label={props.t('Mode')}
+            value={formatAttemptToken(attempt.mode, props.t)}
+          />
+          <DetailRow
+            label={props.t('Failure Scope')}
+            value={formatAttemptToken(attempt.failure_scope, props.t)}
+          />
+          <DetailRow
+            label={props.t('Transport Calls')}
+            value={String(attempt.transport_calls)}
+            mono
+          />
+          <DetailRow
+            label={props.t('Converters')}
+            value={formatAttemptConverters(attempt)}
+            mono
+          />
+          {attempt.cache_field_paths_present &&
+            attempt.cache_field_paths_present.length > 0 && (
+              <DetailRow
+                label={props.t('Cache Fields')}
+                value={attempt.cache_field_paths_present.join(', ')}
+                mono
+              />
+            )}
+          {attempt.disposition_stages &&
+            attempt.disposition_stages.length > 0 && (
+              <div className='min-w-0 space-y-1'>
+                <div className='text-muted-foreground text-xs'>
+                  {props.t('Disposition Stages')}
+                </div>
+                <ul className='min-w-0 list-disc space-y-0.5 pl-4 text-xs'>
+                  {attempt.disposition_stages.map((disposition) => (
+                    <li
+                      key={`stage-${disposition.path}-${disposition.stage}-${disposition.action}-${disposition.reason_code}-${disposition.destination_path ?? ''}`}
+                      className='font-mono break-all sm:wrap-break-word'
+                    >
+                      {formatDisposition(disposition, props.t)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          {attempt.final_dispositions &&
+            attempt.final_dispositions.length > 0 && (
+              <div className='min-w-0 space-y-1'>
+                <div className='text-muted-foreground text-xs'>
+                  {props.t('Dispositions')}
+                </div>
+                <ul className='min-w-0 list-disc space-y-0.5 pl-4 text-xs'>
+                  {attempt.final_dispositions.map((disposition) => (
+                    <li
+                      key={`final-${disposition.path}-${disposition.stage}-${disposition.action}-${disposition.reason_code}-${disposition.destination_path ?? ''}`}
+                      className='font-mono break-all sm:wrap-break-word'
+                    >
+                      {formatDisposition(disposition, props.t)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function semanticShadowVariant(status: string): StatusBadgeProps['variant'] {
+  if (status === 'accepted') return 'green'
+  if (
+    status === 'low_confidence' ||
+    status === 'placeholder' ||
+    status === 'unknown_model'
+  ) {
+    return 'orange'
+  }
+  if (status === 'timeout' || status === 'unavailable') return 'red'
+  return 'neutral'
+}
+
+function semanticShadowStatusLabel(status: string, t: TFunction): string {
+  if (status === 'accepted') return t('Accepted')
+  if (status === 'low_confidence') return t('Low confidence')
+  if (status === 'placeholder') return t('Placeholder response')
+  if (status === 'unknown_model') return t('Unknown model')
+  if (status === 'timeout') return t('Timeout')
+  if (status === 'unavailable') return t('Unavailable')
+  if (status === 'invalid_response') return t('Invalid response')
+  if (status === 'empty_prompt') return t('Empty prompt')
+  return status.replaceAll('_', ' ')
+}
+
+function autoRouteReasonLabel(reason: string, t: TFunction): string {
+  if (reason === 'affinity_retained') return t('Affinity retained')
+  if (reason === 'default_candidate') return t('Default candidate')
+  if (reason === 'rank_fallback') return t('Rank fallback')
+  return reason.replaceAll('_', ' ')
+}
+
+function AutoRouteDetails(props: { route: AutoRouteInfo; t: TFunction }) {
+  const shadow = props.route.semantic_shadow
+  const agreement = shadow?.agrees
+
+  return (
+    <DetailSection
+      icon={<Route className='size-3.5' aria-hidden='true' />}
+      iconTone='info'
+      label={props.t('Auto Route')}
+    >
+      <DetailRow
+        label={props.t('Model')}
+        value={props.route.virtual_model}
+        mono
+      />
+      <DetailRow
+        label={props.t('Selected Candidate')}
+        value={props.route.selected_candidate || '-'}
+        mono
+      />
+      <DetailRow
+        label={props.t('Selection Reason')}
+        value={autoRouteReasonLabel(props.route.reason, props.t)}
+      />
+      {shadow && (
+        <div className='mt-2 min-w-0 space-y-1 border-t pt-2'>
+          <div className='text-muted-foreground text-xs font-medium'>
+            {props.t('Semantic Shadow')}
+          </div>
+          <DetailRow
+            label={props.t('Status')}
+            value={
+              <StatusBadge
+                label={semanticShadowStatusLabel(shadow.status, props.t)}
+                variant={semanticShadowVariant(shadow.status)}
+                size='sm'
+                copyable={false}
+              />
+            }
+          />
+          {shadow.candidate && (
+            <DetailRow
+              label={props.t('Recommended Candidate')}
+              value={shadow.candidate}
+              mono
+            />
+          )}
+          {agreement != null && (
+            <DetailRow
+              label={props.t('Agreement')}
+              value={props.t(agreement ? 'Matched' : 'Different')}
+            />
+          )}
+          {shadow.category && (
+            <DetailRow
+              label={props.t('Category')}
+              value={shadow.category}
+              mono
+            />
+          )}
+          {shadow.decision && (
+            <DetailRow
+              label={props.t('Decision')}
+              value={shadow.decision}
+              mono
+            />
+          )}
+          {shadow.complexity && (
+            <DetailRow
+              label={props.t('Complexity')}
+              value={shadow.complexity}
+              mono
+            />
+          )}
+          {shadow.advice_version && (
+            <DetailRow
+              label={props.t('Advice Version')}
+              value={shadow.advice_version}
+              mono
+            />
+          )}
+          {shadow.advice_category && (
+            <DetailRow
+              label={props.t('Advised Category')}
+              value={shadow.advice_category}
+              mono
+            />
+          )}
+          {shadow.suggested_thinking_mode && (
+            <DetailRow
+              label={props.t('Suggested Thinking')}
+              value={shadow.suggested_thinking_mode}
+              mono
+            />
+          )}
+          {shadow.suggested_effort && (
+            <DetailRow
+              label={props.t('Suggested Effort')}
+              value={shadow.suggested_effort}
+              mono
+            />
+          )}
+          {shadow.advice_version && (
+            <DetailRow
+              label={props.t('Advice Applied')}
+              value={props.t(shadow.advice_applied ? 'Yes' : 'No')}
+            />
+          )}
+          {shadow.advice_apply_reason && (
+            <DetailRow
+              label={props.t('Advice Apply Reason')}
+              value={shadow.advice_apply_reason}
+              mono
+            />
+          )}
+          {shadow.signals && shadow.signals.length > 0 && (
+            <DetailRow
+              label={props.t('Matched Signals')}
+              value={shadow.signals
+                .map((signal) => `${signal.type}:${signal.name}`)
+                .join(', ')}
+              mono
+            />
+          )}
+          {shadow.matched_rules && shadow.matched_rules.length > 0 && (
+            <DetailRow
+              label={props.t('Matched Rules')}
+              value={shadow.matched_rules.join(', ')}
+              mono
+            />
+          )}
+          {shadow.replay_id && (
+            <DetailRow
+              label={props.t('Replay ID')}
+              value={shadow.replay_id}
+              mono
+            />
+          )}
+          {shadow.confidence != null && (
+            <DetailRow
+              label={props.t('Confidence')}
+              value={`${(shadow.confidence * 100).toFixed(1)}%`}
+              mono
+            />
+          )}
+          {shadow.latency_ms != null && (
+            <DetailRow
+              label={props.t('Latency')}
+              value={`${shadow.latency_ms} ms`}
+              mono
+            />
+          )}
+          {shadow.prompt_truncated && (
+            <DetailRow
+              label={props.t('Prompt Truncated')}
+              value={props.t('Yes')}
+            />
+          )}
+        </div>
+      )}
+    </DetailSection>
+  )
+}
+
 interface DetailsDialogProps {
   log: UsageLog
   isAdmin: boolean
@@ -593,14 +916,23 @@ export function DetailsDialog(props: DetailsDialogProps) {
     other && Array.isArray(other.request_conversion)
       ? other.request_conversion.filter(Boolean)
       : []
+  const requestAttempts = Array.isArray(other?.request_attempts)
+    ? other.request_attempts
+    : []
   const conversionLabel =
     conversionChain.length <= 1
       ? t('Native format')
       : conversionChain.join(' -> ')
+  const conversionCopyText =
+    requestAttempts.length > 0
+      ? JSON.stringify(requestAttempts, null, 2)
+      : conversionLabel
   const showConversion =
     props.isAdmin &&
     props.log.type !== 6 &&
-    (other?.request_path || conversionChain.length > 0)
+    (other?.request_path ||
+      conversionChain.length > 0 ||
+      requestAttempts.length > 0)
 
   const useChannel = other?.admin_info?.use_channel
   const channelChain =
@@ -738,6 +1070,10 @@ export function DetailsDialog(props: DetailsDialogProps) {
           )}
         </div>
 
+        {props.isAdmin && adminInfo?.auto_route && (
+          <AutoRouteDetails route={adminInfo.auto_route} t={t} />
+        )}
+
         {/* Request conversion (admin only, not for refund) */}
         {showConversion && (
           <DetailSection label={t('Request Conversion')}>
@@ -746,11 +1082,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
                 variant='ghost'
                 size='sm'
                 className='absolute top-0 right-0 h-5 w-5 p-0'
-                onClick={() => copyToClipboard(conversionLabel)}
+                onClick={() => copyToClipboard(conversionCopyText)}
                 title={t('Copy to clipboard')}
                 aria-label={t('Copy to clipboard')}
               >
-                {copiedText === conversionLabel ? (
+                {copiedText === conversionCopyText ? (
                   <Check className='size-3 text-green-600' />
                 ) : (
                   <Copy className='size-3' />
@@ -773,6 +1109,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
                     {conversionLabel}
                   </span>
                 </div>
+                <RequestAttemptsDetails attempts={requestAttempts} t={t} />
               </div>
             </div>
           </DetailSection>

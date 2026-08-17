@@ -1,0 +1,108 @@
+diff --git a/src/semantic-router/pkg/extproc/recorder.go b/src/semantic-router/pkg/extproc/recorder.go
+index 86d269d..b924640 100644
+--- a/src/semantic-router/pkg/extproc/recorder.go
++++ b/src/semantic-router/pkg/extproc/recorder.go
+@@ -31,6 +31,7 @@ func (r *OpenAIRouter) logRoutingDecision(ctx *RequestContext, reasonCode string
+ 		"reasoning_enabled":  reasoningEnabled,
+ 		"reasoning_effort":   effortForMetrics,
+ 		"routing_latency_ms": ctx.RoutingLatencyMS,
++		"ranked_candidates":  ctx.VSRRankedModels,
+ 	})
+ 	metrics.RecordRoutingReasonCode(reasonCode, selectedModel)
+ }
+diff --git a/src/semantic-router/pkg/extproc/selection_ranking.go b/src/semantic-router/pkg/extproc/selection_ranking.go
+index a2aaf9c..27f19d4 100644
+--- a/src/semantic-router/pkg/extproc/selection_ranking.go
++++ b/src/semantic-router/pkg/extproc/selection_ranking.go
+@@ -11,8 +11,9 @@ import (
+ )
+ 
+ type rankedModelScore struct {
+-	Model string  `json:"model"`
+-	Score float64 `json:"score"`
++	Model    string   `json:"model"`
++	Score    float64  `json:"score"`
++	RawScore *float64 `json:"raw_score,omitempty"`
+ }
+ 
+ func recordSelectionRanking(
+@@ -45,8 +46,15 @@ func recordSelectionRanking(
+ 		if !exists || math.IsNaN(score) || math.IsInf(score, 0) {
+ 			return fmt.Errorf("candidate model %q has no finite score", model)
+ 		}
++		var rawScore *float64
++		if raw, exists := result.RawScores[model]; exists {
++			if math.IsNaN(raw) || math.IsInf(raw, 0) {
++				return fmt.Errorf("candidate model %q has a non-finite raw score", model)
++			}
++			rawScore = &raw
++		}
+ 		seen[model] = struct{}{}
+-		ranked = append(ranked, rankedModelScore{Model: model, Score: score})
++		ranked = append(ranked, rankedModelScore{Model: model, Score: score, RawScore: rawScore})
+ 	}
+ 
+ 	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].Score > ranked[j].Score })
+diff --git a/src/semantic-router/pkg/extproc/selection_ranking_test.go b/src/semantic-router/pkg/extproc/selection_ranking_test.go
+index f3ceba1..304fe3f 100644
+--- a/src/semantic-router/pkg/extproc/selection_ranking_test.go
++++ b/src/semantic-router/pkg/extproc/selection_ranking_test.go
+@@ -15,16 +15,23 @@ func TestRecordSelectionRankingOrdersAllCandidatesAndKeepsFinalSelectionFirst(t
+ 	selectionContext := &selection.SelectionContext{CandidateModels: []config.ModelRef{
+ 		{Model: "fast"}, {Model: "balanced"}, {Model: "quality"},
+ 	}}
+-	result := &selection.SelectionResult{AllScores: map[string]float64{
+-		"fast": 0.2, "balanced": 0.7, "quality": 0.1,
+-	}}
++	result := &selection.SelectionResult{
++		AllScores: map[string]float64{"fast": 0.2, "balanced": 0.7, "quality": 0.1},
++		RawScores: map[string]float64{"fast": 0.51, "balanced": 0.53, "quality": 0.52},
++	}
+ 
+ 	require.NoError(t, recordSelectionRanking(ctx, selectionContext, result, &config.ModelRef{Model: "quality"}))
+-	assert.Equal(t, []rankedModelScore{
+-		{Model: "quality", Score: 0.1},
+-		{Model: "balanced", Score: 0.7},
+-		{Model: "fast", Score: 0.2},
+-	}, ctx.VSRRankedModels)
++	require.Len(t, ctx.VSRRankedModels, 3)
++	assert.Equal(t, []string{"quality", "balanced", "fast"}, []string{
++		ctx.VSRRankedModels[0].Model, ctx.VSRRankedModels[1].Model, ctx.VSRRankedModels[2].Model,
++	})
++	assert.Equal(t, []float64{0.1, 0.7, 0.2}, []float64{
++		ctx.VSRRankedModels[0].Score, ctx.VSRRankedModels[1].Score, ctx.VSRRankedModels[2].Score,
++	})
++	for index, expected := range []float64{0.52, 0.53, 0.51} {
++		require.NotNil(t, ctx.VSRRankedModels[index].RawScore)
++		assert.Equal(t, expected, *ctx.VSRRankedModels[index].RawScore)
++	}
+ }
+ 
+ func TestRecordSelectionRankingRejectsIncompleteOrNonFiniteScores(t *testing.T) {
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index ad10101..d20ed23 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -490,6 +490,7 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 		Method:        MethodRouterDC,
+ 		Reasoning:     reasoning,
+ 		AllScores:     softmaxScores,
++		RawScores:     allScores,
+ 	}, nil
+ }
+ 
+diff --git a/src/semantic-router/pkg/selection/selector.go b/src/semantic-router/pkg/selection/selector.go
+index 51fa94a..722740f 100644
+--- a/src/semantic-router/pkg/selection/selector.go
++++ b/src/semantic-router/pkg/selection/selector.go
+@@ -282,6 +282,10 @@ type SelectionResult struct {
+ 	// AllScores maps each candidate model to its computed score
+ 	AllScores map[string]float64
+ 
++	// RawScores preserves selector-native scores before calibration or blending.
++	// It is optional because not every selector has a distinct raw score.
++	RawScores map[string]float64
++
+ 	// Prompt-helper telemetry is populated only by MethodPrompt.
+ 	HelperModel            string
+ 	HelperPromptTokens     int64

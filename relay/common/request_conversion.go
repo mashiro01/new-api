@@ -1,6 +1,7 @@
 package common
 
 import (
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -19,5 +20,22 @@ func AppendRequestConversionFromRequest(info *RelayInfo, req any) {
 	if !ok {
 		return
 	}
+	if attempt := info.CurrentRequestAttempt(); attempt != nil && attempt.TargetFormat != "" {
+		return
+	}
+	if result, err := relayconvert.ConvertRequest(nil, info, format, req); err == nil {
+		info.RecordRequestConversionResult(result)
+		return
+	}
 	info.AppendRequestConversion(format)
+	info.FinalRequestRelayFormat = format
+	if attempt := info.CurrentRequestAttempt(); attempt != nil {
+		attempt.TargetFormat = format
+		attempt.FinalRequestFormat = format
+		if format == info.RelayFormat {
+			attempt.Mode = "native"
+		} else {
+			attempt.Mode = "convert"
+		}
+	}
 }

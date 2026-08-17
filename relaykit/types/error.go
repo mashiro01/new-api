@@ -23,6 +23,17 @@ type ClaudeError struct {
 	Message string `json:"message,omitempty"`
 }
 
+type GeminiErrorDetail struct {
+	Reason string `json:"reason"`
+}
+
+type GeminiError struct {
+	Code    int                 `json:"code"`
+	Status  string              `json:"status"`
+	Message string              `json:"message"`
+	Details []GeminiErrorDetail `json:"details"`
+}
+
 type ErrorType string
 
 const (
@@ -39,6 +50,8 @@ type ErrorCode string
 
 const (
 	ErrorCodeInvalidRequest         ErrorCode = "invalid_request"
+	ErrorCodeNoCompatibleChannel    ErrorCode = "no_compatible_channel"
+	ErrorCodeAutoRouterUnavailable  ErrorCode = "auto_router_unavailable"
 	ErrorCodeSensitiveWordsDetected ErrorCode = "sensitive_words_detected"
 	ErrorCodeViolationFeeGrokCSAM   ErrorCode = "violation_fee.grok.csam"
 
@@ -174,7 +187,18 @@ func (e *NewAPIError) MaskSensitiveErrorWithStatusCode() string {
 }
 
 func (e *NewAPIError) SetMessage(message string) {
+	if e == nil {
+		return
+	}
 	e.Err = errors.New(message)
+	switch relayError := e.RelayError.(type) {
+	case OpenAIError:
+		relayError.Message = message
+		e.RelayError = relayError
+	case ClaudeError:
+		relayError.Message = message
+		e.RelayError = relayError
+	}
 }
 
 func (e *NewAPIError) ToOpenAIError() OpenAIError {
@@ -208,6 +232,22 @@ func (e *NewAPIError) ToOpenAIError() OpenAIError {
 		result.Message = string(e.errorType)
 	}
 	return result
+}
+
+func (e *NewAPIError) ToGeminiError() GeminiError {
+	status := "INTERNAL"
+	switch e.StatusCode {
+	case http.StatusBadRequest:
+		status = "INVALID_ARGUMENT"
+	case http.StatusServiceUnavailable:
+		status = "UNAVAILABLE"
+	}
+	return GeminiError{
+		Code:    e.StatusCode,
+		Status:  status,
+		Message: kitutil.MaskSensitiveInfo(e.Error()),
+		Details: []GeminiErrorDetail{{Reason: string(e.errorCode)}},
+	}
 }
 
 func (e *NewAPIError) ToClaudeError() ClaudeError {

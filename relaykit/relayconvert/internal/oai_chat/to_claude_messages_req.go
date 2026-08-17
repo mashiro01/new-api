@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	sharedcache "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/cache"
 	sharedclaude "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/claude"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
@@ -103,6 +104,10 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 		Temperature:   textRequest.Temperature,
 		Tools:         claudeTools,
 	}
+	explicitMaxTokens := textRequest.GetMaxTokens() > 0
+	if sharedcache.ValidControl(textRequest.CacheControl) {
+		claudeRequest.CacheControl = textRequest.CacheControl
+	}
 	if maxTokens := textRequest.GetMaxTokens(); maxTokens > 0 {
 		claudeRequest.MaxTokens = kitutil.GetPointer(maxTokens)
 	}
@@ -160,8 +165,8 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			claudeRequest.Temperature = nil
 			claudeRequest.TopP = nil
 			claudeRequest.TopK = nil
-		} else {
-			if claudeRequest.MaxTokens == nil || *claudeRequest.MaxTokens < 1280 {
+		} else if !explicitMaxTokens || (claudeRequest.MaxTokens != nil && *claudeRequest.MaxTokens >= 1280) {
+			if !explicitMaxTokens && (claudeRequest.MaxTokens == nil || *claudeRequest.MaxTokens < 1280) {
 				claudeRequest.MaxTokens = kitutil.GetPointer[uint](1280)
 			}
 
@@ -178,22 +183,27 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 	}
 
 	if textRequest.ReasoningEffort != "" {
-		switch textRequest.ReasoningEffort {
-		case "low":
-			claudeRequest.Thinking = &dto.Thinking{
-				Type:         "enabled",
-				BudgetTokens: kitutil.GetPointer[int](1280),
-			}
-		case "medium":
-			claudeRequest.Thinking = &dto.Thinking{
-				Type:         "enabled",
-				BudgetTokens: kitutil.GetPointer[int](2048),
-			}
-		case "high":
-			claudeRequest.Thinking = &dto.Thinking{
-				Type:         "enabled",
-				BudgetTokens: kitutil.GetPointer[int](4096),
-			}
+		if err := sharedclaude.ApplyReasoningControls(&claudeRequest, textRequest.ReasoningEffort); err != nil {
+			return nil, err
+		}
+	}
+	if len(textRequest.THINKING) > 0 {
+		var thinkingControl struct {
+			Type string `json:"type"`
+		}
+		if err := kitutil.Unmarshal(textRequest.THINKING, &thinkingControl); err != nil {
+			return nil, fmt.Errorf("decode thinking control: %w", err)
+		}
+		if err := sharedclaude.ApplyThinkingControl(&claudeRequest, thinkingControl.Type); err != nil {
+			return nil, err
+		}
+	} else if len(textRequest.EnableThinking) > 0 {
+		var enabled bool
+		if err := kitutil.Unmarshal(textRequest.EnableThinking, &enabled); err != nil {
+			return nil, fmt.Errorf("decode enable_thinking: %w", err)
+		}
+		if err := sharedclaude.ApplyThinkingControl(&claudeRequest, fmt.Sprintf("%t", enabled)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -272,10 +282,14 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 			} else {
 				for _, ctx := range message.ParseContent() {
 					if ctx.Type == "text" && ctx.Text != "" {
-						systemMessages = append(systemMessages, dto.ClaudeMediaMessage{
+						systemMessage := dto.ClaudeMediaMessage{
 							Type: "text",
 							Text: kitutil.GetPointer[string](ctx.Text),
-						})
+						}
+						if sharedcache.ValidControl(ctx.CacheControl) {
+							systemMessage.CacheControl = ctx.CacheControl
+						}
+						systemMessages = append(systemMessages, systemMessage)
 					}
 				}
 			}
@@ -341,10 +355,14 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 				switch mediaMessage.Type {
 				case "text":
 					if mediaMessage.Text != "" {
-						claudeMediaMessages = append(claudeMediaMessages, dto.ClaudeMediaMessage{
+						claudeMediaMessage := dto.ClaudeMediaMessage{
 							Type: "text",
 							Text: kitutil.GetPointer[string](mediaMessage.Text),
-						})
+						}
+						if sharedcache.ValidControl(mediaMessage.CacheControl) {
+							claudeMediaMessage.CacheControl = mediaMessage.CacheControl
+						}
+						claudeMediaMessages = append(claudeMediaMessages, claudeMediaMessage)
 					}
 				default:
 					source := mediaMessage.ToFileSource()
@@ -368,6 +386,9 @@ func OpenAIChatRequestToClaudeMessages(c context.Context, info convmeta.Meta, te
 
 					claudeMediaMessage.Source.MediaType = mimeType
 					claudeMediaMessage.Source.Data = base64Data
+					if sharedcache.ValidControl(mediaMessage.CacheControl) {
+						claudeMediaMessage.CacheControl = mediaMessage.CacheControl
+					}
 					claudeMediaMessages = append(claudeMediaMessages, claudeMediaMessage)
 					continue
 				}

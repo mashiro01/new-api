@@ -1,0 +1,139 @@
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 5cff72f1..c71ffeb9 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -39,6 +39,8 @@ const (
+ 	routerDCSemanticCacheSize      = 2048
+ 	routerDCEmbeddingBatchMaxItems = 16
+ 	routerDCEmbeddingBatchMaxBytes = 256 * 1024
++	routerDCCurrentTurnWeight      = 0.65
++	routerDCContextWeight          = 1 - routerDCCurrentTurnWeight
+ )
+ 
+ type routerDCEmbeddingFlight struct {
+@@ -411,15 +413,13 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 	}, nil
+ }
+ 
+-// embedSemanticConversation embeds every non-empty message in the routing view.
+-// Chunk embeddings are byte-weighted and normalized so a 256k virtual context
+-// remains fully represented without exceeding mmBERT's per-call context limit.
++// embedSemanticConversation preserves the complete semantic view while giving
++// the current instruction enough influence to change models between agent
++// turns. The canonical history already contains the current request, so the
++// context remains visible even when the current turn receives the larger share.
+ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, history []string, query string) ([]float32, error) {
+ 	var text strings.Builder
+-	messages := make([]string, 0, len(history)+1)
+-	messages = append(messages, history...)
+-	messages = append(messages, query)
+-	for _, message := range messages {
++	for _, message := range history {
+ 		message = strings.TrimSpace(message)
+ 		if message == "" {
+ 			continue
+@@ -430,16 +430,72 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ 		text.WriteString(message)
+ 	}
+ 
+-	chunks := splitSemanticRoutingText(text.String(), routerDCSemanticChunkBytes)
++	contextText := text.String()
++	query = strings.TrimSpace(query)
++	if contextText == "" {
++		return r.embedSemanticText(ctx, query)
++	}
++	if query == "" {
++		return r.embedSemanticText(ctx, contextText)
++	}
++
++	contextChunks := splitSemanticRoutingText(contextText, routerDCSemanticChunkBytes)
++	currentChunks := splitSemanticRoutingText(query, routerDCSemanticChunkBytes)
++	chunks := make([]string, 0, len(contextChunks)+len(currentChunks))
++	chunks = append(chunks, contextChunks...)
++	chunks = append(chunks, currentChunks...)
++	embeddings, err := r.embedSemanticChunks(ctx, chunks)
++	if err != nil {
++		return nil, err
++	}
++	contextEmbedding, err := poolSemanticChunkEmbeddings(ctx, contextChunks, embeddings[:len(contextChunks)])
++	if err != nil {
++		return nil, err
++	}
++	currentEmbedding, err := poolSemanticChunkEmbeddings(ctx, currentChunks, embeddings[len(contextChunks):])
++	if err != nil {
++		return nil, err
++	}
++	if len(contextEmbedding) != len(currentEmbedding) {
++		return nil, fmt.Errorf("embedding dimension changed from %d to %d", len(contextEmbedding), len(currentEmbedding))
++	}
++
++	result := make([]float32, len(contextEmbedding))
++	var norm float64
++	for i := range result {
++		result[i] = float32(
++			float64(contextEmbedding[i])*routerDCContextWeight +
++				float64(currentEmbedding[i])*routerDCCurrentTurnWeight,
++		)
++		norm += float64(result[i]) * float64(result[i])
++	}
++	if norm == 0 {
++		return result, nil
++	}
++	norm = math.Sqrt(norm)
++	for i := range result {
++		result[i] = float32(float64(result[i]) / norm)
++	}
++	return result, nil
++}
++
++// embedSemanticText embeds and byte-weights every bounded chunk of one semantic
++// view. No content is truncated, including a current turn larger than one model
++// embedding window.
++func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) ([]float32, error) {
++	chunks := splitSemanticRoutingText(text, routerDCSemanticChunkBytes)
+ 	if len(chunks) == 0 {
+-		return r.embeddingProvider.Embed(ctx, query)
++		return r.embeddingProvider.Embed(ctx, text)
+ 	}
+ 
+ 	embeddings, err := r.embedSemanticChunks(ctx, chunks)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return poolSemanticChunkEmbeddings(ctx, chunks, embeddings)
++}
+ 
++func poolSemanticChunkEmbeddings(ctx context.Context, chunks []string, embeddings [][]float32) ([]float32, error) {
+ 	var pooled []float64
+ 	var totalWeight float64
+ 	for i, chunk := range chunks {
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index 7a0c039e..b1f0aa48 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -79,6 +79,25 @@ func TestRouterDCEmbedsFullConversation(t *testing.T) {
+ 	}
+ }
+ 
++func TestRouterDCCurrentTurnOutweighsCompleteContext(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, text string) ([]float32, error) {
++		if text == "localized current task" {
++			return []float32{0, 1}, nil
++		}
++		return []float32{1, 0}, nil
++	})
++
++	embedding, err := selector.embedSemanticConversation(
++		t.Context(),
++		[]string{"complete repository architecture and billing history"},
++		"localized current task",
++	)
++
++	require.NoError(t, err)
++	assert.Greater(t, embedding[1], embedding[0])
++}
++
+ func TestRouterDCChunksWithoutDroppingUTF8(t *testing.T) {
+ 	text := strings.Repeat("路由", routerDCSemanticChunkBytes)
+ 	chunks := splitSemanticRoutingText(text, routerDCSemanticChunkBytes)

@@ -1,0 +1,38 @@
+diff --git a/src/semantic-router/pkg/promptcompression/compressor.go b/src/semantic-router/pkg/promptcompression/compressor.go
+index c04c681..347374d 100644
+--- a/src/semantic-router/pkg/promptcompression/compressor.go
++++ b/src/semantic-router/pkg/promptcompression/compressor.go
+@@ -312,6 +312,9 @@ func selectSentences(scored []ScoredSentence, tokenCounts []int, cfg Config) []i
+ 		}
+ 	}
+ 	sort.Slice(candidates, func(a, b int) bool {
++		if math.Abs(candidates[a].score-candidates[b].score) <= 1e-12 {
++			return candidates[a].index < candidates[b].index
++		}
+ 		return candidates[a].score > candidates[b].score
+ 	})
+ 
+diff --git a/src/semantic-router/pkg/promptcompression/determinism_test.go b/src/semantic-router/pkg/promptcompression/determinism_test.go
+new file mode 100644
+index 0000000..e9af2f4
+--- /dev/null
++++ b/src/semantic-router/pkg/promptcompression/determinism_test.go
+@@ -0,0 +1,18 @@
++package promptcompression
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestSelectSentencesBreaksEquivalentScoreTiesBySourcePosition(t *testing.T) {
++	scored := []ScoredSentence{
++		{Index: 0, Composite: 0.5},
++		{Index: 1, Composite: 0.5 + 5e-13},
++	}
++
++	selected := selectSentences(scored, []int{1, 1}, Config{MaxTokens: 1})
++
++	assert.Equal(t, []int{0}, selected)
++}

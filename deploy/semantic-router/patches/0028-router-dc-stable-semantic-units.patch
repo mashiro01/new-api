@@ -1,0 +1,783 @@
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification.go b/src/semantic-router/pkg/extproc/req_filter_classification.go
+index 1128c8a..913aa20 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification.go
+@@ -257,6 +257,7 @@ func (r *OpenAIRouter) buildSelectionContext(
+ 	latencyAwareTPOTPercentile, latencyAwareTTFTPercentile := r.getLatencyAwarePercentiles(algorithm)
+ 
+ 	sessionID, userID, conversationHistory := r.extractSessionContext(reqCtx)
++	var semanticRequest *selection.SemanticRequest
+ 	if reqCtx != nil && len(reqCtx.OriginalRequestBody) > 0 {
+ 		// Routing runs before the SDK request parser populates
+ 		// ChatCompletionMessages. Use the immutable canonical body so semantic
+@@ -264,6 +265,7 @@ func (r *OpenAIRouter) buildSelectionContext(
+ 		// results, and protocol-specific fields) instead of only the last user
+ 		// message. RouterDC performs bounded chunking without truncating it.
+ 		conversationHistory = []string{semanticRoutingView(reqCtx.OriginalRequestBody)}
++		semanticRequest, _ = semanticRoutingRequest(reqCtx.OriginalRequestBody)
+ 	}
+ 	var recipeName config.RecipeName
+ 	var semanticCacheScope string
+@@ -280,6 +282,7 @@ func (r *OpenAIRouter) buildSelectionContext(
+ 	return &selection.SelectionContext{
+ 		Query:                      query,
+ 		SemanticCacheScope:         semanticCacheScope,
++		SemanticRequest:            semanticRequest,
+ 		DecisionName:               decisionName,
+ 		RecipeName:                 recipeName,
+ 		CategoryName:               categoryName,
+diff --git a/src/semantic-router/pkg/extproc/semantic_routing_view.go b/src/semantic-router/pkg/extproc/semantic_routing_view.go
+index 15ec6dc..a47799b 100644
+--- a/src/semantic-router/pkg/extproc/semantic_routing_view.go
++++ b/src/semantic-router/pkg/extproc/semantic_routing_view.go
+@@ -1,11 +1,107 @@
+ package extproc
+ 
+ import (
++	"sort"
+ 	"strings"
+ 
+ 	"github.com/tidwall/gjson"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/selection"
+ )
+ 
++const (
++	semanticContextWeight = 0.35
++	semanticCurrentWeight = 0.65
++)
++
++func semanticRoutingRequest(body []byte) (*selection.SemanticRequest, bool) {
++	if len(body) == 0 || !gjson.ValidBytes(body) {
++		return nil, false
++	}
++	canonical := gjson.ParseBytes(body).Get("_auto_routing_views")
++	if !canonical.Exists() {
++		return nil, false
++	}
++	request := &selection.SemanticRequest{Schema: strings.TrimSpace(canonical.Get("schema").String())}
++	if request.Schema == "" || !canonical.IsObject() {
++		return request, true
++	}
++
++	contextView := selection.SemanticView{Kind: "context", Weight: semanticContextWeight}
++	appendSemanticUnits(&contextView, "instruction", canonical.Get("task.instructions"))
++	appendSemanticUnit(&contextView, "initial", canonical.Get("task.initial"))
++	appendSemanticUnits(&contextView, "history", canonical.Get("history"))
++	appendSemanticUnit(&contextView, "current", canonical.Get("current"))
++	appendSemanticUnits(&contextView, "tool", canonical.Get("capabilities.tools"))
++	appendSemanticUnit(&contextView, "thinking", canonical.Get("capabilities.thinking"))
++	appendSemanticUnits(&contextView, "tool_state", canonical.Get("tool_state"))
++
++	currentView := selection.SemanticView{Kind: "current", Weight: semanticCurrentWeight}
++	appendSemanticUnits(&currentView, "instruction", canonical.Get("task.instructions"))
++	appendSemanticUnit(&currentView, "initial", canonical.Get("task.initial"))
++	appendSemanticUnit(&currentView, "current", canonical.Get("current"))
++	toolState := canonical.Get("tool_state")
++	if toolState.IsArray() {
++		observations := toolState.Array()
++		if len(observations) > 0 {
++			appendSemanticUnit(&currentView, "latest_tool", observations[len(observations)-1])
++		}
++	}
++	request.Views = []selection.SemanticView{contextView, currentView}
++	return request, true
++}
++
++func appendSemanticUnits(view *selection.SemanticView, kind string, values gjson.Result) {
++	if !values.IsArray() {
++		return
++	}
++	for _, value := range values.Array() {
++		appendSemanticUnit(view, kind, value)
++	}
++}
++
++func appendSemanticUnit(view *selection.SemanticView, kind string, value gjson.Result) {
++	if !value.Exists() {
++		return
++	}
++	unit := selection.SemanticUnit{Kind: kind}
++	appendSemanticSegments(&unit.Segments, "", value)
++	if len(unit.Segments) > 0 {
++		view.Units = append(view.Units, unit)
++	}
++}
++
++func appendSemanticSegments(segments *[]selection.SemanticSegment, path string, value gjson.Result) {
++	if value.IsObject() {
++		members := value.Map()
++		keys := make([]string, 0, len(members))
++		for key := range members {
++			keys = append(keys, key)
++		}
++		sort.Strings(keys)
++		for _, key := range keys {
++			childPath := key
++			if path != "" {
++				childPath = path + "." + key
++			}
++			appendSemanticSegments(segments, childPath, members[key])
++		}
++		return
++	}
++	if value.IsArray() {
++		for _, child := range value.Array() {
++			appendSemanticSegments(segments, path, child)
++		}
++		return
++	}
++	if path == "" {
++		return
++	}
++	if path == "call_id" || strings.HasSuffix(path, ".call_id") {
++		return
++	}
++	*segments = append(*segments, selection.SemanticSegment{Label: path, Value: value.String()})
++}
++
+ // semanticRoutingView preserves every value in the canonical request while
+ // removing JSON punctuation that has no routing meaning. Object keys and array
+ // order remain visible, so roles, tool schemas, protocol controls, thinking,
+diff --git a/src/semantic-router/pkg/extproc/semantic_routing_view_test.go b/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
+index de34637..215d98c 100644
+--- a/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
++++ b/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
+@@ -3,6 +3,9 @@ package extproc
+ import (
+ 	"strings"
+ 	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
+ )
+ 
+ func TestSemanticRoutingViewPreservesProtocolControlsAndOrder(t *testing.T) {
+@@ -53,3 +56,50 @@ func TestSemanticRoutingViewFallsBackToOriginalInvalidJSON(t *testing.T) {
+ 		t.Fatalf("semanticRoutingView() = %q, want original invalid JSON", got)
+ 	}
+ }
++
++func TestSemanticRoutingRequestBuildsStableTypedUnits(t *testing.T) {
++	body := []byte(`{"model":"coding-auto","_auto_routing_views":{"revision":"state-hash","schema":"canonical-v1","task":{"initial":{"parts":[{"text":"rename tmp","kind":"text"}],"role":"user"},"instructions":[{"text":"smallest edit","kind":"text"}]},"history":[{"role":"assistant","parts":[{"kind":"text","text":"located refs"}]}],"current":{"role":"user","parts":[{"kind":"text","text":"Continue."}]},"capabilities":{"thinking":{"mode":"disabled"},"tools":[{"description":"edit file","name":"edit"}]},"tool_state":[{"status":"completed","call_id":"call-random"}]}}`)
++
++	request, recognized := semanticRoutingRequest(body)
++
++	require.True(t, recognized)
++	require.NotNil(t, request)
++	assert.Equal(t, "canonical-v1", request.Schema)
++	require.Len(t, request.Views, 2)
++	assert.Equal(t, "context", request.Views[0].Kind)
++	assert.Equal(t, semanticContextWeight, request.Views[0].Weight)
++	assert.Equal(t, "current", request.Views[1].Kind)
++	assert.Equal(t, semanticCurrentWeight, request.Views[1].Weight)
++	assert.Len(t, request.Views[0].Units, 7)
++	assert.Len(t, request.Views[1].Units, 4)
++	for _, view := range request.Views {
++		for _, unit := range view.Units {
++			for _, segment := range unit.Segments {
++				assert.NotEqual(t, "revision", segment.Label)
++				assert.NotEqual(t, "state-hash", segment.Value)
++				assert.NotEqual(t, "call_id", segment.Label)
++				assert.NotEqual(t, "call-random", segment.Value)
++			}
++		}
++	}
++}
++
++func TestSemanticRoutingRequestCanonicalizesObjectKeyOrder(t *testing.T) {
++	first := []byte(`{"_auto_routing_views":{"schema":"canonical-v1","task":{"initial":{"role":"user","parts":[{"kind":"text","text":"fix tests"}]}}}}`)
++	second := []byte(`{"_auto_routing_views":{"task":{"initial":{"parts":[{"text":"fix tests","kind":"text"}],"role":"user"}},"schema":"canonical-v1"}}`)
++
++	firstRequest, firstRecognized := semanticRoutingRequest(first)
++	secondRequest, secondRecognized := semanticRoutingRequest(second)
++
++	require.True(t, firstRecognized)
++	require.True(t, secondRecognized)
++	assert.Equal(t, firstRequest, secondRequest)
++}
++
++func TestSemanticRoutingRequestFailsClosedForInvalidCanonicalEnvelope(t *testing.T) {
++	request, recognized := semanticRoutingRequest([]byte(`{"_auto_routing_views":{"task":{}}}`))
++
++	require.True(t, recognized)
++	require.NotNil(t, request)
++	assert.Empty(t, request.Schema)
++}
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 1ac769e..ad10101 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -400,7 +400,11 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 
+ 		ctx = withSemanticEmbeddingCacheScope(ctx, selCtx.SemanticCacheScope)
+ 		var err error
+-		queryEmbedding, err = r.embedSemanticConversation(ctx, selCtx.ConversationHistory, selCtx.Query)
++		if selCtx.SemanticRequest != nil {
++			queryEmbedding, err = r.embedSemanticRequest(ctx, selCtx.SemanticRequest)
++		} else {
++			queryEmbedding, err = r.embedSemanticConversation(ctx, selCtx.ConversationHistory, selCtx.Query)
++		}
+ 		if err != nil {
+ 			return nil, fmt.Errorf("router_dc embed semantic conversation: %w", err)
+ 		}
+@@ -714,30 +718,38 @@ func (r *RouterDCSelector) embedSemanticChunk(ctx context.Context, chunk string)
+ // chunk and can leave independently; provider work is canceled only after the
+ // last waiter for every flight in its batch leaves.
+ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []string) ([][]float32, error) {
++	inputs := make([]semanticEmbeddingInput, len(chunks))
++	for i, chunk := range chunks {
++		inputs[i] = semanticEmbeddingInput{text: chunk, digest: semanticEmbeddingDigest(ctx, chunk)}
++	}
++	return r.embedSemanticInputs(ctx, inputs)
++}
++
++func (r *RouterDCSelector) embedSemanticInputs(ctx context.Context, inputs []semanticEmbeddingInput) ([][]float32, error) {
+ 	if err := ctx.Err(); err != nil {
+ 		return nil, err
+ 	}
+-	if len(chunks) == 0 {
++	if len(inputs) == 0 {
+ 		return [][]float32{}, nil
+ 	}
+ 
+ 	cacheLookupStarted := time.Now()
+-	results := make([][]float32, len(chunks))
+-	digests := make([][sha256.Size]byte, len(chunks))
+-	l2Digests := make([][sha256.Size]byte, 0, len(chunks))
+-	l2Seen := make(map[[sha256.Size]byte]struct{}, len(chunks))
+-	for i, chunk := range chunks {
++	results := make([][]float32, len(inputs))
++	digests := make([][sha256.Size]byte, len(inputs))
++	l2Digests := make([][sha256.Size]byte, 0, len(inputs))
++	l2Seen := make(map[[sha256.Size]byte]struct{}, len(inputs))
++	for i, input := range inputs {
+ 		if err := ctx.Err(); err != nil {
+ 			return nil, err
+ 		}
+-		digest := semanticEmbeddingDigest(ctx, chunk)
++		digest := input.digest
+ 		digests[i] = digest
+ 		r.semanticChunkMu.RLock()
+ 		cached, ok := r.semanticChunkEmbeddings[digest]
+ 		r.semanticChunkMu.RUnlock()
+ 		if ok {
+ 			RecordRouterDCSemanticChunkCache("hit")
+-			RecordRouterDCSemanticChunkCacheBytes("hit", len(chunk))
++			RecordRouterDCSemanticChunkCacheBytes("hit", len(input.text))
+ 			results[i] = cached
+ 			continue
+ 		}
+@@ -767,17 +779,17 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 				}
+ 				r.rememberSemanticChunk(digest, embedding)
+ 				RecordRouterDCSemanticChunkCache("l2_hit")
+-				RecordRouterDCSemanticChunkCacheBytes("l2_hit", len(chunks[i]))
++				RecordRouterDCSemanticChunkCacheBytes("l2_hit", len(inputs[i].text))
+ 				results[i] = embedding
+ 			}
+ 		}
+ 	}
+ 	RecordRouterDCStageDuration("cache_lookup", time.Since(cacheLookupStarted))
+ 
+-	refs := make([]routerDCEmbeddingRef, 0, len(chunks))
+-	newFlights := make([]*routerDCEmbeddingFlight, 0, len(chunks))
+-	refIndexes := make([]int, 0, len(chunks))
+-	for i, chunk := range chunks {
++	refs := make([]routerDCEmbeddingRef, 0, len(inputs))
++	newFlights := make([]*routerDCEmbeddingFlight, 0, len(inputs))
++	refIndexes := make([]int, 0, len(inputs))
++	for i, input := range inputs {
+ 		if results[i] != nil {
+ 			continue
+ 		}
+@@ -785,6 +797,15 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 			r.releaseSemanticChunkRefs(refs)
+ 			return nil, err
+ 		}
++		text := input.text
++		if input.prepare != nil {
++			var err error
++			text, err = input.prepare(ctx)
++			if err != nil {
++				r.releaseSemanticChunkRefs(refs)
++				return nil, err
++			}
++		}
+ 		digest := digests[i]
+ 		r.semanticChunkFlightMu.Lock()
+ 		r.semanticChunkMu.RLock()
+@@ -793,7 +814,7 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 		if ok {
+ 			r.semanticChunkFlightMu.Unlock()
+ 			RecordRouterDCSemanticChunkCache("hit")
+-			RecordRouterDCSemanticChunkCacheBytes("hit", len(chunk))
++			RecordRouterDCSemanticChunkCacheBytes("hit", len(input.text))
+ 			results[i] = cached
+ 			continue
+ 		}
+@@ -806,14 +827,14 @@ func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []str
+ 		} else {
+ 			flight = &routerDCEmbeddingFlight{
+ 				digest:  digest,
+-				text:    chunk,
++				text:    text,
+ 				done:    make(chan struct{}),
+ 				waiters: 1,
+ 			}
+ 			r.semanticChunkFlights[digest] = flight
+ 			newFlights = append(newFlights, flight)
+ 			RecordRouterDCSemanticChunkCache("miss")
+-			RecordRouterDCSemanticChunkCacheBytes("miss", len(chunk))
++			RecordRouterDCSemanticChunkCacheBytes("miss", len(input.text))
+ 		}
+ 		r.semanticChunkFlightMu.Unlock()
+ 		refs = append(refs, routerDCEmbeddingRef{flight: flight, shared: shared, waitStarted: time.Now()})
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index 275a08b..1f03143 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/sha256"
+ 	"errors"
++	"math"
+ 	"runtime"
+ 	"strings"
+ 	"sync"
+@@ -178,6 +179,128 @@ func TestRouterDCEmbedsFullConversation(t *testing.T) {
+ 	}
+ }
+ 
++func TestRouterDCSemanticRequestPoolsSegmentsUnitsViewsAndRequest(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	provider, err := embedding.NewFuncProvider("test", 2, func(_ context.Context, text string) ([]float32, error) {
++		switch text {
++		case "first: one":
++			return []float32{1, 0}, nil
++		case "second: three tokens here", "current: now":
++			return []float32{0, 1}, nil
++		default:
++			return nil, errors.New("unexpected semantic segment: " + text)
++		}
++	})
++	require.NoError(t, err)
++	selector.SetEmbeddingProvider(&routerDCTestTokenCountingProvider{
++		Provider:    provider,
++		tokenizerID: "tokenizer-v1",
++		maxTokens:   32768,
++		countTokens: func(text string) int {
++			switch text {
++			case "first: one", "current: now":
++				return 1
++			case "second: three tokens here":
++				return 3
++			default:
++				return 0
++			}
++		},
++	})
++	request := &SemanticRequest{
++		Schema: "canonical-v1",
++		Views: []SemanticView{
++			{
++				Kind:   "context",
++				Weight: 0.35,
++				Units: []SemanticUnit{
++					{Kind: "initial", Segments: []SemanticSegment{{Label: "first", Value: "one"}}},
++					{Kind: "history", Segments: []SemanticSegment{{Label: "second", Value: "three tokens here"}}},
++				},
++			},
++			{
++				Kind:   "current",
++				Weight: 0.65,
++				Units:  []SemanticUnit{{Kind: "current", Segments: []SemanticSegment{{Label: "current", Value: "now"}}}},
++			},
++		},
++	}
++
++	got, err := selector.embedSemanticRequest(t.Context(), request)
++
++	require.NoError(t, err)
++	contextX := 1 / math.Sqrt(10)
++	contextY := 3 / math.Sqrt(10)
++	wantX := contextX * (4 * 0.35)
++	wantY := contextY*(4*0.35) + 0.65
++	wantNorm := math.Sqrt(wantX*wantX + wantY*wantY)
++	assert.InDelta(t, wantX/wantNorm, got[0], 1e-6)
++	assert.InDelta(t, wantY/wantNorm, got[1], 1e-6)
++}
++
++func TestRouterDCSemanticRequestEmbedsRepeatedSegmentOnce(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	var embedded atomic.Int64
++	provider, err := embedding.NewFuncProvider("test", 2, func(_ context.Context, _ string) ([]float32, error) {
++		embedded.Add(1)
++		return []float32{1, 0}, nil
++	})
++	require.NoError(t, err)
++	selector.SetEmbeddingProvider(&routerDCTestTokenCountingProvider{
++		Provider: provider, tokenizerID: "tokenizer-v1", maxTokens: 32768,
++		countTokens: func(string) int { return 1 },
++	})
++	unit := SemanticUnit{Kind: "initial", Segments: []SemanticSegment{{Label: "text", Value: "same objective"}}}
++	request := &SemanticRequest{Schema: "canonical-v1", Views: []SemanticView{
++		{Kind: "context", Weight: 0.35, Units: []SemanticUnit{unit}},
++		{Kind: "current", Weight: 0.65, Units: []SemanticUnit{unit}},
++	}}
++
++	_, err = selector.embedSemanticRequest(t.Context(), request)
++
++	require.NoError(t, err)
++	assert.Equal(t, int64(1), embedded.Load())
++}
++
++func TestSemanticSegmentEmbeddingDigestBindsIdentityButNotPosition(t *testing.T) {
++	ctx := withSemanticEmbeddingCacheScope(t.Context(), "tenant")
++	base := semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v1", "test", 2, "initial", "text", "text: objective")
++
++	assert.Equal(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v1", "test", 2, "initial", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticEmbeddingDigest(ctx, "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v2", "compression-v1", "tokenizer-v1", "test", 2, "initial", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v2", "tokenizer-v1", "test", 2, "initial", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v2", "test", 2, "initial", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v1", "remote", 2, "initial", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v1", "test", 3, "initial", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v1", "test", 2, "current", "text", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(ctx, "canonical-v1", "compression-v1", "tokenizer-v1", "test", 2, "initial", "result", "text: objective"))
++	assert.NotEqual(t, base, semanticSegmentEmbeddingDigest(withSemanticEmbeddingCacheScope(t.Context(), "other"), "canonical-v1", "compression-v1", "tokenizer-v1", "test", 2, "initial", "text", "text: objective"))
++}
++
++func TestRouterDCSemanticInputSkipsPreparationOnEmbeddingCacheHit(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, _ string) ([]float32, error) {
++		return []float32{1, 0}, nil
++	})
++	var prepared atomic.Int64
++	input := semanticEmbeddingInput{
++		text:   "uncompressed canonical unit",
++		digest: sha256.Sum256([]byte("stable-unit")),
++		prepare: func(context.Context) (string, error) {
++			prepared.Add(1)
++			return "compressed unit", nil
++		},
++	}
++
++	_, err := selector.embedSemanticInputs(t.Context(), []semanticEmbeddingInput{input})
++	require.NoError(t, err)
++	_, err = selector.embedSemanticInputs(t.Context(), []semanticEmbeddingInput{input})
++
++	require.NoError(t, err)
++	assert.Equal(t, int64(1), prepared.Load())
++}
++
+ func TestRouterDCCurrentTurnOutweighsCompleteContext(t *testing.T) {
+ 	selector := NewRouterDCSelector(nil)
+ 	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, text string) ([]float32, error) {
+diff --git a/src/semantic-router/pkg/selection/router_dc_embedding_cache.go b/src/semantic-router/pkg/selection/router_dc_embedding_cache.go
+index 587ef34..6fc76cb 100644
+--- a/src/semantic-router/pkg/selection/router_dc_embedding_cache.go
++++ b/src/semantic-router/pkg/selection/router_dc_embedding_cache.go
+@@ -64,6 +64,41 @@ func semanticEmbeddingDigest(ctx context.Context, text string) [sha256.Size]byte
+ 	return digest
+ }
+ 
++func semanticSegmentEmbeddingDigest(
++	ctx context.Context,
++	schema string,
++	compressionRevision string,
++	tokenizerID string,
++	backend string,
++	dimension int,
++	unitKind string,
++	label string,
++	text string,
++) [sha256.Size]byte {
++	hash := sha256.New()
++	parts := []string{
++		"routerdc-semantic-segment-v1",
++		schema,
++		compressionRevision,
++		tokenizerID,
++		backend,
++		fmt.Sprint(dimension),
++		unitKind,
++		label,
++		text,
++	}
++	if scope, _ := ctx.Value(semanticEmbeddingCacheScopeKey{}).(string); scope != "" {
++		parts = append([]string{scope}, parts...)
++	}
++	for _, part := range parts {
++		hash.Write([]byte(part))
++		hash.Write([]byte{0})
++	}
++	var digest [sha256.Size]byte
++	copy(digest[:], hash.Sum(nil))
++	return digest
++}
++
+ type redisSemanticEmbeddingCache struct {
+ 	client    *redis.Client
+ 	keyPrefix string
+diff --git a/src/semantic-router/pkg/selection/router_dc_semantic_request.go b/src/semantic-router/pkg/selection/router_dc_semantic_request.go
+new file mode 100644
+index 0000000..d1c9db4
+--- /dev/null
++++ b/src/semantic-router/pkg/selection/router_dc_semantic_request.go
+@@ -0,0 +1,213 @@
++package selection
++
++import (
++	"context"
++	"crypto/sha256"
++	"fmt"
++	"math"
++	"strings"
++	"time"
++)
++
++type semanticEmbeddingInput struct {
++	text    string
++	digest  [sha256.Size]byte
++	prepare func(context.Context) (string, error)
++}
++
++type preparedSemanticSegment struct {
++	tokens         int
++	embeddingIndex int
++}
++
++type preparedSemanticUnit struct {
++	tokens   int
++	segments []preparedSemanticSegment
++}
++
++type preparedSemanticView struct {
++	weight float64
++	tokens int
++	units  []preparedSemanticUnit
++}
++
++type weightedSemanticEmbedding struct {
++	embedding []float32
++	weight    float64
++}
++
++func (r *RouterDCSelector) embedSemanticRequest(ctx context.Context, request *SemanticRequest) ([]float32, error) {
++	viewStarted := time.Now()
++	if request == nil || strings.TrimSpace(request.Schema) == "" || len(request.Views) == 0 {
++		return nil, fmt.Errorf("%w: invalid canonical semantic request", ErrRouterDCUnavailable)
++	}
++	counter, ok := r.embeddingProvider.(InputTokenCounter)
++	if !ok {
++		return nil, fmt.Errorf("%w: canonical semantic request requires an exact embedding tokenizer", ErrRouterDCUnavailable)
++	}
++	compressionRevision := "exact"
++	if r.config.SemanticViewCompression != nil {
++		compressionRevision = r.config.SemanticViewCompression.Revision
++	}
++
++	inputs := make([]semanticEmbeddingInput, 0)
++	preparedViews := make([]preparedSemanticView, 0, len(request.Views))
++	for _, view := range request.Views {
++		if !isFinitePositive(view.Weight) || strings.TrimSpace(view.Kind) == "" {
++			return nil, fmt.Errorf("%w: invalid semantic view %q weight", ErrRouterDCUnavailable, view.Kind)
++		}
++		preparedView := preparedSemanticView{weight: view.Weight}
++		for _, unit := range view.Units {
++			if strings.TrimSpace(unit.Kind) == "" || len(unit.Segments) == 0 {
++				return nil, fmt.Errorf("%w: invalid semantic unit", ErrRouterDCUnavailable)
++			}
++			preparedUnit := preparedSemanticUnit{}
++			var unitText strings.Builder
++			for _, segment := range unit.Segments {
++				label := strings.TrimSpace(segment.Label)
++				value := strings.TrimSpace(segment.Value)
++				if label == "" || value == "" {
++					continue
++				}
++				if unitText.Len() > 0 {
++					unitText.WriteByte('\n')
++				}
++				unitText.WriteString(label)
++				unitText.WriteString(": ")
++				unitText.WriteString(value)
++			}
++			if unitText.Len() == 0 {
++				continue
++			}
++			rawUnit := unitText.String()
++			chunks := splitSemanticRoutingText(rawUnit, routerDCSemanticChunkBytes)
++			if r.config.SemanticViewCompression != nil {
++				chunks = []string{rawUnit}
++			}
++			for _, chunk := range chunks {
++				tokens, _, err := counter.CountInputTokens(ctx, chunk, counter.MaxInputTokens())
++				if err != nil {
++					return nil, fmt.Errorf("%w: count semantic segment tokens: %v", ErrRouterDCUnavailable, err)
++				}
++				if tokens <= 0 {
++					return nil, fmt.Errorf("%w: empty semantic segment tokenization", ErrRouterDCUnavailable)
++				}
++				digest := semanticSegmentEmbeddingDigest(
++					ctx,
++					request.Schema,
++					compressionRevision,
++					counter.TokenizerID(),
++					r.embeddingProvider.Backend(),
++					r.embeddingProvider.Dimension(),
++					unit.Kind,
++					"unit",
++					chunk,
++				)
++				preparedUnit.segments = append(preparedUnit.segments, preparedSemanticSegment{
++					tokens:         tokens,
++					embeddingIndex: len(inputs),
++				})
++				preparedUnit.tokens += tokens
++				input := semanticEmbeddingInput{text: chunk, digest: digest}
++				if r.config.SemanticViewCompression != nil {
++					raw := chunk
++					input.prepare = func(prepareCtx context.Context) (string, error) {
++						return r.compressSemanticText(prepareCtx, raw)
++					}
++				}
++				inputs = append(inputs, input)
++			}
++			if len(preparedUnit.segments) > 0 {
++				preparedView.units = append(preparedView.units, preparedUnit)
++				preparedView.tokens += preparedUnit.tokens
++			}
++		}
++		if len(preparedView.units) > 0 {
++			preparedViews = append(preparedViews, preparedView)
++		}
++	}
++	if len(preparedViews) == 0 {
++		return nil, fmt.Errorf("%w: canonical semantic request has no semantic units", ErrRouterDCUnavailable)
++	}
++	RecordRouterDCStageDuration("semantic_view_build", time.Since(viewStarted))
++	embeddings, err := r.embedSemanticInputs(ctx, inputs)
++	if err != nil {
++		return nil, err
++	}
++
++	poolStarted := time.Now()
++	defer func() { RecordRouterDCStageDuration("pool_normalize", time.Since(poolStarted)) }()
++	viewEmbeddings := make([]weightedSemanticEmbedding, 0, len(preparedViews))
++	for _, view := range preparedViews {
++		unitEmbeddings := make([]weightedSemanticEmbedding, 0, len(view.units))
++		for _, unit := range view.units {
++			segmentEmbeddings := make([]weightedSemanticEmbedding, 0, len(unit.segments))
++			for _, segment := range unit.segments {
++				segmentEmbeddings = append(segmentEmbeddings, weightedSemanticEmbedding{
++					embedding: embeddings[segment.embeddingIndex],
++					weight:    float64(segment.tokens),
++				})
++			}
++			unitEmbedding, err := poolWeightedSemanticEmbeddings(ctx, segmentEmbeddings)
++			if err != nil {
++				return nil, err
++			}
++			unitEmbeddings = append(unitEmbeddings, weightedSemanticEmbedding{embedding: unitEmbedding, weight: float64(unit.tokens)})
++		}
++		viewEmbedding, err := poolWeightedSemanticEmbeddings(ctx, unitEmbeddings)
++		if err != nil {
++			return nil, err
++		}
++		viewEmbeddings = append(viewEmbeddings, weightedSemanticEmbedding{
++			embedding: viewEmbedding,
++			weight:    float64(view.tokens) * view.weight,
++		})
++	}
++	return poolWeightedSemanticEmbeddings(ctx, viewEmbeddings)
++}
++
++func poolWeightedSemanticEmbeddings(ctx context.Context, embeddings []weightedSemanticEmbedding) ([]float32, error) {
++	if len(embeddings) == 0 {
++		return nil, fmt.Errorf("%w: cannot pool empty semantic embeddings", ErrRouterDCUnavailable)
++	}
++	var pooled []float64
++	var totalWeight float64
++	for _, item := range embeddings {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		if !isFinitePositive(item.weight) || len(item.embedding) == 0 {
++			return nil, fmt.Errorf("%w: invalid semantic embedding weight or dimension", ErrRouterDCUnavailable)
++		}
++		if pooled == nil {
++			pooled = make([]float64, len(item.embedding))
++		} else if len(item.embedding) != len(pooled) {
++			return nil, fmt.Errorf("%w: embedding dimension changed from %d to %d", ErrRouterDCUnavailable, len(pooled), len(item.embedding))
++		}
++		for index, value := range item.embedding {
++			if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
++				return nil, fmt.Errorf("%w: non-finite semantic embedding", ErrRouterDCUnavailable)
++			}
++			pooled[index] += float64(value) * item.weight
++		}
++		totalWeight += item.weight
++	}
++	var norm float64
++	result := make([]float32, len(pooled))
++	for index, value := range pooled {
++		result[index] = float32(value / totalWeight)
++		norm += float64(result[index]) * float64(result[index])
++	}
++	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
++		return nil, fmt.Errorf("%w: zero or non-finite pooled semantic embedding", ErrRouterDCUnavailable)
++	}
++	norm = math.Sqrt(norm)
++	for index := range result {
++		result[index] = float32(float64(result[index]) / norm)
++	}
++	return result, nil
++}
++
++func isFinitePositive(value float64) bool {
++	return value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
++}
+diff --git a/src/semantic-router/pkg/selection/selector.go b/src/semantic-router/pkg/selection/selector.go
+index dfe80e2..51fa94a 100644
+--- a/src/semantic-router/pkg/selection/selector.go
++++ b/src/semantic-router/pkg/selection/selector.go
+@@ -160,6 +160,10 @@ type SelectionContext struct {
+ 	// tenants. It is an opaque internal identifier and never enters model input.
+ 	SemanticCacheScope string
+ 
++	// SemanticRequest is the protocol-neutral canonical routing input. RouterDC
++	// prefers it over the legacy flattened conversation when present.
++	SemanticRequest *SemanticRequest
++
+ 	// ConversationHistory provides prior messages for context-aware selection
+ 	ConversationHistory []string
+ 
+@@ -213,6 +217,27 @@ type SelectionContext struct {
+ 	CacheAffinityCtx *CacheAffinityContext
+ }
+ 
++type SemanticSegment struct {
++	Label string
++	Value string
++}
++
++type SemanticUnit struct {
++	Kind     string
++	Segments []SemanticSegment
++}
++
++type SemanticView struct {
++	Kind   string
++	Weight float64
++	Units  []SemanticUnit
++}
++
++type SemanticRequest struct {
++	Schema string
++	Views  []SemanticView
++}
++
+ // ScopedRoutingName namespaces recipe-local task-family names for shared
+ // lookup-table state while keeping default-recipe keys unscoped.
+ func (c *SelectionContext) ScopedRoutingName(localName string) string {

@@ -29,6 +29,7 @@ services:
     environment:
       - SQL_DSN=postgresql://root:123456@postgres:5432/new-api
       - REDIS_CONN_STRING=redis://redis
+      - VIRTUAL_CACHE_REDIS_CONN_STRING=redis://redis
       - TZ=Asia/Shanghai
       - BATCH_UPDATE_ENABLED=true
       # Local HTTP dev mode: keep Secure=false and leave TRUSTED_URL unset. This disables the refresh/logout OriginGuard so the :5173 -> :3000 dev proxy works.
@@ -48,6 +49,9 @@ services:
     image: redis:7-alpine
     container_name: new-api-dev-redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - dev_redis_data:/data
     networks:
       - dev-network
 
@@ -69,9 +73,58 @@ services:
       timeout: 3s
       retries: 5
 
+  semantic-router:
+    profiles: ["semantic-router"]
+    build:
+      context: .
+      dockerfile: deploy/semantic-router/Dockerfile
+    image: new-api-vsr-semantic-view:local
+    container_name: new-api-dev-semantic-router
+    restart: unless-stopped
+    command: ["/app/config.yaml"]
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./deploy/semantic-router/config.yaml:/app/config.yaml:ro
+      - semantic_router_models:/app/models
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - NEW_API_VSR_INTERNAL_KEY=${NEW_API_VSR_INTERNAL_KEY:?NEW_API_VSR_INTERNAL_KEY is required}
+    depends_on:
+      redis:
+        condition: service_started
+    networks:
+      - dev-network
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+  semantic-router-envoy:
+    profiles: ["semantic-router"]
+    image: envoyproxy/envoy:v1.34-latest
+    container_name: new-api-dev-semantic-router-envoy
+    restart: unless-stopped
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    ports:
+      - "127.0.0.1:18899:8899"
+    volumes:
+      - ./deploy/semantic-router/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    depends_on:
+      semantic-router:
+        condition: service_healthy
+      new-api:
+        condition: service_started
+    networks:
+      - dev-network
+
 volumes:
   dev_data:
   dev_pg_data:
+  dev_redis_data:
+  semantic_router_models:
 
 networks:
   dev-network:

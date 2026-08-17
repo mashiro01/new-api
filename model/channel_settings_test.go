@@ -98,3 +98,35 @@ func TestAdvancedCustomChannelRequiresModelListRouteOnlyWhenUpdateChecksEnabled(
 		})
 	}
 }
+
+func TestAutoChannelSettingsAreTypeScoped(t *testing.T) {
+	t.Parallel()
+
+	config := &dto.AutoChannelConfig{
+		DefaultCandidate: "primary",
+		Contract: &dto.AutoVirtualModelContract{
+			ContextWindowTokens: 100_000,
+			MaxOutputTokens:     10_000,
+			DefaultThinkingMode: dto.AutoThinkingModeDisabled,
+		},
+		Router: &dto.AutoRouterTarget{
+			ChannelID: 99, Model: "vsr-auto", TargetProtocol: dto.AutoTargetOpenAIChat,
+		},
+		Candidates: []dto.AutoChannelCandidate{{
+			ID:                "primary",
+			ChannelID:         10,
+			Model:             "upstream-model",
+			TargetProtocol:    dto.AutoTargetResponses,
+			ZeroDataRetention: true,
+		}},
+	}
+
+	auto := &Channel{Type: constant.ChannelTypeAuto}
+	assert.ErrorContains(t, auto.ValidateSettings(), "auto is required")
+	auto.SetOtherSettings(dto.ChannelOtherSettings{Auto: config})
+	require.NoError(t, auto.ValidateSettings())
+
+	physical := &Channel{Type: constant.ChannelTypeOpenAI}
+	physical.SetOtherSettings(dto.ChannelOtherSettings{Auto: config})
+	assert.ErrorContains(t, physical.ValidateSettings(), "require an auto channel")
+}

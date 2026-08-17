@@ -1,0 +1,42 @@
+diff --git a/src/semantic-router/pkg/extproc/semantic_routing_view.go b/src/semantic-router/pkg/extproc/semantic_routing_view.go
+index 2b36b77..adb22c1 100644
+--- a/src/semantic-router/pkg/extproc/semantic_routing_view.go
++++ b/src/semantic-router/pkg/extproc/semantic_routing_view.go
+@@ -16,7 +16,12 @@ func semanticRoutingView(body []byte) string {
+ 		return string(body)
+ 	}
+ 	var view strings.Builder
+-	appendSemanticJSON(&view, "", gjson.ParseBytes(body))
++	root := gjson.ParseBytes(body)
++	if canonical := root.Get("_auto_routing_views"); canonical.Exists() {
++		appendSemanticJSON(&view, "", canonical)
++	} else {
++		appendSemanticJSON(&view, "", root)
++	}
+ 	if view.Len() == 0 {
+ 		return string(body)
+ 	}
+diff --git a/src/semantic-router/pkg/extproc/semantic_routing_view_test.go b/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
+index b8cfe99..62771fa 100644
+--- a/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
++++ b/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
+@@ -33,6 +33,19 @@ func TestSemanticRoutingViewPreservesProtocolControlsAndOrder(t *testing.T) {
+ 	}
+ }
+ 
++func TestSemanticRoutingViewPrefersCanonicalViews(t *testing.T) {
++	body := []byte(`{"model":"coding-auto","input":"private protocol wrapper","_auto_routing_views":{"task":{"initial":{"role":"user","parts":[{"kind":"text","text":"fix tests"}]}},"current":{"role":"tool","parts":[{"kind":"tool_result","result":"PASS"}]}}}`)
++	view := semanticRoutingView(body)
++	for _, want := range []string{"task.initial.parts.text: fix tests", "current.parts.result: PASS"} {
++		if !strings.Contains(view, want) {
++			t.Fatalf("semanticRoutingView() missing %q: %q", want, view)
++		}
++	}
++	if strings.Contains(view, "private protocol wrapper") || strings.Contains(view, "_auto_routing_views") {
++		t.Fatalf("semanticRoutingView() included protocol wrapper: %q", view)
++	}
++}
++
+ func TestSemanticRoutingViewFallsBackToOriginalInvalidJSON(t *testing.T) {
+ 	body := []byte(`{"messages":`)
+ 	if got := semanticRoutingView(body); got != string(body) {

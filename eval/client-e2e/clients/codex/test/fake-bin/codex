@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1:-}" == "--version" ]]; then
+  echo "codex-cli 0.146.0"
+  exit 0
+fi
+
+[[ -n "${CODEX_HOME:-}" ]]
+[[ -f "$CODEX_HOME/config.toml" ]]
+grep -Fq 'wire_api = "responses"' "$CODEX_HOME/config.toml"
+grep -Fq 'env_key = "NEW_API_API_KEY"' "$CODEX_HOME/config.toml"
+! grep -Fq 'e2e-placeholder-not-a-secret' "$CODEX_HOME/config.toml"
+
+args=" $* "
+[[ "$args" == *" --ask-for-approval never exec "* ]]
+[[ "$args" == *" --strict-config "* ]]
+[[ "$args" == *" --ephemeral "* ]]
+[[ "$args" == *" --json "* ]]
+[[ "$args" == *" --sandbox workspace-write "* ]]
+[[ "$args" != *"dangerously-bypass"* ]]
+
+prompt=$(cat)
+[[ "$prompt" == "Return the fixture value." ]]
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fixture-ok"}}'
+
+output_file=""
+while (($#)); do
+  if [[ "$1" == "--output-last-message" ]]; then
+    output_file=$2
+    break
+  fi
+  shift
+done
+[[ -n "$output_file" ]]
+printf '%s\n' 'fixture-ok' >"$output_file"

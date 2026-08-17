@@ -1,0 +1,251 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+--- a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+@@ -153,13 +153,16 @@ func TestCreateAutoSelectionResponseReturnsDecisionWithoutUpstreamBody(t *testin
+ 		VSRSelectedModel: "opus48", VSRSelectedDecisionName: "coding-agent-auto",
+ 		VSRSelectionMethod: "router_dc", RoutingLatencyMS: 23,
+ 	}
+-	response := createAutoSelectionResponse(ctx)
++	ctx.VSRRankedModels = []rankedModelScore{{Model: "opus48", Score: 0.7}, {Model: "sonnet5", Score: 0.3}}
++	response, err := createAutoSelectionResponse(ctx)
++	require.NoError(t, err)
+ 	immediate := response.GetImmediateResponse()
+ 	require.NotNil(t, immediate)
+ 	assert.Equal(t, typev3.StatusCode_OK, immediate.GetStatus().GetCode())
+-	assert.JSONEq(t, `{}`, string(immediate.GetBody()))
++	assert.JSONEq(t, `{"version":"v1","selected_model":"opus48","candidates":[{"model":"opus48","score":0.7},{"model":"sonnet5","score":0.3}]}`, string(immediate.GetBody()))
+ 	headers := headerValuesByName(immediate.GetHeaders().GetSetHeaders())
+ 	assert.Equal(t, "v1", headers[newAPIAutoSelectionResponseHeader])
++	assert.Equal(t, "application/json", headers["content-type"])
+ 	assert.Equal(t, "opus48", headers["x-vsr-selected-model"])
+ 	assert.Equal(t, "coding-agent-auto", headers["x-vsr-selected-decision"])
+ 	assert.Equal(t, "router_dc", headers["x-vsr-selected-algorithm"])
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_only.go b/src/semantic-router/pkg/extproc/auto_selection_only.go
+--- a/src/semantic-router/pkg/extproc/auto_selection_only.go
++++ b/src/semantic-router/pkg/extproc/auto_selection_only.go
+@@ -1,6 +1,9 @@
+ package extproc
+ 
+ import (
++	"encoding/json"
++	"fmt"
++
+ 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+ 	ext_proc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+ 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+@@ -8,7 +11,13 @@ import (
+ 
+ const newAPIAutoSelectionResponseHeader = "x-vsr-selection-only"
+ 
+-func createAutoSelectionResponse(ctx *RequestContext) *ext_proc.ProcessingResponse {
++type autoSelectionResponse struct {
++	Version       string             `json:"version"`
++	SelectedModel string             `json:"selected_model"`
++	Candidates    []rankedModelScore `json:"candidates"`
++}
++
++func createAutoSelectionResponse(ctx *RequestContext) (*ext_proc.ProcessingResponse, error) {
+ 	headers := buildResponseHeaderMutation(ctx, true)
+ 	if headers == nil {
+ 		headers = &ext_proc.HeaderMutation{}
+@@ -16,13 +25,22 @@ func createAutoSelectionResponse(ctx *RequestContext) *ext_proc.ProcessingRespon
+ 	headers.SetHeaders = append(headers.SetHeaders, &core.HeaderValueOption{
+ 		Header: &core.HeaderValue{Key: newAPIAutoSelectionResponseHeader, RawValue: []byte(newAPIAutoControlsVersion)},
+ 	})
++	headers.SetHeaders = append(headers.SetHeaders, &core.HeaderValueOption{
++		Header: &core.HeaderValue{Key: "content-type", RawValue: []byte("application/json")},
++	})
++	body, err := json.Marshal(autoSelectionResponse{
++		Version: newAPIAutoControlsVersion, SelectedModel: ctx.VSRSelectedModel, Candidates: ctx.VSRRankedModels,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("marshal auto selection response: %w", err)
++	}
+ 	return &ext_proc.ProcessingResponse{
+ 		Response: &ext_proc.ProcessingResponse_ImmediateResponse{
+ 			ImmediateResponse: &ext_proc.ImmediateResponse{
+ 				Status:  &typev3.HttpStatus{Code: typev3.StatusCode_OK},
+ 				Headers: headers,
+-				Body:    []byte("{}"),
++				Body:    body,
+ 			},
+ 		},
+-	}
++	}, nil
+ }
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+--- a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+@@ -130,7 +130,11 @@ func (r *OpenAIRouter) runRequestPreRoutingStages(
+ 		if selectedModel == "" {
+ 			return requestDecisionState{}, r.decisionEvaluationErrorResponse(ErrAutoRouteUnavailable)
+ 		}
+-		return requestDecisionState{}, createAutoSelectionResponse(ctx)
++		response, err := createAutoSelectionResponse(ctx)
++		if err != nil {
++			return requestDecisionState{}, r.decisionEvaluationErrorResponse(fmt.Errorf("%w: %v", ErrAutoRouteUnavailable, err))
++		}
++		return requestDecisionState{}, response
+ 	}
+ 
+ 	metrics.RecordModelRequest(selectedModel)
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_selector.go b/src/semantic-router/pkg/extproc/req_filter_classification_selector.go
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_selector.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_selector.go
+@@ -164,5 +164,10 @@ func (r *OpenAIRouter) selectWithSelector(
+ 		selectedModel,
+ 		ctx,
+ 	)
++	if method == selection.MethodRouterDC {
++		if err := recordSelectionRanking(ctx, recordCtx, result, selectedModel); err != nil {
++			return nil, string(method), fmt.Errorf("%w: invalid ranked result: %w", selection.ErrRouterDCUnavailable, err)
++		}
++	}
+ 	ctx.VSRSelectionReasoning = selectionReasoningForDiagnostics(
+ 		method,
+@@ -240,4 +245,7 @@ func (r *OpenAIRouter) selectSingleCandidateModel(
+ 		defaultCandidate,
+ 		ctx,
+ 	)
++	if err := recordSelectionRanking(ctx, recordCtx, result, selectedModel); err != nil {
++		return nil, "single", fmt.Errorf("invalid single-candidate ranking: %w", err)
++	}
+ 	ctx.VSRSelectionReasoning = boundedSelectionReasoning(result.Reasoning)
+diff --git a/src/semantic-router/pkg/extproc/request_context.go b/src/semantic-router/pkg/extproc/request_context.go
+--- a/src/semantic-router/pkg/extproc/request_context.go
++++ b/src/semantic-router/pkg/extproc/request_context.go
+@@ -186,3 +186,4 @@ type RequestContext struct {
+ 	VSRReasoningMode                string                                      // "on" or "off" - whether reasoning mode was determined to be used
+ 	VSRSelectedModel                string                                      // The model selected by VSR
++	VSRRankedModels                 []rankedModelScore                          // Final model first, remaining candidates ordered by selector score
+ 	VSRSelectionMethod              string                                      // Model selection algorithm used (e.g., "elo", "static", "router_dc")
+diff --git a/src/semantic-router/pkg/extproc/selection_ranking.go b/src/semantic-router/pkg/extproc/selection_ranking.go
+new file mode 100644
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/selection_ranking.go
+@@ -0,0 +1,71 @@
++package extproc
++
++import (
++	"fmt"
++	"math"
++	"sort"
++	"strings"
++
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/selection"
++)
++
++type rankedModelScore struct {
++	Model string  `json:"model"`
++	Score float64 `json:"score"`
++}
++
++func recordSelectionRanking(
++	ctx *RequestContext,
++	selCtx *selection.SelectionContext,
++	result *selection.SelectionResult,
++	selected *config.ModelRef,
++) error {
++	if ctx == nil || selCtx == nil || result == nil || selected == nil {
++		return fmt.Errorf("selection ranking inputs are incomplete")
++	}
++	if len(selCtx.CandidateModels) == 0 || len(result.AllScores) == 0 {
++		return fmt.Errorf("selection ranking is empty")
++	}
++
++	ranked := make([]rankedModelScore, 0, len(selCtx.CandidateModels))
++	seen := make(map[string]struct{}, len(selCtx.CandidateModels))
++	for _, candidate := range selCtx.CandidateModels {
++		model := strings.TrimSpace(candidate.Model)
++		if model == "" {
++			return fmt.Errorf("candidate model is empty")
++		}
++		if _, exists := seen[model]; exists {
++			return fmt.Errorf("candidate model %q is duplicated", model)
++		}
++		score, exists := result.AllScores[model]
++		if !exists && candidate.LoRAName != "" {
++			score, exists = result.AllScores[candidate.LoRAName]
++		}
++		if !exists || math.IsNaN(score) || math.IsInf(score, 0) {
++			return fmt.Errorf("candidate model %q has no finite score", model)
++		}
++		seen[model] = struct{}{}
++		ranked = append(ranked, rankedModelScore{Model: model, Score: score})
++	}
++
++	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].Score > ranked[j].Score })
++	selectedModel := strings.TrimSpace(selected.Model)
++	selectedIndex := -1
++	for i := range ranked {
++		if ranked[i].Model == selectedModel {
++			selectedIndex = i
++			break
++		}
++	}
++	if selectedIndex < 0 {
++		return fmt.Errorf("selected model %q is absent from ranking", selectedModel)
++	}
++	if selectedIndex > 0 {
++		winner := ranked[selectedIndex]
++		copy(ranked[1:selectedIndex+1], ranked[:selectedIndex])
++		ranked[0] = winner
++	}
++	ctx.VSRRankedModels = ranked
++	return nil
++}
+diff --git a/src/semantic-router/pkg/extproc/selection_ranking_test.go b/src/semantic-router/pkg/extproc/selection_ranking_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/selection_ranking_test.go
+@@ -0,0 +1,49 @@
++package extproc
++
++import (
++	"math"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/selection"
++)
++
++func TestRecordSelectionRankingOrdersAllCandidatesAndKeepsFinalSelectionFirst(t *testing.T) {
++	ctx := &RequestContext{}
++	selectionContext := &selection.SelectionContext{CandidateModels: []config.ModelRef{
++		{Model: "fast"}, {Model: "balanced"}, {Model: "quality"},
++	}}
++	result := &selection.SelectionResult{AllScores: map[string]float64{
++		"fast": 0.2, "balanced": 0.7, "quality": 0.1,
++	}}
++
++	require.NoError(t, recordSelectionRanking(ctx, selectionContext, result, &config.ModelRef{Model: "quality"}))
++	assert.Equal(t, []rankedModelScore{
++		{Model: "quality", Score: 0.1},
++		{Model: "balanced", Score: 0.7},
++		{Model: "fast", Score: 0.2},
++	}, ctx.VSRRankedModels)
++}
++
++func TestRecordSelectionRankingRejectsIncompleteOrNonFiniteScores(t *testing.T) {
++	tests := []struct {
++		name   string
++		scores map[string]float64
++	}{
++		{name: "missing candidate", scores: map[string]float64{"a": 1}},
++		{name: "non-finite candidate", scores: map[string]float64{"a": 1, "b": math.NaN()}},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			err := recordSelectionRanking(
++				&RequestContext{},
++				&selection.SelectionContext{CandidateModels: []config.ModelRef{{Model: "a"}, {Model: "b"}}},
++				&selection.SelectionResult{AllScores: test.scores},
++				&config.ModelRef{Model: "a"},
++			)
++			assert.Error(t, err)
++		})
++	}
++}

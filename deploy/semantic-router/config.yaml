@@ -1,0 +1,181 @@
+version: v0.3
+
+# This listener is the inference data plane. Auto requests must use this port;
+# the control API on 8080 does not execute RouterDC model selection.
+listeners:
+  - name: auto-api
+    address: 0.0.0.0
+    port: 8899
+    timeout: 300s
+
+# VSR selects a model, then relays to new-api with an internal service token.
+# new-api remains responsible for provider protocols, usage, billing, retries,
+# and physical channel selection. The internal token must not charge a customer;
+# customer billing happens on the outer virtual-model request.
+providers:
+  defaults:
+    default_model: sonnet5
+    default_reasoning_effort: high
+    reasoning_families:
+      deepseek:
+        type: deepseek_official
+        parameter: thinking
+  models:
+    - name: opus48
+      provider_model_id: claude-opus-4-8
+      api_format: openai
+      backend_refs:
+        - name: new-api
+          base_url: http://new-api:3000/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: NEW_API_VSR_INTERNAL_KEY
+    - name: sonnet5
+      provider_model_id: claude-sonnet-5
+      api_format: openai
+      backend_refs:
+        - name: new-api
+          base_url: http://new-api:3000/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: NEW_API_VSR_INTERNAL_KEY
+    - name: opus46
+      provider_model_id: claude-opus-4-6
+      api_format: openai
+      backend_refs:
+        - name: new-api
+          base_url: http://new-api:3000/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: NEW_API_VSR_INTERNAL_KEY
+    - name: deepseekv4-flash
+      provider_model_id: deepseek-v4-flash
+      api_format: openai
+      reasoning_family: deepseek
+      backend_refs:
+        - name: new-api
+          base_url: http://new-api:3000/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: NEW_API_VSR_INTERNAL_KEY
+
+routing:
+  modelCards:
+    - name: opus48
+      modality: text
+      context_window_size: 262144
+      description: Use for repository-scale multi-file work, production incidents, billing or security invariants, cross-system architecture, ambiguous root-cause analysis, and long tool-driven tasks. Avoid for localized edits, documentation, and routine feature implementation.
+      capabilities: [coding, agentic, architecture, debugging, code_review, long_context, reasoning, tools]
+    - name: sonnet5
+      modality: text
+      context_window_size: 262144
+      description: Use for routine production implementation, React forms, database compatibility, tests, ordinary debugging, code review, and medium multi-step coding work. Prefer this balanced model when neither a tiny edit nor repository-scale architecture is required.
+      capabilities: [coding, agentic, debugging, code_review, testing, tools]
+    - name: opus46
+      modality: text
+      context_window_size: 262144
+      description: Use for formal reasoning, concurrency and correctness proofs, careful refactoring analysis, architecture tradeoffs, and demanding code review. Prefer when analysis rigor matters more than executing a long repository task.
+      capabilities: [coding, agentic, architecture, code_review, reasoning, tools]
+    - name: deepseekv4-flash
+      modality: text
+      context_window_size: 262144
+      description: Use for tiny localized edits, renames, null checks, comments, test assertion changes, shell command fixes, simple algorithms, and short straightforward debugging. Avoid protocol conversion, architecture, billing, migrations, and repository-scale work.
+      capabilities: [coding, quick_edit, command_execution, debugging, tools, low_latency]
+
+
+entrypoints:
+  - model_names: [coding-auto]
+    recipe: coding-agent-auto
+
+# Add another virtual model by adding an entrypoint and a recipe. Model cards
+# and providers stay shared, so candidate count and composition are data, not
+# gateway code.
+recipes:
+  - name: coding-agent-auto
+    description: Select the best eligible model for coding and agent requests.
+    routing:
+      decisions:
+        - name: coding-agent-auto
+          description: Select the best eligible model for coding and agent requests.
+          priority: 100
+          rules:
+            operator: AND
+            conditions: []
+          modelRefs:
+            - model: opus48
+            - model: sonnet5
+            - model: opus46
+            - model: deepseekv4-flash
+          algorithm:
+            type: router_dc
+            router_dc:
+              temperature: 0.07
+              dimension_size: 768
+              min_similarity: 0.3
+              use_query_contrastive: true
+              use_model_contrastive: true
+              require_descriptions: true
+              use_capabilities: false
+              embedding_cache:
+                address: redis:6379
+                db: 0
+                key_prefix: 'new-api:auto:routerdc:embedding:'
+                revision: 'mmbert-embed-32k-2d-matryoshka-layer22-d768-v1'
+                ttl_seconds: 2592000
+                dial_timeout_ms: 100
+                read_timeout_ms: 100
+                write_timeout_ms: 100
+
+global:
+  router:
+    streamed_body:
+      enabled: true
+      # Match new-api's default MAX_REQUEST_BODY_MB. The virtual 256k-token
+      # contract remains the semantic limit; this is only a transport ceiling.
+      max_bytes: 134217728
+      timeout_sec: 300
+  services:
+    response_api:
+      enabled: true
+      # Durable Responses/conversation state. This is protocol state, not a
+      # semantic answer cache and not provider KV cache.
+      store_backend: redis
+      ttl_seconds: 2592000
+      max_responses: 100000
+      redis:
+        address: redis:6379
+        db: 0
+        key_prefix: 'new-api:auto:response-state:'
+        pool_size: 20
+        min_idle_conns: 2
+        max_retries: 3
+        dial_timeout: 5
+        read_timeout: 3
+        write_timeout: 3
+    router_replay:
+      enabled: false
+  model_catalog:
+    embeddings:
+      semantic:
+        mmbert_model_path: models/mmbert-embed-32k-2d-matryoshka
+        use_cpu: true
+        embedding_config:
+          backend: candle
+          model_type: mmbert
+          preload_embeddings: true
+          target_dimension: 768
+          target_layer: 22
+          enable_soft_matching: true
+          top_k: 1
+          min_score_threshold: 0.3
+  stores:
+    response_cache:
+      enabled: false

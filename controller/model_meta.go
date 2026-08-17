@@ -97,6 +97,10 @@ func CreateModelMeta(c *gin.Context) {
 		common.ApiErrorMsg(c, "模型名称不能为空")
 		return
 	}
+	if _, err := model.ParseModelCapabilities(m.Capabilities); err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
 	// 名称冲突检查
 	if dup, err := model.IsModelNameDuplicated(0, m.ModelName); err != nil {
 		common.ApiError(c, err)
@@ -141,6 +145,10 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		} else if dup {
 			common.ApiErrorMsg(c, "模型名称已存在")
+			return
+		}
+		if _, err := model.ParseModelCapabilities(m.Capabilities); err != nil {
+			common.ApiErrorMsg(c, err.Error())
 			return
 		}
 

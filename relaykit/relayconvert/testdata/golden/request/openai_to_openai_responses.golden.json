@@ -8,6 +8,7 @@
           "type": "input_text"
         },
         {
+          "detail": "high",
           "image_url": "https://example.com/cat.png",
           "type": "input_image"
         }
@@ -36,6 +37,8 @@
   ],
   "instructions": "You are a helpful assistant.",
   "max_output_tokens": 1024,
+  "prompt_cache_key": "mock-cache-key",
+  "prompt_cache_retention": "24h",
   "stream": true,
   "tool_choice": "auto",
   "tools": [

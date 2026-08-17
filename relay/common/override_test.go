@@ -2109,7 +2109,7 @@ func TestGetEffectiveHeaderOverrideUsesRuntimeOverrideAsFinalResult(t *testing.T
 	}
 }
 
-func TestRemoveDisabledFieldsSkipWhenChannelPassThroughEnabled(t *testing.T) {
+func TestRemoveDisabledFieldsAppliesPolicyWhenChannelPassThroughEnabled(t *testing.T) {
 	input := `{
 		"service_tier":"flex",
 		"safety_identifier":"user-123",
@@ -2119,13 +2119,11 @@ func TestRemoveDisabledFieldsSkipWhenChannelPassThroughEnabled(t *testing.T) {
 	settings := dto.ChannelOtherSettings{}
 
 	out, err := RemoveDisabledFields([]byte(input), settings, true)
-	if err != nil {
-		t.Fatalf("RemoveDisabledFields returned error: %v", err)
-	}
-	assertJSONEqual(t, input, string(out))
+	require.NoError(t, err)
+	assertJSONEqual(t, `{"store":true}`, string(out))
 }
 
-func TestRemoveDisabledFieldsSkipWhenGlobalPassThroughEnabled(t *testing.T) {
+func TestRemoveDisabledFieldsAppliesPolicyWhenGlobalPassThroughEnabled(t *testing.T) {
 	original := model_setting.GetGlobalSettings().PassThroughRequestEnabled
 	model_setting.GetGlobalSettings().PassThroughRequestEnabled = true
 	t.Cleanup(func() {
@@ -2140,10 +2138,8 @@ func TestRemoveDisabledFieldsSkipWhenGlobalPassThroughEnabled(t *testing.T) {
 	settings := dto.ChannelOtherSettings{}
 
 	out, err := RemoveDisabledFields([]byte(input), settings, false)
-	if err != nil {
-		t.Fatalf("RemoveDisabledFields returned error: %v", err)
-	}
-	assertJSONEqual(t, input, string(out))
+	require.NoError(t, err)
+	assertJSONEqual(t, `{}`, string(out))
 }
 
 func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {

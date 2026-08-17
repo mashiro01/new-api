@@ -1,0 +1,642 @@
+diff --git a/src/semantic-router/pkg/embedding/provider.go b/src/semantic-router/pkg/embedding/provider.go
+index 9c3990ee..42ecc58d 100644
+--- a/src/semantic-router/pkg/embedding/provider.go
++++ b/src/semantic-router/pkg/embedding/provider.go
+@@ -68,10 +68,16 @@ func (p *FuncProvider) Embed(ctx context.Context, text string) ([]float32, error
+ func (p *FuncProvider) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+ 	embeddings := make([][]float32, len(texts))
+ 	for i, text := range texts {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
+ 		embedding, err := p.Embed(ctx, text)
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
+ 		embeddings[i] = embedding
+ 	}
+ 	return embeddings, nil
+diff --git a/src/semantic-router/pkg/embedding/provider_test.go b/src/semantic-router/pkg/embedding/provider_test.go
+new file mode 100644
+index 00000000..de9247c8
+--- /dev/null
++++ b/src/semantic-router/pkg/embedding/provider_test.go
+@@ -0,0 +1,27 @@
++package embedding
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFuncProviderEmbedBatchStopsBetweenItemsAfterCancellation(t *testing.T) {
++	ctx, cancel := context.WithCancel(t.Context())
++	var calls atomic.Int32
++	provider, err := NewFuncProvider("test", 2, func(context.Context, string) ([]float32, error) {
++		calls.Add(1)
++		cancel()
++		return []float32{1, 0}, nil
++	})
++	require.NoError(t, err)
++
++	embeddings, err := provider.EmbedBatch(ctx, []string{"first", "second"})
++
++	assert.Nil(t, embeddings)
++	assert.ErrorIs(t, err, context.Canceled)
++	assert.Equal(t, int32(1), calls.Load())
++}
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 08248f3f..c3661b63 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -29,14 +29,39 @@ import (
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/embedding"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/observability/logging"
+-	"golang.org/x/sync/singleflight"
+ )
+ 
+ const (
+-	routerDCSemanticChunkBytes = 24 * 1024
+-	routerDCSemanticCacheSize  = 2048
++	routerDCSemanticChunkBytes     = 24 * 1024
++	routerDCSemanticCacheSize      = 2048
++	routerDCEmbeddingBatchMaxItems = 16
++	routerDCEmbeddingBatchMaxBytes = 256 * 1024
+ )
+ 
++type routerDCEmbeddingFlight struct {
++	digest    [sha256.Size]byte
++	text      string
++	done      chan struct{}
++	embedding []float32
++	err       error
++	waiters   int
++	batch     *routerDCEmbeddingBatch
++}
++
++type routerDCEmbeddingBatch struct {
++	ctx       context.Context
++	cancel    context.CancelFunc
++	flights   []*routerDCEmbeddingFlight
++	waiters   int
++	completed bool
++}
++
++type routerDCEmbeddingRef struct {
++	flight      *routerDCEmbeddingFlight
++	shared      bool
++	waitStarted time.Time
++}
++
+ // RouterDCConfig configures the RouterDC dual-contrastive selector
+ // Based on arXiv:2409.19886 - Query-Based Router by Dual Contrastive Learning
+ type RouterDCConfig struct {
+@@ -103,7 +128,8 @@ type RouterDCSelector struct {
+ 	semanticChunkMu         sync.RWMutex
+ 	semanticChunkEmbeddings map[[sha256.Size]byte][]float32
+ 	semanticChunkFIFO       [][sha256.Size]byte
+-	semanticChunkFlight     singleflight.Group
++	semanticChunkFlightMu   sync.Mutex
++	semanticChunkFlights    map[[sha256.Size]byte]*routerDCEmbeddingFlight
+ }
+ 
+ // NewRouterDCSelector creates a new RouterDC-based selector
+@@ -117,6 +143,7 @@ func NewRouterDCSelector(cfg *RouterDCConfig) *RouterDCSelector {
+ 		affinityMatrix:          make(map[string]map[string]float64),
+ 		semanticChunkEmbeddings: make(map[[sha256.Size]byte][]float32),
+ 		semanticChunkFIFO:       make([][sha256.Size]byte, 0, routerDCSemanticCacheSize),
++		semanticChunkFlights:    make(map[[sha256.Size]byte]*routerDCEmbeddingFlight),
+ 	}
+ }
+ 
+@@ -396,16 +423,18 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ 		return r.embeddingProvider.Embed(ctx, query)
+ 	}
+ 
++	embeddings, err := r.embedSemanticChunks(ctx, chunks)
++	if err != nil {
++		return nil, err
++	}
++
+ 	var pooled []float64
+ 	var totalWeight float64
+-	for _, chunk := range chunks {
++	for i, chunk := range chunks {
+ 		if err := ctx.Err(); err != nil {
+ 			return nil, err
+ 		}
+-		embedding, err := r.embedSemanticChunk(ctx, chunk)
+-		if err != nil {
+-			return nil, err
+-		}
++		embedding := embeddings[i]
+ 		if len(pooled) == 0 {
+ 			pooled = make([]float64, len(embedding))
+ 		} else if len(embedding) != len(pooled) {
+@@ -442,79 +471,225 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ // every completed prefix chunk on each tool turn while preserving the complete
+ // semantic view.
+ func (r *RouterDCSelector) embedSemanticChunk(ctx context.Context, chunk string) ([]float32, error) {
++	embeddings, err := r.embedSemanticChunks(ctx, []string{chunk})
++	if err != nil {
++		return nil, err
++	}
++	return embeddings[0], nil
++}
++
++// embedSemanticChunks batches bounded cache misses while sharing identical
++// in-flight chunks across requests. Each caller owns one waiter reference per
++// chunk and can leave independently; provider work is canceled only after the
++// last waiter for every flight in its batch leaves.
++func (r *RouterDCSelector) embedSemanticChunks(ctx context.Context, chunks []string) ([][]float32, error) {
+ 	if err := ctx.Err(); err != nil {
+ 		return nil, err
+ 	}
+-	digest := sha256.Sum256([]byte(chunk))
+-	r.semanticChunkMu.RLock()
+-	embedding, ok := r.semanticChunkEmbeddings[digest]
+-	r.semanticChunkMu.RUnlock()
+-	if ok {
+-		RecordRouterDCSemanticChunkCache("hit")
+-		return embedding, nil
+-	}
+-
+-	flightStarted := time.Now()
+-	leader := false
+-	lateHit := false
+-	resultChannel := r.semanticChunkFlight.DoChan(string(digest[:]), func() (any, error) {
+-		// Shared embedding work must not inherit the first caller's cancellation:
+-		// that caller can leave while other waiters still need the same result.
+-		// Provider-specific timeouts remain authoritative. Native providers cannot
+-		// interrupt a C call, so they check cancellation before and after it.
+-		workCtx := context.WithoutCancel(ctx)
++	if len(chunks) == 0 {
++		return [][]float32{}, nil
++	}
++
++	results := make([][]float32, len(chunks))
++	refs := make([]routerDCEmbeddingRef, 0, len(chunks))
++	newFlights := make([]*routerDCEmbeddingFlight, 0, len(chunks))
++	refIndexes := make([]int, 0, len(chunks))
++	for i, chunk := range chunks {
++		if err := ctx.Err(); err != nil {
++			r.releaseSemanticChunkRefs(refs)
++			return nil, err
++		}
++		digest := sha256.Sum256([]byte(chunk))
+ 		r.semanticChunkMu.RLock()
+-		cached, exists := r.semanticChunkEmbeddings[digest]
++		cached, ok := r.semanticChunkEmbeddings[digest]
+ 		r.semanticChunkMu.RUnlock()
+-		if exists {
+-			lateHit = true
+-			return cached, nil
++		if ok {
++			RecordRouterDCSemanticChunkCache("hit")
++			results[i] = cached
++			continue
+ 		}
+ 
+-		leader = true
+-		RecordRouterDCSemanticChunkCache("miss")
+-		embeddingStarted := time.Now()
+-		embedding, err := r.embeddingProvider.Embed(workCtx, chunk)
+-		RecordRouterDCSemanticChunkEmbeddingDuration(time.Since(embeddingStarted))
+-		if err != nil {
++		r.semanticChunkFlightMu.Lock()
++		r.semanticChunkMu.RLock()
++		cached, ok = r.semanticChunkEmbeddings[digest]
++		r.semanticChunkMu.RUnlock()
++		if ok {
++			r.semanticChunkFlightMu.Unlock()
++			RecordRouterDCSemanticChunkCache("hit")
++			results[i] = cached
++			continue
++		}
++		flight, shared := r.semanticChunkFlights[digest]
++		if shared {
++			flight.waiters++
++			if flight.batch != nil {
++				flight.batch.waiters++
++			}
++		} else {
++			flight = &routerDCEmbeddingFlight{
++				digest:  digest,
++				text:    chunk,
++				done:    make(chan struct{}),
++				waiters: 1,
++			}
++			r.semanticChunkFlights[digest] = flight
++			newFlights = append(newFlights, flight)
++			RecordRouterDCSemanticChunkCache("miss")
++		}
++		r.semanticChunkFlightMu.Unlock()
++		refs = append(refs, routerDCEmbeddingRef{flight: flight, shared: shared, waitStarted: time.Now()})
++		refIndexes = append(refIndexes, i)
++	}
++
++	batches := r.assignSemanticChunkBatches(ctx, newFlights)
++	if len(batches) > 0 {
++		go r.runSemanticChunkBatches(batches)
++	}
++	defer r.releaseSemanticChunkRefs(refs)
++
++	for i, ref := range refs {
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-ref.flight.done:
++		}
++		if err := ctx.Err(); err != nil {
+ 			return nil, err
+ 		}
++		if ref.shared {
++			RecordRouterDCSemanticChunkCache("shared")
++			RecordRouterDCSemanticChunkSingleflightWait(time.Since(ref.waitStarted))
++		}
++		if ref.flight.err != nil {
++			return nil, ref.flight.err
++		}
++		results[refIndexes[i]] = ref.flight.embedding
++	}
++	return results, nil
++}
++
++func (r *RouterDCSelector) assignSemanticChunkBatches(ctx context.Context, flights []*routerDCEmbeddingFlight) []*routerDCEmbeddingBatch {
++	if len(flights) == 0 {
++		return nil
++	}
++
++	r.semanticChunkFlightMu.Lock()
++	defer r.semanticChunkFlightMu.Unlock()
++	batches := make([]*routerDCEmbeddingBatch, 0, (len(flights)+routerDCEmbeddingBatchMaxItems-1)/routerDCEmbeddingBatchMaxItems)
++	for len(flights) > 0 {
++		itemCount := 0
++		byteCount := 0
++		for itemCount < len(flights) && itemCount < routerDCEmbeddingBatchMaxItems {
++			nextBytes := len(flights[itemCount].text)
++			if itemCount > 0 && byteCount+nextBytes > routerDCEmbeddingBatchMaxBytes {
++				break
++			}
++			byteCount += nextBytes
++			itemCount++
++		}
++		workCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
++		batch := &routerDCEmbeddingBatch{ctx: workCtx, cancel: cancel, flights: flights[:itemCount]}
++		for _, flight := range batch.flights {
++			flight.batch = batch
++			batch.waiters += flight.waiters
++		}
++		batches = append(batches, batch)
++		flights = flights[itemCount:]
++	}
++	return batches
++}
+ 
++func (r *RouterDCSelector) runSemanticChunkBatches(batches []*routerDCEmbeddingBatch) {
++	for i, batch := range batches {
++		if err := r.runSemanticChunkBatch(batch); err != nil {
++			for _, remaining := range batches[i+1:] {
++				r.completeSemanticChunkBatch(remaining, nil, err, 0, false)
++			}
++			return
++		}
++	}
++}
++
++func (r *RouterDCSelector) runSemanticChunkBatch(batch *routerDCEmbeddingBatch) error {
++	texts := make([]string, len(batch.flights))
++	for i, flight := range batch.flights {
++		texts[i] = flight.text
++	}
++
++	embeddingStarted := time.Now()
++	embeddings, err := r.embeddingProvider.EmbedBatch(batch.ctx, texts)
++	duration := time.Since(embeddingStarted)
++	if err == nil && len(embeddings) != len(batch.flights) {
++		err = fmt.Errorf("embedding provider returned %d embeddings for %d semantic chunks", len(embeddings), len(batch.flights))
++	}
++	if err == nil {
++		err = batch.ctx.Err()
++	}
++	r.completeSemanticChunkBatch(batch, embeddings, err, duration, true)
++	return err
++}
++
++func (r *RouterDCSelector) completeSemanticChunkBatch(batch *routerDCEmbeddingBatch, embeddings [][]float32, err error, duration time.Duration, recordDuration bool) {
++	r.semanticChunkFlightMu.Lock()
++	batch.completed = true
++	if err == nil {
+ 		r.semanticChunkMu.Lock()
+-		if len(r.semanticChunkFIFO) == routerDCSemanticCacheSize {
+-			delete(r.semanticChunkEmbeddings, r.semanticChunkFIFO[0])
+-			copy(r.semanticChunkFIFO, r.semanticChunkFIFO[1:])
+-			r.semanticChunkFIFO = r.semanticChunkFIFO[:len(r.semanticChunkFIFO)-1]
++		for i, flight := range batch.flights {
++			if len(r.semanticChunkFIFO) == routerDCSemanticCacheSize {
++				delete(r.semanticChunkEmbeddings, r.semanticChunkFIFO[0])
++				copy(r.semanticChunkFIFO, r.semanticChunkFIFO[1:])
++				r.semanticChunkFIFO = r.semanticChunkFIFO[:len(r.semanticChunkFIFO)-1]
++			}
++			r.semanticChunkEmbeddings[flight.digest] = embeddings[i]
++			r.semanticChunkFIFO = append(r.semanticChunkFIFO, flight.digest)
+ 		}
+-		r.semanticChunkEmbeddings[digest] = embedding
+-		r.semanticChunkFIFO = append(r.semanticChunkFIFO, digest)
+ 		r.semanticChunkMu.Unlock()
+-		return embedding, nil
+-	})
+-	var flightResult singleflight.Result
+-	select {
+-	case <-ctx.Done():
+-		return nil, ctx.Err()
+-	case flightResult = <-resultChannel:
+-	}
+-	if err := ctx.Err(); err != nil {
+-		return nil, err
+ 	}
+-	value, err, shared := flightResult.Val, flightResult.Err, flightResult.Shared
+-	if lateHit {
+-		RecordRouterDCSemanticChunkCache("hit")
+-	} else if !leader && shared {
+-		RecordRouterDCSemanticChunkCache("shared")
+-		RecordRouterDCSemanticChunkSingleflightWait(time.Since(flightStarted))
++	for i, flight := range batch.flights {
++		if recordDuration {
++			RecordRouterDCSemanticChunkEmbeddingDuration(duration)
++		}
++		if current := r.semanticChunkFlights[flight.digest]; current == flight {
++			delete(r.semanticChunkFlights, flight.digest)
++		}
++		flight.err = err
++		if err == nil {
++			flight.embedding = embeddings[i]
++		}
++		close(flight.done)
+ 	}
+-	if err != nil {
+-		return nil, err
++	r.semanticChunkFlightMu.Unlock()
++	batch.cancel()
++}
++
++func (r *RouterDCSelector) releaseSemanticChunkRefs(refs []routerDCEmbeddingRef) {
++	var cancels []context.CancelFunc
++	r.semanticChunkFlightMu.Lock()
++	for _, ref := range refs {
++		flight := ref.flight
++		flight.waiters--
++		if flight.batch == nil {
++			if flight.waiters == 0 && r.semanticChunkFlights[flight.digest] == flight {
++				delete(r.semanticChunkFlights, flight.digest)
++			}
++			continue
++		}
++		batch := flight.batch
++		batch.waiters--
++		if batch.waiters != 0 || batch.completed {
++			continue
++		}
++		for _, batchFlight := range batch.flights {
++			if r.semanticChunkFlights[batchFlight.digest] == batchFlight {
++				delete(r.semanticChunkFlights, batchFlight.digest)
++			}
++		}
++		cancels = append(cancels, batch.cancel)
+ 	}
+-	embedding, ok = value.([]float32)
+-	if !ok {
+-		return nil, fmt.Errorf("unexpected semantic chunk embedding type %T", value)
++	r.semanticChunkFlightMu.Unlock()
++	for _, cancel := range cancels {
++		cancel()
+ 	}
+-	return embedding, nil
+ }
+ 
+ func splitSemanticRoutingText(text string, maxBytes int) []string {
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index b8aac203..3fd2d05e 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -2,6 +2,7 @@ package selection
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"errors"
+ 	"runtime"
+ 	"strings"
+@@ -20,6 +21,22 @@ import (
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/embedding"
+ )
+ 
++type routerDCTestBatchProvider struct {
++	embedBatch func(context.Context, []string) ([][]float32, error)
++}
++
++func (p *routerDCTestBatchProvider) Embed(context.Context, string) ([]float32, error) {
++	return nil, errors.New("unexpected single embedding call")
++}
++
++func (p *routerDCTestBatchProvider) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
++	return p.embedBatch(ctx, texts)
++}
++
++func (*routerDCTestBatchProvider) Dimension() int { return 2 }
++
++func (*routerDCTestBatchProvider) Backend() string { return "test" }
++
+ func histogramSampleCount(t *testing.T, metric prometheus.Metric) uint64 {
+ 	t.Helper()
+ 	value := &dto.Metric{}
+@@ -105,6 +122,43 @@ func TestRouterDCPoolsEveryChunk(t *testing.T) {
+ 	}
+ }
+ 
++func TestRouterDCBatchesConversationCacheMissesWithinBounds(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	var mu sync.Mutex
++	var batchSizes []int
++	var batchBytes []int
++	selector.SetEmbeddingProvider(&routerDCTestBatchProvider{
++		embedBatch: func(_ context.Context, texts []string) ([][]float32, error) {
++			bytes := 0
++			embeddings := make([][]float32, len(texts))
++			for i, text := range texts {
++				bytes += len(text)
++				embeddings[i] = []float32{1, 0}
++			}
++			mu.Lock()
++			batchSizes = append(batchSizes, len(texts))
++			batchBytes = append(batchBytes, bytes)
++			mu.Unlock()
++			return embeddings, nil
++		},
++	})
++	var text strings.Builder
++	for i := range 12 {
++		text.WriteString(strings.Repeat(string(rune('a'+i)), routerDCSemanticChunkBytes))
++	}
++
++	_, err := selector.embedSemanticConversation(t.Context(), nil, text.String())
++
++	require.NoError(t, err)
++	mu.Lock()
++	defer mu.Unlock()
++	assert.Equal(t, []int{10, 2}, batchSizes)
++	for i := range batchSizes {
++		assert.LessOrEqual(t, batchSizes[i], routerDCEmbeddingBatchMaxItems)
++		assert.LessOrEqual(t, batchBytes[i], routerDCEmbeddingBatchMaxBytes)
++	}
++}
++
+ func TestRouterDCReusesStablePrefixChunkEmbeddings(t *testing.T) {
+ 	selector := NewRouterDCSelector(nil)
+ 	calls := 0
+@@ -241,6 +295,62 @@ func TestRouterDCLeaderCancellationDoesNotCancelSharedEmbedding(t *testing.T) {
+ 	assert.Equal(t, int32(1), calls.Load())
+ }
+ 
++func TestRouterDCCancelsSharedBatchOnlyAfterEveryWaiterLeaves(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	providerStarted := make(chan struct{})
++	providerCanceled := make(chan struct{})
++	selector.SetEmbeddingProvider(&routerDCTestBatchProvider{
++		embedBatch: func(ctx context.Context, _ []string) ([][]float32, error) {
++			close(providerStarted)
++			<-ctx.Done()
++			close(providerCanceled)
++			return nil, ctx.Err()
++		},
++	})
++	firstCtx, cancelFirst := context.WithCancel(t.Context())
++	secondCtx, cancelSecond := context.WithCancel(t.Context())
++	firstResult := make(chan error, 1)
++	secondResult := make(chan error, 1)
++	const chunk = "all waiters cancellation chunk"
++	go func() {
++		_, err := selector.embedSemanticChunk(firstCtx, chunk)
++		firstResult <- err
++	}()
++	<-providerStarted
++	go func() {
++		_, err := selector.embedSemanticChunk(secondCtx, chunk)
++		secondResult <- err
++	}()
++	digest := sha256.Sum256([]byte(chunk))
++	require.Eventually(t, func() bool {
++		selector.semanticChunkFlightMu.Lock()
++		defer selector.semanticChunkFlightMu.Unlock()
++		flight := selector.semanticChunkFlights[digest]
++		return flight != nil && flight.waiters == 2
++	}, time.Second, time.Millisecond)
++
++	cancelFirst()
++	assert.ErrorIs(t, <-firstResult, context.Canceled)
++	select {
++	case <-providerCanceled:
++		t.Fatal("shared provider work canceled while a waiter remained")
++	default:
++	}
++
++	cancelSecond()
++	assert.ErrorIs(t, <-secondResult, context.Canceled)
++	select {
++	case <-providerCanceled:
++	case <-time.After(time.Second):
++		t.Fatal("provider work was not canceled after every waiter left")
++	}
++	require.Eventually(t, func() bool {
++		selector.semanticChunkFlightMu.Lock()
++		defer selector.semanticChunkFlightMu.Unlock()
++		return len(selector.semanticChunkFlights) == 0
++	}, time.Second, time.Millisecond)
++}
++
+ func TestRouterDCCancellationDoesNotStartAnotherChunk(t *testing.T) {
+ 	selector := NewRouterDCSelector(nil)
+ 	var calls atomic.Int32
+@@ -272,6 +382,48 @@ func TestRouterDCCancellationDoesNotStartAnotherChunk(t *testing.T) {
+ 	close(releaseEmbedding)
+ }
+ 
++func TestRouterDCCancellationDoesNotStartAnotherBoundedBatch(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	var calls atomic.Int32
++	firstBatchStarted := make(chan struct{})
++	providerExited := make(chan struct{})
++	selector.SetEmbeddingProvider(&routerDCTestBatchProvider{
++		embedBatch: func(ctx context.Context, _ []string) ([][]float32, error) {
++			if calls.Add(1) == 1 {
++				close(firstBatchStarted)
++			}
++			<-ctx.Done()
++			close(providerExited)
++			return nil, ctx.Err()
++		},
++	})
++	var text strings.Builder
++	for i := range 12 {
++		text.WriteString(strings.Repeat(string(rune('a'+i)), routerDCSemanticChunkBytes))
++	}
++	ctx, cancel := context.WithCancel(t.Context())
++	result := make(chan error, 1)
++	go func() {
++		_, err := selector.embedSemanticConversation(ctx, nil, text.String())
++		result <- err
++	}()
++	<-firstBatchStarted
++
++	cancel()
++	assert.ErrorIs(t, <-result, context.Canceled)
++	select {
++	case <-providerExited:
++	case <-time.After(time.Second):
++		t.Fatal("active provider batch did not exit after cancellation")
++	}
++	assert.Equal(t, int32(1), calls.Load())
++	require.Eventually(t, func() bool {
++		selector.semanticChunkFlightMu.Lock()
++		defer selector.semanticChunkFlightMu.Unlock()
++		return len(selector.semanticChunkFlights) == 0
++	}, time.Second, time.Millisecond)
++}
++
+ func TestRouterDCSelectPropagatesRequestContextToEmbeddingProvider(t *testing.T) {
+ 	type contextKey struct{}
+ 	selector := NewRouterDCSelector(nil)
+@@ -341,6 +493,24 @@ func TestRouterDCSelectReturnsEmbeddingErrorWithoutDefaultWinner(t *testing.T) {
+ 	assert.ErrorIs(t, err, embedErr)
+ }
+ 
++func TestRouterDCSelectRejectsMalformedBatchWithoutWinner(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	selector.SetEmbeddingProvider(&routerDCTestBatchProvider{
++		embedBatch: func(context.Context, []string) ([][]float32, error) {
++			return [][]float32{}, nil
++		},
++	})
++	selector.SetModelEmbedding("model-a", []float32{1, 0})
++
++	result, err := selector.Select(t.Context(), &SelectionContext{
++		Query:           "route this request",
++		CandidateModels: []config.ModelRef{{Model: "model-a"}},
++	})
++
++	assert.Nil(t, result)
++	assert.ErrorContains(t, err, "returned 0 embeddings for 1 semantic chunks")
++}
++
+ func TestRouterDCModelInitializationUsesStartupContext(t *testing.T) {
+ 	type contextKey struct{}
+ 	selector := NewRouterDCSelector(nil)
+

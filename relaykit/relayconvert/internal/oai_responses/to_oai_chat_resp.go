@@ -61,6 +61,7 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 	}
 
 	text := ExtractOutputTextFromResponses(resp)
+	refusal := ExtractRefusalTextFromResponses(resp)
 	reasoning := ExtractReasoningTextFromResponses(resp)
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -102,6 +103,12 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 	msg := dto.Message{
 		Role:    "assistant",
 		Content: text,
+	}
+	if refusal != "" {
+		msg.Refusal = &refusal
+		if text == "" {
+			msg.Content = nil
+		}
 	}
 	if reasoning != "" {
 		msg.ReasoningContent = &reasoning
@@ -207,6 +214,24 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 		}
 	}
 	return sb.String()
+}
+
+func ExtractRefusalTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
+	if resp == nil || len(resp.Output) == 0 {
+		return ""
+	}
+	var refusal strings.Builder
+	for _, out := range resp.Output {
+		if out.Refusal != "" {
+			refusal.WriteString(out.Refusal)
+		}
+		for _, content := range out.Content {
+			if content.Refusal != "" {
+				refusal.WriteString(content.Refusal)
+			}
+		}
+	}
+	return refusal.String()
 }
 
 func ExtractReasoningTextFromResponses(resp *dto.OpenAIResponsesResponse) string {

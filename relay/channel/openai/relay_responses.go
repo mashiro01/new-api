@@ -11,6 +11,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -33,9 +34,15 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
-
-	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	forceMarshal := false
+	if info.CanonicalConversation != nil && info.CanonicalConversation.ResponseID != "" {
+		responsesResponse.ID = info.CanonicalConversation.ResponseID
+		forceMarshal = true
+	}
+	if publicModel := relaycommon.ResponseModelName(c, info, ""); publicModel != "" {
+		responsesResponse.Model = publicModel
+		forceMarshal = true
+	}
 
 	// compute usage
 	usage := dto.Usage{}
@@ -68,6 +75,33 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 	}
 	imageCounter.Commit(info)
+	status := strings.Trim(strings.TrimSpace(string(responsesResponse.Status)), `"`)
+	if info.CanonicalExecution.ResponseID != "" && (status == "completed" || status == "done") {
+		output, canonicalErr := common.Marshal(responsesResponse.Output)
+		if canonicalErr != nil {
+			return nil, types.NewError(canonicalErr, types.ErrorCodeBadResponseBody)
+		}
+		responseState, canonicalErr := canonical.Parse(&dto.OpenAIResponsesRequest{Input: output})
+		if canonicalErr != nil {
+			return nil, types.NewError(canonicalErr, types.ErrorCodeBadResponseBody)
+		}
+		if canonicalErr = service.CommitCanonicalResponse(info, responseState, &usage); canonicalErr != nil {
+			return nil, types.NewError(canonicalErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if publicUsage := service.VirtualCachePublicUsage(info, &usage); publicUsage != nil && info.VirtualCacheQuote != nil {
+		responsesResponse.Usage = publicUsage
+		forceMarshal = true
+	}
+	if forceMarshal {
+		responseBody, err = common.Marshal(responsesResponse)
+		if err != nil {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		}
+	}
+
+	// Only publish the response after its canonical state commit succeeds.
+	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &usage, nil
 }
@@ -84,6 +118,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var responseTextBuilder strings.Builder
 	imageCounter := &relaycommon.ImageGenerationCallCounter{}
 	imageCommitted := false
+	var pendingTerminal *dto.ResponsesStreamResponse
+	var pendingTerminalData string
+	canonicalCommitRequired := false
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -94,9 +131,47 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
-		sendResponsesStreamData(c, streamResponse, data)
+		if streamResponse.Response != nil {
+			forceMarshal := false
+			if info.CanonicalConversation != nil && info.CanonicalConversation.ResponseID != "" {
+				streamResponse.Response.ID = info.CanonicalConversation.ResponseID
+				forceMarshal = true
+			}
+			if publicModel := relaycommon.ResponseModelName(c, info, ""); publicModel != "" {
+				streamResponse.Response.Model = publicModel
+				forceMarshal = true
+			}
+			if forceMarshal {
+				if encoded, marshalErr := common.Marshal(streamResponse); marshalErr == nil {
+					data = string(encoded)
+				}
+			}
+		}
+		if err := recordCanonicalResponsesChunk(info, &streamResponse); err != nil {
+			sr.Stop(err)
+			return
+		}
+		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") && streamResponse.Response != nil && streamResponse.Response.Usage != nil {
+			provider := &dto.Usage{
+				PromptTokens: streamResponse.Response.Usage.InputTokens, CompletionTokens: streamResponse.Response.Usage.OutputTokens,
+				TotalTokens: streamResponse.Response.Usage.TotalTokens,
+			}
+			if streamResponse.Response.Usage.InputTokensDetails != nil {
+				provider.PromptTokensDetails = *streamResponse.Response.Usage.InputTokensDetails
+			}
+			if publicUsage := service.VirtualCachePublicUsage(info, provider); publicUsage != nil && info.VirtualCacheQuote != nil {
+				streamResponse.Response.Usage = publicUsage
+				if encoded, marshalErr := common.Marshal(streamResponse); marshalErr == nil {
+					data = string(encoded)
+				}
+			}
+		}
+		isTerminal := false
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
+			isTerminal = true
+			canonicalCommitRequired = true
+			info.StreamStatus.RecordTerminalObserved(streamResponse.Type)
 			if streamResponse.Response != nil {
 				if streamResponse.Response.Usage != nil {
 					if streamResponse.Response.Usage.InputTokens != 0 {
@@ -131,12 +206,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				imageCounter.Commit(info)
 				imageCommitted = true
 			}
+			sr.Done()
 		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+			isTerminal = true
+			info.StreamStatus.RecordTerminalObserved(streamResponse.Type)
 			if !imageCommitted {
 				imageCounter.Reset()
 				imageCounter.Commit(info)
 				imageCommitted = true
 			}
+			sr.Done()
 		case "response.output_text.delta":
 			// 处理输出文本
 			responseTextBuilder.WriteString(streamResponse.Delta)
@@ -156,7 +235,30 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				}
 			}
 		}
+		if isTerminal {
+			pending := streamResponse
+			pendingTerminal = &pending
+			pendingTerminalData = data
+		} else {
+			sendResponsesStreamData(c, streamResponse, data)
+		}
 	})
+	if err := info.StreamStatus.ValidateProtocolEnd(true); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeBadResponse)
+	}
+	if !canonicalCommitRequired {
+		if pendingTerminal != nil {
+			flushErr := helper.ResponseChunkData(c, *pendingTerminal, pendingTerminalData)
+			info.StreamStatus.RecordTerminalEvent(pendingTerminal.Type, flushErr)
+			if flushErr != nil {
+				return nil, types.NewError(flushErr, types.ErrorCodeBadResponse)
+			}
+		}
+		return usage, nil
+	}
+	if err := service.CompleteCanonicalStream(info); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeBadResponse)
+	}
 
 	if usage.CompletionTokens == 0 {
 		// 计算输出文本的 token 数量
@@ -173,6 +275,58 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	if err := service.CommitCanonicalStream(info, usage); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	}
+	if pendingTerminal != nil {
+		flushErr := helper.ResponseChunkData(c, *pendingTerminal, pendingTerminalData)
+		info.StreamStatus.RecordTerminalEvent(pendingTerminal.Type, flushErr)
+		if flushErr != nil {
+			return nil, types.NewError(flushErr, types.ErrorCodeBadResponse)
+		}
+	}
 
 	return usage, nil
+}
+
+func recordCanonicalResponsesChunk(info *relaycommon.RelayInfo, response *dto.ResponsesStreamResponse) error {
+	if response == nil {
+		return nil
+	}
+	index := 0
+	if response.OutputIndex != nil {
+		index = *response.OutputIndex
+	}
+	switch response.Type {
+	case "response.output_text.delta":
+		return service.AppendCanonicalTextDelta(info, "assistant", response.Delta, false)
+	case "response.refusal.delta":
+		return service.AppendCanonicalRefusalDelta(info, "assistant", response.Delta)
+	case "response.refusal.done":
+		refusal := response.Refusal
+		if refusal == "" {
+			refusal = response.Delta
+		}
+		return service.AppendCanonicalRefusalDone(info, "assistant", refusal)
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		return service.AppendCanonicalTextDelta(info, "assistant", response.Delta, true)
+	case dto.ResponsesOutputTypeItemAdded:
+		if response.Item != nil && response.Item.Type == dto.BuildInCallFunctionCall {
+			return service.AppendCanonicalToolCallDelta(info, index, response.Item.CallId, response.Item.Name, "")
+		}
+	case "response.function_call_arguments.delta":
+		return service.AppendCanonicalToolCallDelta(info, index, response.ItemID, "", response.Delta)
+	case dto.ResponsesOutputTypeItemDone:
+		if response.Item != nil && response.Item.Type == "reasoning" && response.Item.EncryptedContent != "" {
+			payload, err := common.Marshal(response.Item)
+			if err != nil {
+				return err
+			}
+			return service.AppendCanonicalArtifact(info, canonical.Artifact{
+				Provider: "openai", Protocol: "responses", TurnIndex: 0, PartIndex: 0,
+				SourceID: response.Item.ID, RawPayload: payload, Lifecycle: "complete",
+			})
+		}
+	}
+	return nil
 }

@@ -588,6 +588,15 @@ func (channel *Channel) Update() error {
 	return err
 }
 
+func (channel *Channel) ClearAutoChannelCredentials() error {
+	if channel == nil || channel.Id <= 0 || channel.Type != constant.ChannelTypeAuto {
+		return errors.New("channel is not a persisted auto channel")
+	}
+	return DB.Model(&Channel{}).
+		Where("id = ?", channel.Id).
+		Updates(map[string]any{"key": "", "base_url": ""}).Error
+}
+
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
 	err := DB.Model(channel).Select("response_time", "test_time").Updates(Channel{
 		TestTime:     common.GetTimestamp(),
@@ -978,6 +987,17 @@ func (channel *Channel) ValidateSettings() error {
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
 		if channelOtherSettings.AdvancedCustom == nil {
 			return fmt.Errorf("advanced_custom is required")
+		}
+	}
+	if channel.Type == constant.ChannelTypeAuto && channelOtherSettings.Auto == nil {
+		return fmt.Errorf("auto is required")
+	}
+	if channel.Type != constant.ChannelTypeAuto && channelOtherSettings.Auto != nil {
+		return fmt.Errorf("auto settings require an auto channel")
+	}
+	if channelOtherSettings.Auto != nil {
+		if err := channelOtherSettings.Auto.Validate(); err != nil {
+			return err
 		}
 	}
 	if channelOtherSettings.AdvancedCustom != nil {

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "messages-invalid-max-tokens",
+    "protocol": "anthropic-messages",
+    "path": "/v1/messages",
+    "expect_error": true,
+    "body": {
+      "max_tokens": 1073741824,
+      "messages": [{"role": "user", "content": "Synthetic validation fixture."}]
+    }
+  },
+  {
+    "id": "chat-invalid-max-tokens",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "expect_error": true,
+    "body": {
+      "max_tokens": 1073741824,
+      "messages": [{"role": "user", "content": "Synthetic validation fixture."}]
+    }
+  },
+  {
+    "id": "responses-invalid-max-output-tokens",
+    "protocol": "openai-responses",
+    "path": "/v1/responses",
+    "expect_error": true,
+    "body": {
+      "max_output_tokens": 1073741824,
+      "input": "Synthetic validation fixture."
+    }
+  }
+]

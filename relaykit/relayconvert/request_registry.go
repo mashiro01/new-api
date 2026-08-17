@@ -34,12 +34,25 @@ type RequestStep struct {
 }
 
 type RequestResult struct {
-	Value     any
-	From      types.RelayFormat
-	To        types.RelayFormat
-	Converter string
-	Quality   RequestConverterQuality
-	Steps     []RequestStep
+	Value             any
+	From              types.RelayFormat
+	To                types.RelayFormat
+	Converter         string
+	Quality           RequestConverterQuality
+	Steps             []RequestStep
+	DispositionStages []RequestFieldDisposition
+	FinalDispositions []RequestFieldDisposition
+}
+
+// RequestPreflight describes a registered request route without executing its
+// converter. It is safe for eligibility checks because it performs no media
+// resolution, request mutation, or conversion-state updates.
+type RequestPreflight struct {
+	From         types.RelayFormat
+	To           types.RelayFormat
+	Converter    string
+	Quality      RequestConverterQuality
+	Dispositions []RequestFieldDisposition
 }
 
 type RequestConverterSpec struct {
@@ -148,6 +161,41 @@ func LookupRequestConverter(converter string) (RequestConverterSpec, bool) {
 	return cloneRequestConverterSpec(spec), true
 }
 
+func PreflightRequest(info convmeta.Meta, target types.RelayFormat, request any) (*RequestPreflight, error) {
+	from, err := inferRequestRelayFormat(request)
+	if err != nil {
+		return nil, err
+	}
+	if target == "" {
+		return nil, errors.New("target relay format is required")
+	}
+	if from == target {
+		return &RequestPreflight{
+			From:         from,
+			To:           target,
+			Quality:      RequestConverterQualityGood,
+			Dispositions: requestFieldDispositions(info, from, target, request, "preflight"),
+		}, nil
+	}
+
+	spec, ok := lookupRequestRoute(from, target)
+	if !ok {
+		return nil, &ConversionFailure{
+			Scope: ConversionFailureScopeRoute,
+			From:  from,
+			To:    target,
+			Err:   fmt.Errorf("request converter from %s to %s is not registered", from, target),
+		}
+	}
+	return &RequestPreflight{
+		From:         from,
+		To:           target,
+		Converter:    spec.ID,
+		Quality:      spec.Quality,
+		Dispositions: requestFieldDispositions(info, from, target, request, "preflight"),
+	}, nil
+}
+
 func ConvertRequest(c context.Context, info convmeta.Meta, target types.RelayFormat, request any) (*RequestResult, error) {
 	from, err := inferRequestRelayFormat(request)
 	if err != nil {
@@ -157,16 +205,24 @@ func ConvertRequest(c context.Context, info convmeta.Meta, target types.RelayFor
 		return nil, errors.New("target relay format is required")
 	}
 	if from == target {
+		dispositions := requestFieldDispositions(info, from, target, request, "native")
 		return &RequestResult{
-			Value: request,
-			From:  from,
-			To:    target,
+			Value:             request,
+			From:              from,
+			To:                target,
+			DispositionStages: dispositions,
+			FinalDispositions: append([]RequestFieldDisposition{}, dispositions...),
 		}, nil
 	}
 
 	spec, ok := lookupRequestRoute(from, target)
 	if !ok {
-		return nil, fmt.Errorf("request converter from %s to %s is not registered", from, target)
+		return nil, &ConversionFailure{
+			Scope: ConversionFailureScopeRoute,
+			From:  from,
+			To:    target,
+			Err:   fmt.Errorf("request converter from %s to %s is not registered", from, target),
+		}
 	}
 	return executeRequestSpec(c, info, from, target, request, spec)
 }
@@ -191,10 +247,13 @@ func ConvertRequestVia(c context.Context, info convmeta.Meta, request any, path 
 		targets = targets[1:]
 	}
 	if len(targets) == 0 {
+		dispositions := requestFieldDispositions(info, from, from, request, "native")
 		return &RequestResult{
-			Value: request,
-			From:  from,
-			To:    from,
+			Value:             request,
+			From:              from,
+			To:                from,
+			DispositionStages: dispositions,
+			FinalDispositions: append([]RequestFieldDisposition{}, dispositions...),
 		}, nil
 	}
 
@@ -203,7 +262,12 @@ func ConvertRequestVia(c context.Context, info convmeta.Meta, request any, path 
 	for _, target := range targets {
 		spec, ok := lookupRequestDirectRoute(current, target)
 		if !ok {
-			return nil, fmt.Errorf("request converter from %s to %s is not registered", current, target)
+			return nil, &ConversionFailure{
+				Scope: ConversionFailureScopeRoute,
+				From:  current,
+				To:    target,
+				Err:   fmt.Errorf("request converter from %s to %s is not registered", current, target),
+			}
 		}
 		steps = append(steps, spec)
 		current = target
@@ -238,18 +302,48 @@ func executeRequestSpec(c context.Context, info convmeta.Meta, from types.RelayF
 func executeRequestSteps(c context.Context, info convmeta.Meta, from types.RelayFormat, target types.RelayFormat, request any, converter string, quality RequestConverterQuality, specs []RequestConverterSpec) (*RequestResult, error) {
 	current := request
 	steps := make([]RequestStep, 0, len(specs))
-	for _, spec := range specs {
+	dispositionStages := make([]RequestFieldDisposition, 0)
+	for stepIndex, spec := range specs {
 		var err error
 		current, err = prepareRequestForStep(current, spec, target)
 		if err != nil {
-			return nil, err
+			return nil, &ConversionFailure{
+				Scope:       ConversionFailureScopeInternal,
+				From:        from,
+				To:          target,
+				ConverterID: spec.ID,
+				StepIndex:   stepIndex,
+				Completed:   append([]RequestStep{}, steps...),
+				Err:         err,
+			}
 		}
 
+		stepInput := current
 		var step RequestStep
 		current, step, err = executeRequestStep(c, info, spec, current)
 		if err != nil {
-			return nil, err
+			scope := ConversionFailureScopeInternal
+			var routeErr *types.RouteIneligibleError
+			var requestErr *types.RequestInvalidError
+			if errors.As(err, &routeErr) {
+				scope = ConversionFailureScopeRoute
+			} else if errors.As(err, &requestErr) {
+				scope = ConversionFailureScopeRequest
+			}
+			dispositionStages = append(dispositionStages, requestFieldDispositions(info, spec.From, spec.To, stepInput, spec.ID)...)
+			return nil, &ConversionFailure{
+				Scope:             scope,
+				From:              from,
+				To:                target,
+				ConverterID:       spec.ID,
+				StepIndex:         stepIndex,
+				Completed:         append([]RequestStep{}, steps...),
+				DispositionStages: append([]RequestFieldDisposition{}, dispositionStages...),
+				FinalDispositions: mergeFinalRequestDispositions(dispositionStages),
+				Err:               err,
+			}
 		}
+		dispositionStages = append(dispositionStages, requestFieldDispositions(info, spec.From, spec.To, stepInput, spec.ID)...)
 		steps = append(steps, step)
 	}
 
@@ -261,13 +355,36 @@ func executeRequestSteps(c context.Context, info convmeta.Meta, from types.Relay
 		converter = strings.Join(converters, ",")
 	}
 	return &RequestResult{
-		Value:     current,
-		From:      from,
-		To:        target,
-		Converter: converter,
-		Quality:   quality,
-		Steps:     steps,
+		Value:             current,
+		From:              from,
+		To:                target,
+		Converter:         converter,
+		Quality:           quality,
+		Steps:             steps,
+		DispositionStages: dispositionStages,
+		FinalDispositions: mergeFinalRequestDispositions(dispositionStages),
 	}, nil
+}
+
+func mergeFinalRequestDispositions(stages []RequestFieldDisposition) []RequestFieldDisposition {
+	if len(stages) == 0 {
+		return []RequestFieldDisposition{}
+	}
+	finals := make([]RequestFieldDisposition, 0, len(stages))
+	indexes := make(map[string]int, len(stages))
+	for _, disposition := range stages {
+		key := disposition.Path
+		if disposition.DestinationPath != "" {
+			key = disposition.DestinationPath
+		}
+		if index, ok := indexes[key]; ok {
+			finals[index] = disposition
+			continue
+		}
+		indexes[key] = len(finals)
+		finals = append(finals, disposition)
+	}
+	return finals
 }
 
 func expandRequestConverterSteps(spec RequestConverterSpec) ([]RequestConverterSpec, error) {
@@ -485,7 +602,7 @@ func convertOpenAIResponsesRequestToGeminiChat(c context.Context, info convmeta.
 	return oairesponses.OpenAIResponsesRequestToGeminiChat(c, &prepared, info)
 }
 
-func convertResponsesRequestToChat(_ context.Context, _ convmeta.Meta, request any) (any, error) {
+func convertResponsesRequestToChat(_ context.Context, info convmeta.Meta, request any) (any, error) {
 	responsesRequest, ok := request.(*dto.OpenAIResponsesRequest)
 	if !ok {
 		if value, ok := request.(dto.OpenAIResponsesRequest); ok {
@@ -495,5 +612,8 @@ func convertResponsesRequestToChat(_ context.Context, _ convmeta.Meta, request a
 	if responsesRequest == nil {
 		return nil, fmt.Errorf("expected OpenAI responses request, got %T", request)
 	}
-	return oairesponses.ResponsesRequestToChatCompletionsRequest(responsesRequest)
+	return oairesponses.ResponsesRequestToChatCompletionsRequestWithOptions(
+		responsesRequest,
+		convmeta.OptionsOf(info),
+	)
 }

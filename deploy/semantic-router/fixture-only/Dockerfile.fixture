@@ -1,0 +1,16 @@
+FROM golang:1.25-alpine AS builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY relaykit/go.mod relaykit/go.sum ./relaykit/
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY . .
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -buildvcs=false -ldflags="-w -s" -o /semantic-router-fixture ./cmd/semantic-router-fixture
+
+FROM alpine:3.22
+COPY --from=builder /semantic-router-fixture /usr/local/bin/semantic-router-fixture
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/semantic-router-fixture"]
+CMD ["-listen", "127.0.0.1:18056"]

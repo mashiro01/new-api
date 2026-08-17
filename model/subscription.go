@@ -1241,10 +1241,19 @@ type SubscriptionPreConsumeRecord struct {
 	UserId             int    `json:"user_id" gorm:"index"`
 	UserSubscriptionId int    `json:"user_subscription_id" gorm:"index"`
 	PreConsumed        int64  `json:"pre_consumed" gorm:"type:bigint;not null;default:0"`
+	TokenId            int    `json:"token_id" gorm:"index;not null;default:0"`
+	TokenPreConsumed   int    `json:"token_pre_consumed" gorm:"not null;default:0"`
 	Status             string `json:"status" gorm:"type:varchar(32);index"` // consumed/refunded
 	CreatedAt          int64  `json:"created_at" gorm:"bigint"`
 	UpdatedAt          int64  `json:"updated_at" gorm:"bigint;index"`
 }
+
+const (
+	SubscriptionPreConsumeStatusConsumed   = "consumed"
+	SubscriptionPreConsumeStatusRefunded   = "refunded"
+	SubscriptionPreConsumeStatusDispatched = "dispatched"
+	SubscriptionPreConsumeStatusSettled    = "settled"
+)
 
 func (r *SubscriptionPreConsumeRecord) BeforeCreate(tx *gorm.DB) error {
 	now := common.GetTimestamp()
@@ -1296,6 +1305,20 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
 func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64) (*SubscriptionPreConsumeResult, error) {
+	return preConsumeUserSubscription(requestId, userId, modelName, quotaType, amount, 0, 0)
+}
+
+func PreConsumeUserSubscriptionWithToken(requestId string, userId int, modelName string, quotaType int, amount int64, tokenId int, tokenPreConsumed int) (*SubscriptionPreConsumeResult, error) {
+	if tokenPreConsumed < 0 {
+		return nil, errors.New("token pre-consumed must not be negative")
+	}
+	if tokenPreConsumed > 0 && tokenId <= 0 {
+		return nil, errors.New("token id is required for token pre-consume")
+	}
+	return preConsumeUserSubscription(requestId, userId, modelName, quotaType, amount, tokenId, tokenPreConsumed)
+}
+
+func preConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64, tokenId int, tokenPreConsumed int) (*SubscriptionPreConsumeResult, error) {
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
@@ -1316,7 +1339,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			return query.Error
 		}
 		if query.RowsAffected > 0 {
-			if existing.Status == "refunded" {
+			if existing.Status == SubscriptionPreConsumeStatusRefunded {
 				return errors.New("subscription pre-consume already refunded")
 			}
 			var sub UserSubscription
@@ -1362,12 +1385,14 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 				UserId:             userId,
 				UserSubscriptionId: sub.Id,
 				PreConsumed:        amount,
-				Status:             "consumed",
+				TokenId:            tokenId,
+				TokenPreConsumed:   tokenPreConsumed,
+				Status:             SubscriptionPreConsumeStatusConsumed,
 			}
 			if err := tx.Create(record).Error; err != nil {
 				var dup SubscriptionPreConsumeRecord
 				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
-					if dup.Status == "refunded" {
+					if dup.Status == SubscriptionPreConsumeStatusRefunded {
 						return errors.New("subscription pre-consume already refunded")
 					}
 					returnValue.UserSubscriptionId = sub.Id
@@ -1409,17 +1434,170 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			Where("request_id = ?", requestId).First(&record).Error; err != nil {
 			return err
 		}
-		if record.Status == "refunded" {
+		if record.Status == SubscriptionPreConsumeStatusRefunded {
 			return nil
 		}
+		if record.Status != SubscriptionPreConsumeStatusConsumed {
+			return fmt.Errorf("subscription pre-consume is not safely refundable, status=%s", record.Status)
+		}
 		if record.PreConsumed <= 0 {
-			record.Status = "refunded"
+			record.Status = SubscriptionPreConsumeStatusRefunded
 			return tx.Save(&record).Error
 		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
+		if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
 			return err
 		}
-		record.Status = "refunded"
+		record.Status = SubscriptionPreConsumeStatusRefunded
+		return tx.Save(&record).Error
+	})
+}
+
+// MarkSubscriptionPreConsumeDispatched closes the automatic-refund window.
+// Once an upstream may have observed the request, a crash leaves an unknown
+// outcome that requires upstream reconciliation rather than timeout refund.
+func MarkSubscriptionPreConsumeDispatched(requestId string) error {
+	if strings.TrimSpace(requestId) == "" {
+		return errors.New("requestId is empty")
+	}
+	result := DB.Model(&SubscriptionPreConsumeRecord{}).
+		Where("request_id = ? AND status = ?", requestId, SubscriptionPreConsumeStatusConsumed).
+		Update("status", SubscriptionPreConsumeStatusDispatched)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	var record SubscriptionPreConsumeRecord
+	if err := DB.Where("request_id = ?", requestId).First(&record).Error; err != nil {
+		return err
+	}
+	if record.Status == SubscriptionPreConsumeStatusDispatched || record.Status == SubscriptionPreConsumeStatusSettled {
+		return nil
+	}
+	return fmt.Errorf("subscription pre-consume cannot be dispatched, status=%s", record.Status)
+}
+
+func MarkSubscriptionPreConsumeSettled(requestId string) error {
+	if strings.TrimSpace(requestId) == "" {
+		return errors.New("requestId is empty")
+	}
+	result := DB.Model(&SubscriptionPreConsumeRecord{}).
+		Where("request_id = ? AND status IN ?", requestId, []string{
+			SubscriptionPreConsumeStatusConsumed,
+			SubscriptionPreConsumeStatusDispatched,
+		}).
+		Update("status", SubscriptionPreConsumeStatusSettled)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	var record SubscriptionPreConsumeRecord
+	if err := DB.Where("request_id = ?", requestId).First(&record).Error; err != nil {
+		return err
+	}
+	if record.Status == SubscriptionPreConsumeStatusSettled {
+		return nil
+	}
+	return fmt.Errorf("subscription pre-consume cannot be settled, status=%s", record.Status)
+}
+
+func MarkSubscriptionPreConsumeFailed(requestId string) error {
+	if strings.TrimSpace(requestId) == "" {
+		return errors.New("requestId is empty")
+	}
+	result := DB.Model(&SubscriptionPreConsumeRecord{}).
+		Where("request_id = ? AND status = ?", requestId, SubscriptionPreConsumeStatusDispatched).
+		Update("status", SubscriptionPreConsumeStatusConsumed)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	var record SubscriptionPreConsumeRecord
+	if err := DB.Where("request_id = ?", requestId).First(&record).Error; err != nil {
+		return err
+	}
+	if record.Status == SubscriptionPreConsumeStatusConsumed {
+		return nil
+	}
+	return fmt.Errorf("subscription pre-consume cannot be failed, status=%s", record.Status)
+}
+
+// RecoverStaleSubscriptionPreConsumes refunds only records that never crossed
+// the persisted dispatch boundary. Dispatched records deliberately remain for
+// supplier/manual reconciliation because their outcome is unknown.
+func RecoverStaleSubscriptionPreConsumes(cutoff int64, limit int) (int, error) {
+	if cutoff <= 0 {
+		return 0, errors.New("cutoff must be > 0")
+	}
+	if limit <= 0 {
+		return 0, errors.New("limit must be > 0")
+	}
+	var requestIds []string
+	if err := DB.Model(&SubscriptionPreConsumeRecord{}).
+		Where("status = ? AND updated_at <= ?", SubscriptionPreConsumeStatusConsumed, cutoff).
+		Order("updated_at ASC, id ASC").
+		Limit(limit).
+		Pluck("request_id", &requestIds).Error; err != nil {
+		return 0, err
+	}
+	recovered := 0
+	var recoveryErr error
+	for _, requestId := range requestIds {
+		if err := recoverSubscriptionPreConsume(requestId); err != nil {
+			recoveryErr = errors.Join(recoveryErr, fmt.Errorf("recover subscription pre-consume %s: %w", requestId, err))
+			continue
+		}
+		recovered++
+	}
+	return recovered, recoveryErr
+}
+
+func recoverSubscriptionPreConsume(requestId string) error {
+	var recoveryRecord SubscriptionPreConsumeRecord
+	if err := DB.Where("request_id = ? AND status = ?", requestId, SubscriptionPreConsumeStatusConsumed).
+		First(&recoveryRecord).Error; err != nil {
+		return err
+	}
+	if recoveryRecord.TokenPreConsumed > 0 {
+		var token Token
+		if err := DB.Select([]string{"id", "key"}).First(&token, recoveryRecord.TokenId).Error; err != nil {
+			return err
+		}
+		if err := invalidateTokenCacheForMutation(token.Key); err != nil {
+			return fmt.Errorf("invalidate token cache before billing recovery: %w", err)
+		}
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var record SubscriptionPreConsumeRecord
+		if err := lockForUpdate(tx).Where("request_id = ?", requestId).First(&record).Error; err != nil {
+			return err
+		}
+		if record.Status != SubscriptionPreConsumeStatusConsumed {
+			return nil
+		}
+		if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
+			return err
+		}
+		if record.TokenPreConsumed > 0 {
+			result := tx.Model(&Token{}).
+				Where("id = ? AND used_quota >= ?", record.TokenId, record.TokenPreConsumed).
+				Updates(map[string]interface{}{
+					"remain_quota": gorm.Expr("remain_quota + ?", record.TokenPreConsumed),
+					"used_quota":   gorm.Expr("used_quota - ?", record.TokenPreConsumed),
+				})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errors.New("token pre-consume recovery target is missing or inconsistent")
+			}
+		}
+		record.Status = SubscriptionPreConsumeStatusRefunded
 		return tx.Save(&record).Error
 	})
 }
@@ -1467,13 +1645,18 @@ func ResetDueSubscriptions(limit int) (int, error) {
 	return resetCount, nil
 }
 
-// CleanupSubscriptionPreConsumeRecords removes old idempotency records to keep table small.
+// CleanupSubscriptionPreConsumeRecords removes only terminal records. Consumed
+// and dispatched records are unresolved recovery/reconciliation evidence and
+// must not disappear merely because time elapsed.
 func CleanupSubscriptionPreConsumeRecords(olderThanSeconds int64) (int64, error) {
 	if olderThanSeconds <= 0 {
 		olderThanSeconds = 7 * 24 * 3600
 	}
 	cutoff := GetDBTimestamp() - olderThanSeconds
-	res := DB.Where("updated_at < ?", cutoff).Delete(&SubscriptionPreConsumeRecord{})
+	res := DB.Where("updated_at < ? AND status IN ?", cutoff, []string{
+		SubscriptionPreConsumeStatusRefunded,
+		SubscriptionPreConsumeStatusSettled,
+	}).Delete(&SubscriptionPreConsumeRecord{})
 	return res.RowsAffected, res.Error
 }
 
@@ -1515,20 +1698,33 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 		return nil
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).
-			First(&sub).Error; err != nil {
-			return err
-		}
-		newUsed := sub.AmountUsed + delta
-		if newUsed < 0 {
-			newUsed = 0
-		}
-		if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
-			return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
-		}
-		sub.AmountUsed = newUsed
-		return tx.Save(&sub).Error
+		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta)
 	})
+}
+
+func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, delta int64) error {
+	if tx == nil {
+		return errors.New("transaction is nil")
+	}
+	if userSubscriptionId <= 0 {
+		return errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return nil
+	}
+	var sub UserSubscription
+	if err := lockForUpdate(tx).
+		Where("id = ?", userSubscriptionId).
+		First(&sub).Error; err != nil {
+		return err
+	}
+	newUsed := sub.AmountUsed + delta
+	if newUsed < 0 {
+		newUsed = 0
+	}
+	if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
+		return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
+	}
+	sub.AmountUsed = newUsed
+	return tx.Save(&sub).Error
 }

@@ -1,0 +1,68 @@
+diff --git a/src/semantic-router/pkg/modelruntime/router_runtime.go b/src/semantic-router/pkg/modelruntime/router_runtime.go
+index edf33b50..486fc2ae 100644
+--- a/src/semantic-router/pkg/modelruntime/router_runtime.go
++++ b/src/semantic-router/pkg/modelruntime/router_runtime.go
+@@ -678,7 +678,7 @@ func remoteEmbeddingRuntimeTask(
+ ) []Task {
+ 	return []Task{{
+ 		Name:       "router.embedding.remote_provider",
+-		BestEffort: true,
++		BestEffort: false,
+ 		Run: func(ctx context.Context) error {
+ 			logging.ComponentEvent(component, "remote_embedding_init_started", map[string]interface{}{
+ 				"backend": cfg.EmbeddingModels.EmbeddingBackend(),
+diff --git a/src/semantic-router/pkg/modelruntime/router_runtime_test.go b/src/semantic-router/pkg/modelruntime/router_runtime_test.go
+index 5a3df532..d6024253 100644
+--- a/src/semantic-router/pkg/modelruntime/router_runtime_test.go
++++ b/src/semantic-router/pkg/modelruntime/router_runtime_test.go
+@@ -9,6 +9,9 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ )
+ 
+@@ -63,12 +66,9 @@ func TestEmbeddingRuntimeTasksUseOnlyRemoteProviderWhenConfigured(t *testing.T) {
+ 	paths := resolveEmbeddingPaths(cfg)
+ 
+ 	_, tasks, _ := embeddingRuntimeTasks(cfg, "test", paths)
+-	if len(tasks) != 1 {
+-		t.Fatalf("embeddingRuntimeTasks() returned %d task(s), want 1", len(tasks))
+-	}
+-	if tasks[0].Name != "router.embedding.remote_provider" {
+-		t.Fatalf("task name = %q, want router.embedding.remote_provider", tasks[0].Name)
+-	}
++	require.Len(t, tasks, 1)
++	assert.Equal(t, "router.embedding.remote_provider", tasks[0].Name)
++	assert.False(t, tasks[0].BestEffort, "remote embedding is required for router readiness")
+ }
+ 
+ func TestPrepareRouterRuntimeProbesRemoteEmbeddingProvider(t *testing.T) {
+@@ -93,7 +93,7 @@ func TestPrepareRouterRuntimeProbesRemoteEmbeddingProvider(t *testing.T) {
+ 	assertReadyRemoteEmbeddingProviderStatus(t, state.EmbeddingProvider)
+ }
+ 
+-func TestPrepareRouterRuntimeReportsRemoteEmbeddingProbeFailure(t *testing.T) {
++func TestPrepareRouterRuntimeFailsWhenRemoteEmbeddingProbeFails(t *testing.T) {
+ 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+ 		http.Error(w, "bad key", http.StatusUnauthorized)
+ 	}))
+@@ -110,12 +110,9 @@ func TestPrepareRouterRuntimeReportsRemoteEmbeddingProbeFailure(t *testing.T) {
+ 			}
+ 		},
+ 	})
+-	if err != nil {
+-		t.Fatalf("PrepareRouterRuntime() returned error for best-effort remote failure: %v", err)
+-	}
+-	if state.AnyReady || state.ToolsReady {
+-		t.Fatalf("PrepareRouterRuntime() state = %+v, want not ready", state)
+-	}
++	require.ErrorContains(t, err, "failed to probe remote embedding provider")
++	assert.False(t, state.AnyReady)
++	assert.False(t, state.ToolsReady)
+ 	assertFailedRemoteEmbeddingProviderStatus(t, state.EmbeddingProvider)
+ 	assertRemoteEmbeddingFailureEvent(t, failedEvent)
+ }

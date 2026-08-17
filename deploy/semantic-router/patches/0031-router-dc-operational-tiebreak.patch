@@ -1,0 +1,1008 @@
+diff --git a/src/semantic-router/pkg/config/selection_config.go b/src/semantic-router/pkg/config/selection_config.go
+index 380d1e5..f606320 100644
+--- a/src/semantic-router/pkg/config/selection_config.go
++++ b/src/semantic-router/pkg/config/selection_config.go
+@@ -163,15 +163,16 @@ type EloSelectionConfig struct {
+ }
+ 
+ type RouterDCSelectionConfig struct {
+-	Temperature             float64                                `yaml:"temperature,omitempty"`
+-	DimensionSize           int                                    `yaml:"dimension_size,omitempty"`
+-	MinSimilarity           float64                                `yaml:"min_similarity,omitempty"`
+-	UseQueryContrastive     bool                                   `yaml:"use_query_contrastive"`
+-	UseModelContrastive     bool                                   `yaml:"use_model_contrastive"`
+-	RequireDescriptions     bool                                   `yaml:"require_descriptions"`
+-	UseCapabilities         bool                                   `yaml:"use_capabilities"`
+-	EmbeddingCache          *RouterDCEmbeddingCacheConfig          `yaml:"embedding_cache,omitempty"`
+-	SemanticViewCompression *RouterDCSemanticViewCompressionConfig `yaml:"semantic_view_compression,omitempty"`
++	Temperature               float64                                `yaml:"temperature,omitempty"`
++	DimensionSize             int                                    `yaml:"dimension_size,omitempty"`
++	MinSimilarity             float64                                `yaml:"min_similarity,omitempty"`
++	OperationalTieBreakMargin *float64                               `yaml:"operational_tie_break_margin,omitempty"`
++	UseQueryContrastive       bool                                   `yaml:"use_query_contrastive"`
++	UseModelContrastive       bool                                   `yaml:"use_model_contrastive"`
++	RequireDescriptions       bool                                   `yaml:"require_descriptions"`
++	UseCapabilities           bool                                   `yaml:"use_capabilities"`
++	EmbeddingCache            *RouterDCEmbeddingCacheConfig          `yaml:"embedding_cache,omitempty"`
++	SemanticViewCompression   *RouterDCSemanticViewCompressionConfig `yaml:"semantic_view_compression,omitempty"`
+ }
+ 
+ type RouterDCSemanticViewCompressionConfig struct {
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+index 857082f..91630bc 100644
+--- a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+@@ -152,6 +152,11 @@ func TestCreateAutoSelectionResponseReturnsDecisionWithoutUpstreamBody(t *testin
+ 	ctx := &RequestContext{
+ 		VSRSelectedModel: "opus48", VSRSelectedDecisionName: "coding-agent-auto",
+ 		VSRSelectionMethod: "router_dc", RoutingLatencyMS: 23,
++		VSROperationalDecision: &operationalDecisionAudit{
++			Applied: true, Reason: "semantic_winner_dominated", SemanticWinner: "sonnet5",
++			SelectedModel: "opus48", Margin: 0.05, Shortlist: []string{"sonnet5", "opus48"},
++			ActiveDimensions: []string{"observed_p95_tpot_micros"},
++		},
+ 	}
+ 	ctx.VSRRankedModels = []rankedModelScore{{Model: "opus48", Score: 0.7}, {Model: "sonnet5", Score: 0.3}}
+ 	response, err := createAutoSelectionResponse(ctx)
+@@ -159,7 +164,9 @@ func TestCreateAutoSelectionResponseReturnsDecisionWithoutUpstreamBody(t *testin
+ 	immediate := response.GetImmediateResponse()
+ 	require.NotNil(t, immediate)
+ 	assert.Equal(t, typev3.StatusCode_OK, immediate.GetStatus().GetCode())
+-	assert.JSONEq(t, `{"version":"v1","selected_model":"opus48","candidates":[{"model":"opus48","score":0.7},{"model":"sonnet5","score":0.3}]}`, string(immediate.GetBody()))
++	assert.JSONEq(t, `{"version":"v1","selected_model":"opus48","candidates":[{"model":"opus48","score":0.7},{"model":"sonnet5","score":0.3}],`+
++		`"operational_decision":{"applied":true,"reason":"semantic_winner_dominated","semantic_winner":"sonnet5","selected_model":"opus48",`+
++		`"margin":0.05,"shortlist":["sonnet5","opus48"],"active_dimensions":["observed_p95_tpot_micros"]}}`, string(immediate.GetBody()))
+ 	headers := headerValuesByName(immediate.GetHeaders().GetSetHeaders())
+ 	assert.Equal(t, "v1", headers[newAPIAutoSelectionResponseHeader])
+ 	assert.Equal(t, "application/json", headers["content-type"])
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_facts.go b/src/semantic-router/pkg/extproc/auto_selection_facts.go
+index fd0f798..0a00ec7 100644
+--- a/src/semantic-router/pkg/extproc/auto_selection_facts.go
++++ b/src/semantic-router/pkg/extproc/auto_selection_facts.go
+@@ -14,8 +14,10 @@ import (
+ const (
+ 	autoSelectionFactsField          = "_auto_selection_facts"
+ 	autoRoutingViewsField            = "_auto_routing_views"
++	autoSelectionFactsVersion        = "v2"
+ 	maxAutoSelectionFactsRevisionLen = 128
+ 	maxSupplierCostMicrousd          = int64(1_000_000_000_000)
++	maxObservedP95TPOTMicros         = int64(3_600_000_000)
+ )
+ 
+ func preserveAutoSelectionSidebands(source, translated []byte) ([]byte, error) {
+@@ -65,7 +67,7 @@ func parseAutoSelectionFacts(ctx *RequestContext, modelRefs []config.ModelRef) (
+ 		return nil, fmt.Errorf("%w: invalid selection facts envelope", ErrAutoRouteUnavailable)
+ 	}
+ 	var version, revision string
+-	if err := json.Unmarshal(envelope["version"], &version); err != nil || version != newAPIAutoControlsVersion {
++	if err := json.Unmarshal(envelope["version"], &version); err != nil || version != autoSelectionFactsVersion {
+ 		return nil, fmt.Errorf("%w: unsupported selection facts version", ErrAutoRouteUnavailable)
+ 	}
+ 	if err := json.Unmarshal(envelope["revision"], &revision); err != nil {
+@@ -82,6 +84,9 @@ func parseAutoSelectionFacts(ctx *RequestContext, modelRefs []config.ModelRef) (
+ 
+ 	want := make(map[string]struct{}, len(modelRefs))
+ 	for _, modelRef := range modelRefs {
++		if _, exists := want[modelRef.Model]; exists {
++			return nil, fmt.Errorf("%w: eligible candidates contain a duplicate model", ErrAutoRouteUnavailable)
++		}
+ 		want[modelRef.Model] = struct{}{}
+ 	}
+ 	parsed := make(map[string]selection.CandidateSelectionFacts, len(candidates))
+@@ -112,7 +117,8 @@ type parsedCandidateSelectionFacts struct {
+ func parseCandidateSelectionFacts(raw json.RawMessage) (parsedCandidateSelectionFacts, error) {
+ 	var fields map[string]json.RawMessage
+ 	if err := decodeJSONObject(raw, &fields); err != nil || !hasExactFields(fields,
+-		"candidate_id", "profile_id", "profile_revision", "pricing_version", "supplier_estimated_cost_microusd") {
++		"candidate_id", "profile_id", "profile_revision", "pricing_version", "supplier_estimated_cost_microusd",
++		"observed_p95_tpot_micros") {
+ 		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid candidate selection facts", ErrAutoRouteUnavailable)
+ 	}
+ 	var id string
+@@ -138,6 +144,10 @@ func parseCandidateSelectionFacts(raw json.RawMessage) (parsedCandidateSelection
+ 	if err != nil || (cost != nil && pricingVersion == nil) {
+ 		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts supplier cost", ErrAutoRouteUnavailable)
+ 	}
++	observedP95TPOTMicros, err := nullableInt64(fields["observed_p95_tpot_micros"], 1, maxObservedP95TPOTMicros)
++	if err != nil {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts observed p95 tpot", ErrAutoRouteUnavailable)
++	}
+ 	var profileRevision *int
+ 	if profileRevision64 != nil {
+ 		value := int(*profileRevision64)
+@@ -146,6 +156,7 @@ func parseCandidateSelectionFacts(raw json.RawMessage) (parsedCandidateSelection
+ 	return parsedCandidateSelectionFacts{id: id, facts: selection.CandidateSelectionFacts{
+ 		ProfileID: profileID, ProfileRevision: profileRevision, PricingVersion: pricingVersion,
+ 		SupplierEstimatedCostMicrousd: cost,
++		ObservedP95TPOTMicros:         observedP95TPOTMicros,
+ 	}}, nil
+ }
+ 
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_facts_test.go b/src/semantic-router/pkg/extproc/auto_selection_facts_test.go
+index bc7604d..17c3b50 100644
+--- a/src/semantic-router/pkg/extproc/auto_selection_facts_test.go
++++ b/src/semantic-router/pkg/extproc/auto_selection_facts_test.go
+@@ -17,11 +17,11 @@ func TestParseAutoSelectionFacts(t *testing.T) {
+ 		"messages":[{"role":"user","content":"fix tests"}],
+ 		"_auto_routing_views":{"schema":"canonical-v1","revision":"state-v1","task":{},"capabilities":{}},
+ 		"_auto_selection_facts":{
+-			"version":"v1",
++				"version":"v2",
+ 			"revision":"candidate-config-v1",
+ 			"candidates":[
+-				{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null},
+-				{"candidate_id":"quality","profile_id":9,"profile_revision":2,"pricing_version":"supplier-v3","supplier_estimated_cost_microusd":1840}
++					{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null},
++					{"candidate_id":"quality","profile_id":9,"profile_revision":2,"pricing_version":"supplier-v3","supplier_estimated_cost_microusd":1840,"observed_p95_tpot_micros":9200}
+ 			]
+ 		}
+ 	}`)
+@@ -36,13 +36,15 @@ func TestParseAutoSelectionFacts(t *testing.T) {
+ 	assert.Nil(t, facts.Candidates["fast"].SupplierEstimatedCostMicrousd)
+ 	require.NotNil(t, facts.Candidates["quality"].SupplierEstimatedCostMicrousd)
+ 	assert.Equal(t, int64(1840), *facts.Candidates["quality"].SupplierEstimatedCostMicrousd)
++	assert.Nil(t, facts.Candidates["fast"].ObservedP95TPOTMicros)
++	assert.Equal(t, int64(9200), *facts.Candidates["quality"].ObservedP95TPOTMicros)
+ }
+ 
+ func TestParseAutoSelectionFactsRejectsInvalidProtocol(t *testing.T) {
+ 	t.Parallel()
+-	valid := `{"version":"v1","revision":"candidate-config-v1","candidates":[` +
+-		`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null},` +
+-		`{"candidate_id":"quality","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}`
++	valid := `{"version":"v2","revision":"candidate-config-v1","candidates":[` +
++		`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null},` +
++		`{"candidate_id":"quality","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null}]}`
+ 	tests := []struct {
+ 		name    string
+ 		body    string
+@@ -50,20 +52,27 @@ func TestParseAutoSelectionFactsRejectsInvalidProtocol(t *testing.T) {
+ 	}{
+ 		{name: "missing controls", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":` + valid + `}`, headers: map[string]string{}},
+ 		{name: "missing canonical view", body: `{"_auto_selection_facts":` + valid + `}`},
+-		{name: "unknown envelope field", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[],"extra":true}}`},
+-		{name: "duplicate candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
+-			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null},` +
+-			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}}`},
+-		{name: "unknown candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
+-			`{"candidate_id":"other","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}}`},
+-		{name: "missing candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
+-			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}}`},
+-		{name: "missing nullable field", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++		{name: "v1 is obsolete", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[]}}`},
++		{name: "unknown envelope field", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[],"extra":true}}`},
++		{name: "duplicate candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null},` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null}]}}`},
++		{name: "unknown candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"other","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null}]}}`},
++		{name: "missing candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null}]}}`},
++		{name: "missing nullable field", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
+ 			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null}]}}`},
+-		{name: "fractional cost", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
+-			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":"p","supplier_estimated_cost_microusd":1.5}]}}`},
+-		{name: "cost without pricing version", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
+-			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":1}]}}`},
++		{name: "fractional cost", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":"p","supplier_estimated_cost_microusd":1.5,"observed_p95_tpot_micros":null}]}}`},
++		{name: "cost without pricing version", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":1,"observed_p95_tpot_micros":null}]}}`},
++		{name: "profile id without revision", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":1,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null}]}}`},
++		{name: "negative latency", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":-1}]}}`},
++		{name: "zero latency", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v2","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":0}]}}`},
+ 	}
+ 	for _, test := range tests {
+ 		test := test
+@@ -80,11 +89,22 @@ func TestParseAutoSelectionFactsRejectsInvalidProtocol(t *testing.T) {
+ 	}
+ }
+ 
++func TestParseAutoSelectionFactsRejectsDuplicateEligibleModelRefs(t *testing.T) {
++	body := []byte(`{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":` +
++		`{"version":"v2","revision":"r","candidates":[` +
++		`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null,"observed_p95_tpot_micros":null}]}}`)
++
++	_, err := parseAutoSelectionFacts(autoSelectionFactsContext(body), []config.ModelRef{{Model: "fast"}, {Model: "fast"}})
++
++	require.Error(t, err)
++	assert.ErrorContains(t, err, "duplicate model")
++}
++
+ func TestSelectionFactsDoNotChangeSemanticRoutingInput(t *testing.T) {
+ 	t.Parallel()
+ 	canonical := `"_auto_routing_views":{"schema":"canonical-v1","task":{"initial":{"role":"user","parts":[{"kind":"text","text":"fix tests"}]}}}`
+-	first := []byte(`{` + canonical + `,"_auto_selection_facts":{"version":"v1","revision":"one","candidates":[]}}`)
+-	second := []byte(`{` + canonical + `,"_auto_selection_facts":{"version":"v1","revision":"two","candidates":[]}}`)
++	first := []byte(`{` + canonical + `,"_auto_selection_facts":{"version":"v2","revision":"one","candidates":[]}}`)
++	second := []byte(`{` + canonical + `,"_auto_selection_facts":{"version":"v2","revision":"two","candidates":[]}}`)
+ 
+ 	firstRequest, firstRecognized := semanticRoutingRequest(first)
+ 	secondRequest, secondRecognized := semanticRoutingRequest(second)
+@@ -98,7 +118,7 @@ func TestSelectionFactsDoNotChangeSemanticRoutingInput(t *testing.T) {
+ func TestPreserveAutoSelectionSidebandsAcrossResponsesTranslation(t *testing.T) {
+ 	t.Parallel()
+ 	source := []byte(`{"model":"router","input":"fix tests","_auto_routing_views":{"schema":"canonical-v1"},` +
+-		`"_auto_selection_facts":{"version":"v1","revision":"candidate-config-v1","candidates":[]}}`)
++		`"_auto_selection_facts":{"version":"v2","revision":"candidate-config-v1","candidates":[]}}`)
+ 	translated := []byte(`{"model":"router","messages":[{"role":"user","content":"fix tests"}]}`)
+ 
+ 	result, err := preserveAutoSelectionSidebands(source, translated)
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_only.go b/src/semantic-router/pkg/extproc/auto_selection_only.go
+index cc2f159..bef7beb 100644
+--- a/src/semantic-router/pkg/extproc/auto_selection_only.go
++++ b/src/semantic-router/pkg/extproc/auto_selection_only.go
+@@ -12,9 +12,20 @@ import (
+ const newAPIAutoSelectionResponseHeader = "x-vsr-selection-only"
+ 
+ type autoSelectionResponse struct {
+-	Version       string             `json:"version"`
+-	SelectedModel string             `json:"selected_model"`
+-	Candidates    []rankedModelScore `json:"candidates"`
++	Version             string                    `json:"version"`
++	SelectedModel       string                    `json:"selected_model"`
++	Candidates          []rankedModelScore        `json:"candidates"`
++	OperationalDecision *operationalDecisionAudit `json:"operational_decision,omitempty"`
++}
++
++type operationalDecisionAudit struct {
++	Applied          bool     `json:"applied"`
++	Reason           string   `json:"reason"`
++	SemanticWinner   string   `json:"semantic_winner"`
++	SelectedModel    string   `json:"selected_model"`
++	Margin           float64  `json:"margin"`
++	Shortlist        []string `json:"shortlist"`
++	ActiveDimensions []string `json:"active_dimensions"`
+ }
+ 
+ func createAutoSelectionResponse(ctx *RequestContext) (*ext_proc.ProcessingResponse, error) {
+@@ -30,6 +41,7 @@ func createAutoSelectionResponse(ctx *RequestContext) (*ext_proc.ProcessingRespo
+ 	})
+ 	body, err := json.Marshal(autoSelectionResponse{
+ 		Version: newAPIAutoControlsVersion, SelectedModel: ctx.VSRSelectedModel, Candidates: ctx.VSRRankedModels,
++		OperationalDecision: ctx.VSROperationalDecision,
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("marshal auto selection response: %w", err)
+diff --git a/src/semantic-router/pkg/extproc/request_context.go b/src/semantic-router/pkg/extproc/request_context.go
+index e80a24e..9ac6685 100644
+--- a/src/semantic-router/pkg/extproc/request_context.go
++++ b/src/semantic-router/pkg/extproc/request_context.go
+@@ -189,6 +189,7 @@ type RequestContext struct {
+ 	VSRRankedModels                 []rankedModelScore                          // Final model first, remaining candidates ordered by selector score
+ 	VSRSelectionMethod              string                                      // Model selection algorithm used (e.g., "elo", "static", "router_dc")
+ 	VSRSelectionReasoning           string                                      // Bounded human-readable selector rationale for replay
++	VSROperationalDecision          *operationalDecisionAudit                   // Bounded RouterDC operational tie-break audit
+ 	VSRPromptHelperModel            string                                      // Concrete prompt-selector helper model
+ 	VSRPromptHelperPromptTokens     int64                                       // Prompt tokens consumed by the helper
+ 	VSRPromptHelperCompletionTokens int64                                       // Completion tokens consumed by the helper
+diff --git a/src/semantic-router/pkg/extproc/router_learning.go b/src/semantic-router/pkg/extproc/router_learning.go
+index 442bef8..01968cc 100644
+--- a/src/semantic-router/pkg/extproc/router_learning.go
++++ b/src/semantic-router/pkg/extproc/router_learning.go
+@@ -11,6 +11,9 @@ func (r *OpenAIRouter) applyRouterLearning(
+ 	selectedModelRef *config.ModelRef,
+ 	ctx *RequestContext,
+ ) (*selection.SelectionContext, *selection.SelectionResult, *config.ModelRef, bool) {
++	if selectionOnly, err := autoSelectionOnly(ctx); err == nil && selectionOnly {
++		return selCtx, baseResult, selectedModelRef, false
++	}
+ 	input := routerLearningInput{
+ 		selCtx:           selCtx,
+ 		baseResult:       baseResult,
+diff --git a/src/semantic-router/pkg/extproc/router_learning_components_test.go b/src/semantic-router/pkg/extproc/router_learning_components_test.go
+index 4308a6e..b354516 100644
+--- a/src/semantic-router/pkg/extproc/router_learning_components_test.go
++++ b/src/semantic-router/pkg/extproc/router_learning_components_test.go
+@@ -81,6 +81,44 @@ func TestRouterLearningAdaptationOnlyCanSwitchWhenProtectionDisabled(t *testing.
+ 	}
+ }
+ 
++func TestRouterLearningCannotOverwriteSelectionOnlyResult(t *testing.T) {
++	router := &OpenAIRouter{Config: routerLearningAdaptationTestConfig()}
++	router.routerLearningRuntimeState().recordModelExperience(
++		"adaptive", 2, "frontier", routerLearningOutcomeGoodFit, 50,
++	)
++	router.routerLearningRuntimeState().recordModelExperience(
++		"adaptive", 2, "cheap", routerLearningOutcomeUnderpowered, 50,
++	)
++	ctx := &RequestContext{
++		Headers: map[string]string{
++			newAPIAutoControlsHeader:      newAPIAutoControlsVersion,
++			newAPIAutoSelectionOnlyHeader: newAPIAutoControlsVersion,
++		},
++		VSRSelectedDecision: &config.Decision{Name: "adaptive", Tier: 2},
++	}
++	selCtx := &selection.SelectionContext{
++		DecisionName:    "adaptive",
++		CandidateModels: []config.ModelRef{{Model: "cheap"}, {Model: "frontier"}},
++	}
++	baseResult := &selection.SelectionResult{
++		SelectedModel: "cheap",
++		Score:         1,
++		Method:        selection.MethodRouterDC,
++		AllScores:     map[string]float64{"cheap": 1, "frontier": 0},
++	}
++
++	recordCtx, result, selected, applied := router.applyRouterLearning(
++		selCtx, baseResult, &selCtx.CandidateModels[0], ctx,
++	)
++
++	if applied || recordCtx != selCtx || result != baseResult || selected != &selCtx.CandidateModels[0] {
++		t.Fatalf("selection-only result was changed: result=%#v selected=%#v applied=%v", result, selected, applied)
++	}
++	if !ctx.VSRLearningPolicies.Empty() || ctx.VSRLearningPolicy != nil {
++		t.Fatalf("selection-only request unexpectedly ran learning: %#v", ctx.VSRLearningPolicies)
++	}
++}
++
+ func TestRouterLearningAdaptationGivesUnobservedCandidateColdStartExposure(t *testing.T) {
+ 	originalSeedSource := routerLearningSamplingSeedSource
+ 	routerLearningSamplingSeedSource = func() int64 { return 7 }
+diff --git a/src/semantic-router/pkg/extproc/router_selection.go b/src/semantic-router/pkg/extproc/router_selection.go
+index e9ab2dd..e44cfe0 100644
+--- a/src/semantic-router/pkg/extproc/router_selection.go
++++ b/src/semantic-router/pkg/extproc/router_selection.go
+@@ -379,6 +379,9 @@ func buildRouterDCSelectionConfig(
+ 		UseCapabilities:     routerDCCfg.UseCapabilities,
+ 		EmbeddingCache:      routerDCCfg.EmbeddingCache,
+ 	}
++	if routerDCCfg.OperationalTieBreakMargin != nil {
++		result.OperationalTieBreakMargin = *routerDCCfg.OperationalTieBreakMargin
++	}
+ 	if compression := routerDCCfg.SemanticViewCompression; compression != nil {
+ 		result.SemanticViewCompression = &selection.RouterDCSemanticViewCompressionConfig{
+ 			Revision:          compression.Revision,
+@@ -397,6 +400,9 @@ func buildRouterDCSelectionConfig(
+ 	if decisionCfg.Temperature != 0 {
+ 		result.Temperature = decisionCfg.Temperature
+ 	}
++	if decisionCfg.OperationalTieBreakMargin != nil {
++		result.OperationalTieBreakMargin = *decisionCfg.OperationalTieBreakMargin
++	}
+ 	result.RequireDescriptions = decisionCfg.RequireDescriptions
+ 	result.UseCapabilities = decisionCfg.UseCapabilities
+ 	if decisionCfg.EmbeddingCache != nil {
+diff --git a/src/semantic-router/pkg/extproc/router_selection_config_test.go b/src/semantic-router/pkg/extproc/router_selection_config_test.go
+index 4355050..4e5f408 100644
+--- a/src/semantic-router/pkg/extproc/router_selection_config_test.go
++++ b/src/semantic-router/pkg/extproc/router_selection_config_test.go
+@@ -105,6 +105,40 @@ func TestBuildModelSelectionConfigPreservesLearningDefaultsWhenUnset(t *testing.
+ 	}
+ }
+ 
++func TestBuildRouterDCSelectionConfigPropagatesOperationalTieBreakMargin(t *testing.T) {
++	globalMargin := 0.05
++	decisionMargin := 0.1
++	cfg := &config.RouterConfig{IntelligentRouting: config.IntelligentRouting{
++		ModelSelection: config.ModelSelectionConfig{RouterDC: config.RouterDCSelectionConfig{
++			OperationalTieBreakMargin: &globalMargin,
++		}},
++	}}
++
++	global := buildRouterDCSelectionConfig(cfg, nil)
++	decision := buildRouterDCSelectionConfig(cfg, &config.RouterDCSelectionConfig{
++		OperationalTieBreakMargin: &decisionMargin,
++	})
++
++	assertFloat(t, global.OperationalTieBreakMargin, 0.05, "router_dc.operational_tie_break_margin")
++	assertFloat(t, decision.OperationalTieBreakMargin, 0.1, "decision.router_dc.operational_tie_break_margin")
++}
++
++func TestBuildRouterDCSelectionConfigAllowsExplicitZeroDecisionMargin(t *testing.T) {
++	globalMargin := 0.05
++	zero := 0.0
++	cfg := &config.RouterConfig{IntelligentRouting: config.IntelligentRouting{
++		ModelSelection: config.ModelSelectionConfig{RouterDC: config.RouterDCSelectionConfig{
++			OperationalTieBreakMargin: &globalMargin,
++		}},
++	}}
++
++	got := buildRouterDCSelectionConfig(cfg, &config.RouterDCSelectionConfig{
++		OperationalTieBreakMargin: &zero,
++	})
++
++	assertFloat(t, got.OperationalTieBreakMargin, 0, "decision.router_dc.operational_tie_break_margin")
++}
++
+ func TestBuildModelSelectionConfigPreservesExplicitFalseOverrides(t *testing.T) {
+ 	cfg := config.DefaultGlobalConfig()
+ 	cfg.IntelligentRouting.ModelSelection.RouterDC.UseCapabilities = false
+diff --git a/src/semantic-router/pkg/extproc/selection_ranking.go b/src/semantic-router/pkg/extproc/selection_ranking.go
+index 27f19d4..9608826 100644
+--- a/src/semantic-router/pkg/extproc/selection_ranking.go
++++ b/src/semantic-router/pkg/extproc/selection_ranking.go
+@@ -75,5 +75,16 @@ func recordSelectionRanking(
+ 		ranked[0] = winner
+ 	}
+ 	ctx.VSRRankedModels = ranked
++	if audit := result.OperationalTieBreak; audit != nil {
++		ctx.VSROperationalDecision = &operationalDecisionAudit{
++			Applied:          audit.Applied,
++			Reason:           audit.Reason,
++			SemanticWinner:   audit.SemanticWinner,
++			SelectedModel:    audit.SelectedModel,
++			Margin:           audit.Margin,
++			Shortlist:        append(make([]string, 0, len(audit.Shortlist)), audit.Shortlist...),
++			ActiveDimensions: append(make([]string, 0, len(audit.ActiveDimensions)), audit.ActiveDimensions...),
++		}
++	}
+ 	return nil
+ }
+diff --git a/src/semantic-router/pkg/extproc/selection_ranking_test.go b/src/semantic-router/pkg/extproc/selection_ranking_test.go
+index 304fe3f..a27a71e 100644
+--- a/src/semantic-router/pkg/extproc/selection_ranking_test.go
++++ b/src/semantic-router/pkg/extproc/selection_ranking_test.go
+@@ -18,6 +18,10 @@ func TestRecordSelectionRankingOrdersAllCandidatesAndKeepsFinalSelectionFirst(t
+ 	result := &selection.SelectionResult{
+ 		AllScores: map[string]float64{"fast": 0.2, "balanced": 0.7, "quality": 0.1},
+ 		RawScores: map[string]float64{"fast": 0.51, "balanced": 0.53, "quality": 0.52},
++		OperationalTieBreak: &selection.OperationalTieBreakAudit{
++			SemanticWinner: "quality", SelectedModel: "quality", Shortlist: []string{"quality"},
++			ActiveDimensions: []string{}, Reason: "shortlist_too_small",
++		},
+ 	}
+ 
+ 	require.NoError(t, recordSelectionRanking(ctx, selectionContext, result, &config.ModelRef{Model: "quality"}))
+@@ -32,6 +36,9 @@ func TestRecordSelectionRankingOrdersAllCandidatesAndKeepsFinalSelectionFirst(t
+ 		require.NotNil(t, ctx.VSRRankedModels[index].RawScore)
+ 		assert.Equal(t, expected, *ctx.VSRRankedModels[index].RawScore)
+ 	}
++	require.NotNil(t, ctx.VSROperationalDecision)
++	assert.NotNil(t, ctx.VSROperationalDecision.ActiveDimensions)
++	assert.Empty(t, ctx.VSROperationalDecision.ActiveDimensions)
+ }
+ 
+ func TestRecordSelectionRankingRejectsIncompleteOrNonFiniteScores(t *testing.T) {
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index d20ed23..2d18072 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -88,6 +88,10 @@ type RouterDCConfig struct {
+ 	// MinSimilarity threshold for valid matches (default: 0.3)
+ 	MinSimilarity float64 `yaml:"min_similarity"`
+ 
++	// OperationalTieBreakMargin admits candidates this far below the best
++	// contrastive score into the operational shortlist.
++	OperationalTieBreakMargin float64 `yaml:"operational_tie_break_margin"`
++
+ 	// UseQueryContrastive enables query-side contrastive learning
+ 	UseQueryContrastive bool `yaml:"use_query_contrastive"`
+ 
+@@ -119,13 +123,14 @@ type RouterDCSemanticViewCompressionConfig struct {
+ // DefaultRouterDCConfig returns the default RouterDC configuration
+ func DefaultRouterDCConfig() *RouterDCConfig {
+ 	return &RouterDCConfig{
+-		Temperature:         0.07,
+-		DimensionSize:       768,
+-		MinSimilarity:       0.3,
+-		UseQueryContrastive: true,
+-		UseModelContrastive: true,
+-		RequireDescriptions: false,
+-		UseCapabilities:     true,
++		Temperature:               0.07,
++		DimensionSize:             768,
++		MinSimilarity:             0.3,
++		OperationalTieBreakMargin: 0,
++		UseQueryContrastive:       true,
++		UseModelContrastive:       true,
++		RequireDescriptions:       false,
++		UseCapabilities:           true,
+ 	}
+ }
+ 
+@@ -194,6 +199,10 @@ func (r *RouterDCSelector) SetEmbeddingProvider(provider embedding.Provider) {
+ }
+ 
+ func (r *RouterDCSelector) ValidateRuntimeConfig() error {
++	if math.IsNaN(r.config.OperationalTieBreakMargin) || math.IsInf(r.config.OperationalTieBreakMargin, 0) ||
++		r.config.OperationalTieBreakMargin < 0 || r.config.OperationalTieBreakMargin > 1 {
++		return fmt.Errorf("operational tie-break margin must be finite and between 0 and 1")
++	}
+ 	compression := r.config.SemanticViewCompression
+ 	if compression == nil {
+ 		return nil
+@@ -385,6 +394,9 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 	if err := ValidateSelectionContext(selCtx); err != nil {
+ 		return nil, err
+ 	}
++	if err := r.ValidateRuntimeConfig(); err != nil {
++		return nil, fmt.Errorf("%w: %v", ErrRouterDCUnavailable, err)
++	}
+ 	if err := ctx.Err(); err != nil {
+ 		return nil, err
+ 	}
+@@ -414,6 +426,7 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 	}
+ 
+ 	allScores := make(map[string]float64)
++	hasEmbedding := make(map[string]bool, len(selCtx.CandidateModels))
+ 	var bestModel *config.ModelRef
+ 	var bestScore float64
+ 	scoreStarted := time.Now()
+@@ -424,7 +437,7 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 	r.embeddingMu.RLock()
+ 	defer r.embeddingMu.RUnlock()
+ 
+-	logging.Infof("[RouterDC] Evaluating %d candidates by embedding similarity:",
++	logging.Infof("[RouterDC] Evaluating %d candidates by contrastive score:",
+ 		len(selCtx.CandidateModels))
+ 
+ 	for i := range selCtx.CandidateModels {
+@@ -437,7 +450,7 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 		if !exists {
+ 			// Model has no embedding, assign minimum score
+ 			allScores[model.Model] = r.config.MinSimilarity
+-			logging.Infof("[RouterDC]   %s: similarity=%.4f (no embedding, using min)", model.Model, r.config.MinSimilarity)
++			logging.Infof("[RouterDC]   %s: contrastive_score=%.4f (no embedding, using min)", model.Model, r.config.MinSimilarity)
+ 			continue
+ 		}
+ 		if len(queryEmbedding) != len(modelEmb) {
+@@ -450,16 +463,17 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 			)
+ 		}
+ 
+-		// Compute contrastive similarity
+-		similarity := r.computeContrastiveSimilarity(queryEmbedding, modelEmb)
+-		allScores[model.Model] = similarity
+-		logging.Infof("[RouterDC]   %s: similarity=%.4f", model.Model, similarity)
++		// Compute the pre-softmax sigmoid-scaled contrastive score.
++		score := r.computeContrastiveSimilarity(queryEmbedding, modelEmb)
++		allScores[model.Model] = score
++		hasEmbedding[model.Model] = score >= r.config.MinSimilarity
++		logging.Infof("[RouterDC]   %s: contrastive_score=%.4f", model.Model, score)
+ 
+ 		// Record similarity metric for evolution tracking
+-		RecordRouterDCSimilarity(model.Model, similarity)
++		RecordRouterDCSimilarity(model.Model, score)
+ 
+-		if similarity > bestScore {
+-			bestScore = similarity
++		if score > bestScore {
++			bestScore = score
+ 			bestModel = model
+ 		}
+ 	}
+@@ -468,29 +482,52 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 		return nil, fmt.Errorf("%w: no model above similarity threshold", ErrRouterDCUnavailable)
+ 	}
+ 
++	semanticWinner := bestModel.Model
++	selectedModel, operationalAudit := selectRouterDCOperationalWinner(
++		selCtx,
++		allScores,
++		hasEmbedding,
++		semanticWinner,
++		r.config.OperationalTieBreakMargin,
++	)
++	if selectedModel != semanticWinner {
++		for i := range selCtx.CandidateModels {
++			if selCtx.CandidateModels[i].Model == selectedModel {
++				bestModel = &selCtx.CandidateModels[i]
++				bestScore = allScores[selectedModel]
++				break
++			}
++		}
++	}
++
+ 	// Apply softmax with temperature to get calibrated probabilities
+ 	softmaxScores := r.applySoftmax(allScores)
+ 
+-	confidence := bestScore // Use raw similarity as confidence
++	confidence := bestScore // Use the pre-softmax contrastive score as confidence.
+ 	if bestScore > 0.9 {
+ 		confidence = 0.95
+ 	}
+ 
+-	reasoning := fmt.Sprintf("Query-model contrastive similarity: %.4f (temperature=%.3f)",
++	reasoning := fmt.Sprintf("Query-model contrastive score: %.4f (temperature=%.3f)",
+ 		bestScore, r.config.Temperature)
++	if operationalAudit != nil && operationalAudit.Applied {
++		reasoning = fmt.Sprintf("Operational tie-break selected %s over semantic winner %s (contrastive score=%.4f)",
++			bestModel.Model, semanticWinner, bestScore)
++	}
+ 
+-	logging.Infof("[RouterDC] Selected model %s (similarity=%.4f, confidence=%.2f)",
++	logging.Infof("[RouterDC] Selected model %s (contrastive_score=%.4f, confidence=%.2f)",
+ 		bestModel.Model, bestScore, confidence)
+ 
+ 	return &SelectionResult{
+-		SelectedModel: bestModel.Model,
+-		LoRAName:      bestModel.LoRAName,
+-		Score:         softmaxScores[bestModel.Model],
+-		Confidence:    confidence,
+-		Method:        MethodRouterDC,
+-		Reasoning:     reasoning,
+-		AllScores:     softmaxScores,
+-		RawScores:     allScores,
++		SelectedModel:       bestModel.Model,
++		LoRAName:            bestModel.LoRAName,
++		Score:               softmaxScores[bestModel.Model],
++		Confidence:          confidence,
++		Method:              MethodRouterDC,
++		Reasoning:           reasoning,
++		AllScores:           softmaxScores,
++		RawScores:           allScores,
++		OperationalTieBreak: operationalAudit,
+ 	}, nil
+ }
+ 
+diff --git a/src/semantic-router/pkg/selection/router_dc_operational_tiebreak.go b/src/semantic-router/pkg/selection/router_dc_operational_tiebreak.go
+new file mode 100644
+index 0000000..4f3eeb6
+--- /dev/null
++++ b/src/semantic-router/pkg/selection/router_dc_operational_tiebreak.go
+@@ -0,0 +1,131 @@
++package selection
++
++const maxOperationalAuditCandidates = 64
++
++type routerDCOperationalCandidate struct {
++	model string
++	score float64
++	facts CandidateSelectionFacts
++}
++
++func selectRouterDCOperationalWinner(
++	selCtx *SelectionContext,
++	rawScores map[string]float64,
++	hasEmbedding map[string]bool,
++	semanticWinner string,
++	margin float64,
++) (string, *OperationalTieBreakAudit) {
++	if selCtx == nil || selCtx.CandidateFacts == nil {
++		return semanticWinner, nil
++	}
++
++	semanticScore := rawScores[semanticWinner]
++	shortlist := make([]routerDCOperationalCandidate, 0, len(selCtx.CandidateModels))
++	for _, candidate := range selCtx.CandidateModels {
++		if !hasEmbedding[candidate.Model] || rawScores[candidate.Model] < semanticScore-margin {
++			continue
++		}
++		facts, exists := selCtx.CandidateFacts.Candidates[candidate.Model]
++		if !exists {
++			facts = CandidateSelectionFacts{}
++		}
++		shortlist = append(shortlist, routerDCOperationalCandidate{
++			model: candidate.Model,
++			score: rawScores[candidate.Model],
++			facts: facts,
++		})
++	}
++
++	audit := &OperationalTieBreakAudit{
++		Margin:           margin,
++		SemanticWinner:   semanticWinner,
++		SelectedModel:    semanticWinner,
++		Shortlist:        make([]string, 0, min(len(shortlist), maxOperationalAuditCandidates)),
++		ActiveDimensions: make([]string, 0, 2),
++		Reason:           "no_complete_dimensions",
++	}
++	for i, candidate := range shortlist {
++		if i == maxOperationalAuditCandidates {
++			break
++		}
++		audit.Shortlist = append(audit.Shortlist, candidate.model)
++	}
++	if len(shortlist) < 2 {
++		audit.Reason = "shortlist_too_small"
++		return semanticWinner, audit
++	}
++
++	latencyActive := true
++	costActive := true
++	var pricingVersion string
++	for i, candidate := range shortlist {
++		if candidate.facts.ObservedP95TPOTMicros == nil {
++			latencyActive = false
++		}
++		if candidate.facts.SupplierEstimatedCostMicrousd == nil || candidate.facts.PricingVersion == nil {
++			costActive = false
++			continue
++		}
++		if i == 0 {
++			pricingVersion = *candidate.facts.PricingVersion
++		} else if *candidate.facts.PricingVersion != pricingVersion {
++			costActive = false
++		}
++	}
++	if latencyActive {
++		audit.ActiveDimensions = append(audit.ActiveDimensions, "observed_p95_tpot_micros")
++	}
++	if costActive {
++		audit.ActiveDimensions = append(audit.ActiveDimensions, "supplier_estimated_cost_microusd")
++	}
++	if !latencyActive && !costActive {
++		return semanticWinner, audit
++	}
++
++	dominates := func(left, right routerDCOperationalCandidate) bool {
++		strictlyBetter := false
++		if latencyActive {
++			if *left.facts.ObservedP95TPOTMicros > *right.facts.ObservedP95TPOTMicros {
++				return false
++			}
++			strictlyBetter = strictlyBetter || *left.facts.ObservedP95TPOTMicros < *right.facts.ObservedP95TPOTMicros
++		}
++		if costActive {
++			if *left.facts.SupplierEstimatedCostMicrousd > *right.facts.SupplierEstimatedCostMicrousd {
++				return false
++			}
++			strictlyBetter = strictlyBetter || *left.facts.SupplierEstimatedCostMicrousd < *right.facts.SupplierEstimatedCostMicrousd
++		}
++		return strictlyBetter
++	}
++
++	semanticIndex := -1
++	for i := range shortlist {
++		if shortlist[i].model == semanticWinner {
++			semanticIndex = i
++			break
++		}
++	}
++	if semanticIndex < 0 {
++		audit.Reason = "semantic_winner_not_shortlisted"
++		return semanticWinner, audit
++	}
++	winnerIndex := -1
++	for i := range shortlist {
++		if !dominates(shortlist[i], shortlist[semanticIndex]) {
++			continue
++		}
++		if winnerIndex < 0 || shortlist[i].score > shortlist[winnerIndex].score {
++			winnerIndex = i
++		}
++	}
++	if winnerIndex < 0 {
++		audit.Reason = "semantic_winner_not_dominated"
++		return semanticWinner, audit
++	}
++
++	audit.SelectedModel = shortlist[winnerIndex].model
++	audit.Applied = audit.SelectedModel != semanticWinner
++	audit.Reason = "semantic_winner_dominated"
++	return audit.SelectedModel, audit
++}
+diff --git a/src/semantic-router/pkg/selection/router_dc_operational_tiebreak_test.go b/src/semantic-router/pkg/selection/router_dc_operational_tiebreak_test.go
+new file mode 100644
+index 0000000..4673c91
+--- /dev/null
++++ b/src/semantic-router/pkg/selection/router_dc_operational_tiebreak_test.go
+@@ -0,0 +1,200 @@
++package selection
++
++import (
++	"math"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++)
++
++func int64Pointer(value int64) *int64 { return &value }
++
++func stringPointer(value string) *string { return &value }
++
++func operationalSelectionContext(models []string, facts map[string]CandidateSelectionFacts) *SelectionContext {
++	refs := make([]config.ModelRef, 0, len(models))
++	for _, model := range models {
++		refs = append(refs, config.ModelRef{Model: model})
++	}
++	var envelope *CandidateSelectionFactsEnvelope
++	if facts != nil {
++		envelope = &CandidateSelectionFactsEnvelope{Revision: "test", Candidates: facts}
++	}
++	return &SelectionContext{CandidateModels: refs, CandidateFacts: envelope}
++}
++
++func TestRouterDCOperationalTieBreakRequiresCompleteDimensions(t *testing.T) {
++	scores := map[string]float64{"semantic": 0.9, "efficient": 0.85}
++	embeddings := map[string]bool{"semantic": true, "efficient": true}
++
++	winner, audit := selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "efficient"}, nil),
++		scores, embeddings, "semantic", 0.1,
++	)
++	assert.Equal(t, "semantic", winner)
++	assert.Nil(t, audit)
++
++	winner, audit = selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "efficient"}, map[string]CandidateSelectionFacts{
++			"semantic":  {ObservedP95TPOTMicros: int64Pointer(100)},
++			"efficient": {},
++		}),
++		scores, embeddings, "semantic", 0.1,
++	)
++	assert.Equal(t, "semantic", winner)
++	require.NotNil(t, audit)
++	assert.Empty(t, audit.ActiveDimensions)
++	assert.Equal(t, "no_complete_dimensions", audit.Reason)
++}
++
++func TestRouterDCOperationalTieBreakUsesParetoDominance(t *testing.T) {
++	facts := map[string]CandidateSelectionFacts{
++		"semantic": {
++			ObservedP95TPOTMicros: int64Pointer(100), SupplierEstimatedCostMicrousd: int64Pointer(100),
++			PricingVersion: stringPointer("price-v1"),
++		},
++		"efficient": {
++			ObservedP95TPOTMicros: int64Pointer(50), SupplierEstimatedCostMicrousd: int64Pointer(70),
++			PricingVersion: stringPointer("price-v1"),
++		},
++	}
++	winner, audit := selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "efficient"}, facts),
++		map[string]float64{"semantic": 0.9, "efficient": 0.85},
++		map[string]bool{"semantic": true, "efficient": true}, "semantic", 0.1,
++	)
++
++	assert.Equal(t, "efficient", winner)
++	require.NotNil(t, audit)
++	assert.True(t, audit.Applied)
++	assert.Equal(t, "semantic_winner_dominated", audit.Reason)
++	assert.Equal(t, []string{"observed_p95_tpot_micros", "supplier_estimated_cost_microusd"}, audit.ActiveDimensions)
++}
++
++func TestRouterDCOperationalTieBreakKeepsSemanticWinnerOnTradeoff(t *testing.T) {
++	facts := map[string]CandidateSelectionFacts{
++		"semantic": {
++			ObservedP95TPOTMicros: int64Pointer(100), SupplierEstimatedCostMicrousd: int64Pointer(50),
++			PricingVersion: stringPointer("price-v1"),
++		},
++		"faster": {
++			ObservedP95TPOTMicros: int64Pointer(50), SupplierEstimatedCostMicrousd: int64Pointer(100),
++			PricingVersion: stringPointer("price-v1"),
++		},
++	}
++	winner, audit := selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "faster"}, facts),
++		map[string]float64{"semantic": 0.9, "faster": 0.85},
++		map[string]bool{"semantic": true, "faster": true}, "semantic", 0.1,
++	)
++
++	assert.Equal(t, "semantic", winner)
++	require.NotNil(t, audit)
++	assert.False(t, audit.Applied)
++	assert.Equal(t, "semantic_winner_not_dominated", audit.Reason)
++}
++
++func TestRouterDCOperationalTieBreakUsesSemanticScoreThenCandidateOrderAmongDirectDominators(t *testing.T) {
++	facts := map[string]CandidateSelectionFacts{
++		"semantic": {ObservedP95TPOTMicros: int64Pointer(100), SupplierEstimatedCostMicrousd: int64Pointer(100), PricingVersion: stringPointer("v1")},
++		"first":    {ObservedP95TPOTMicros: int64Pointer(50), SupplierEstimatedCostMicrousd: int64Pointer(70), PricingVersion: stringPointer("v1")},
++		"second":   {ObservedP95TPOTMicros: int64Pointer(70), SupplierEstimatedCostMicrousd: int64Pointer(50), PricingVersion: stringPointer("v1")},
++	}
++	winner, audit := selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "first", "second"}, facts),
++		map[string]float64{"semantic": 0.9, "first": 0.85, "second": 0.85},
++		map[string]bool{"semantic": true, "first": true, "second": true}, "semantic", 0.1,
++	)
++
++	assert.Equal(t, "first", winner)
++	assert.Equal(t, "first", audit.SelectedModel)
++}
++
++func TestRouterDCOperationalTieBreakNeverSelectsTradeoffWhenAnotherCandidateDominatesSemanticWinner(t *testing.T) {
++	facts := map[string]CandidateSelectionFacts{
++		"semantic": {ObservedP95TPOTMicros: int64Pointer(100), SupplierEstimatedCostMicrousd: int64Pointer(100), PricingVersion: stringPointer("v1")},
++		"dominant": {ObservedP95TPOTMicros: int64Pointer(90), SupplierEstimatedCostMicrousd: int64Pointer(90), PricingVersion: stringPointer("v1")},
++		"tradeoff": {ObservedP95TPOTMicros: int64Pointer(110), SupplierEstimatedCostMicrousd: int64Pointer(50), PricingVersion: stringPointer("v1")},
++	}
++	winner, audit := selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "dominant", "tradeoff"}, facts),
++		map[string]float64{"semantic": 0.9, "dominant": 0.8, "tradeoff": 0.89},
++		map[string]bool{"semantic": true, "dominant": true, "tradeoff": true}, "semantic", 0.1,
++	)
++
++	assert.Equal(t, "dominant", winner)
++	require.NotNil(t, audit)
++	assert.True(t, audit.Applied)
++	assert.Equal(t, "dominant", audit.SelectedModel)
++}
++
++func TestRouterDCOperationalTieBreakExcludesCandidatesWithoutEmbeddings(t *testing.T) {
++	facts := map[string]CandidateSelectionFacts{
++		"semantic": {ObservedP95TPOTMicros: int64Pointer(100)},
++		"missing":  {ObservedP95TPOTMicros: int64Pointer(0)},
++	}
++	winner, audit := selectRouterDCOperationalWinner(
++		operationalSelectionContext([]string{"semantic", "missing"}, facts),
++		map[string]float64{"semantic": 0.9, "missing": 0.89},
++		map[string]bool{"semantic": true}, "semantic", 0.1,
++	)
++
++	assert.Equal(t, "semantic", winner)
++	require.NotNil(t, audit)
++	assert.Equal(t, []string{"semantic"}, audit.Shortlist)
++	assert.Equal(t, "shortlist_too_small", audit.Reason)
++}
++
++func TestRouterDCOperationalTieBreakReturnsWinnerConsistentResult(t *testing.T) {
++	cfg := DefaultRouterDCConfig()
++	cfg.OperationalTieBreakMargin = 1
++	selector := NewRouterDCSelector(cfg)
++	selector.SetModelEmbedding("semantic", []float32{1, 0})
++	selector.SetModelEmbedding("efficient", []float32{0, 1})
++
++	result, err := selector.Select(t.Context(), &SelectionContext{
++		Query:           "route",
++		QueryEmbedding:  []float32{1, 0},
++		CandidateModels: []config.ModelRef{{Model: "semantic"}, {Model: "efficient"}},
++		CandidateFacts: &CandidateSelectionFactsEnvelope{Revision: "r", Candidates: map[string]CandidateSelectionFacts{
++			"semantic":  {ObservedP95TPOTMicros: int64Pointer(100)},
++			"efficient": {ObservedP95TPOTMicros: int64Pointer(50)},
++		}},
++	})
++
++	require.NoError(t, err)
++	assert.Equal(t, "efficient", result.SelectedModel)
++	assert.Equal(t, result.AllScores["efficient"], result.Score)
++	assert.Equal(t, result.RawScores["efficient"], result.Confidence)
++	require.NotNil(t, result.OperationalTieBreak)
++	assert.Equal(t, result.SelectedModel, result.OperationalTieBreak.SelectedModel)
++	assert.Len(t, result.RawScores, 2)
++	assert.Len(t, result.AllScores, 2)
++}
++
++func TestRouterDCOperationalTieBreakMarginValidation(t *testing.T) {
++	for _, value := range []float64{-0.01, 1.01, math.NaN(), math.Inf(1)} {
++		t.Run("invalid", func(t *testing.T) {
++			cfg := DefaultRouterDCConfig()
++			cfg.OperationalTieBreakMargin = value
++			selector := NewRouterDCSelector(cfg)
++			selector.SetModelEmbedding("model", []float32{1, 0})
++			result, err := selector.Select(t.Context(), &SelectionContext{
++				Query:           "route",
++				QueryEmbedding:  []float32{1, 0},
++				CandidateModels: []config.ModelRef{{Model: "model"}},
++			})
++			assert.Nil(t, result)
++			assert.ErrorIs(t, err, ErrRouterDCUnavailable)
++		})
++	}
++	for _, value := range []float64{0, 1} {
++		t.Run("valid", func(t *testing.T) {
++			cfg := DefaultRouterDCConfig()
++			cfg.OperationalTieBreakMargin = value
++			assert.NoError(t, NewRouterDCSelector(cfg).ValidateRuntimeConfig())
++		})
++	}
++}
+diff --git a/src/semantic-router/pkg/selection/selector.go b/src/semantic-router/pkg/selection/selector.go
+index f26dd78..093dcca 100644
+--- a/src/semantic-router/pkg/selection/selector.go
++++ b/src/semantic-router/pkg/selection/selector.go
+@@ -232,6 +232,17 @@ type CandidateSelectionFacts struct {
+ 	ProfileRevision               *int
+ 	PricingVersion                *string
+ 	SupplierEstimatedCostMicrousd *int64
++	ObservedP95TPOTMicros         *int64
++}
++
++type OperationalTieBreakAudit struct {
++	Margin           float64
++	SemanticWinner   string
++	SelectedModel    string
++	Shortlist        []string
++	ActiveDimensions []string
++	Applied          bool
++	Reason           string
+ }
+ 
+ type SemanticSegment struct {
+@@ -303,6 +314,10 @@ type SelectionResult struct {
+ 	// It is optional because not every selector has a distinct raw score.
+ 	RawScores map[string]float64
+ 
++	// OperationalTieBreak records the bounded, selection-only decision made
++	// from complete and comparable candidate facts.
++	OperationalTieBreak *OperationalTieBreakAudit
++
+ 	// Prompt-helper telemetry is populated only by MethodPrompt.
+ 	HelperModel            string
+ 	HelperPromptTokens     int64

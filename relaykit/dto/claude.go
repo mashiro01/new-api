@@ -17,6 +17,7 @@ type ClaudeMetadata struct {
 type ClaudeMediaMessage struct {
 	Type         string               `json:"type,omitempty"`
 	Text         *string              `json:"text,omitempty"`
+	Refusal      string               `json:"refusal,omitempty"`
 	Model        string               `json:"model,omitempty"`
 	Source       *ClaudeMessageSource `json:"source,omitempty"`
 	Usage        *ClaudeUsage         `json:"usage,omitempty"`

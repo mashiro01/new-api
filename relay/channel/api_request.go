@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/routeplan"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -333,9 +335,44 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		return nil, err
 	}
 	applyHeaderOverrideToRequest(req, headerOverride)
+	service.ApplyAutoRouterControlHeaders(c, req.Header)
 	resp, err := doRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
+	}
+	return resp, nil
+}
+
+// DoAutoRouterSelectionRequest sends the complete client request to the
+// semantic router for a decision only. It deliberately bypasses supplier
+// attempt accounting because no model provider is invoked by this request.
+func DoAutoRouterSelectionRequest(ctx context.Context, a Adaptor, c *gin.Context, info *common.RelayInfo, fullRequestURL string, requestBody io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, c.Request.Method, fullRequestURL, requestBody)
+	if err != nil {
+		return nil, fmt.Errorf("new semantic selection request failed: %w", err)
+	}
+	ApplyUpstreamBodyMetadata(req, requestBody)
+	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	req.Header.Set("Accept", "application/json")
+	headers := req.Header
+	if err := a.SetupRequestHeader(c, &headers, info); err != nil {
+		return nil, fmt.Errorf("setup semantic selection headers failed: %w", err)
+	}
+	headerOverride, err := processHeaderOverride(info, c)
+	if err != nil {
+		return nil, err
+	}
+	applyHeaderOverrideToRequest(req, headerOverride)
+	service.ApplyAutoRouterControlHeaders(c, req.Header)
+	req.Header.Set(routeplan.AutoSelectionOnlyHeader, routeplan.AutoControlVersion)
+
+	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	if err != nil {
+		return nil, fmt.Errorf("create semantic selection client failed: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("semantic selection request failed: %w", err)
 	}
 	return resp, nil
 }
@@ -488,6 +525,11 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+	// Every supplier request belongs to the inbound HTTP request. Binding the
+	// client context here covers all adaptors, including requests constructed
+	// with http.NewRequest (whose default context never gets canceled).
+	req = req.WithContext(c.Request.Context())
+
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
@@ -529,13 +571,31 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
+	if err := service.MarkSupplierAttemptDispatched(info); err != nil {
+		return nil, fmt.Errorf("record supplier dispatch: %w", err)
+	}
+	var headerDeadline *responseHeaderDeadline
+	if info.IsStream && common2.RelayResponseHeaderTimeout > 0 {
+		headerDeadline = newResponseHeaderDeadline(req, time.Duration(common2.RelayResponseHeaderTimeout)*time.Second)
+		req = headerDeadline.Request()
+	}
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		if headerDeadline != nil {
+			headerDeadline.Cancel()
+		}
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
+		if headerDeadline != nil {
+			headerDeadline.Cancel()
+		}
 		return nil, errors.New("resp is nil")
+	}
+	if headerDeadline != nil {
+		headerDeadline.HeadersReceived()
+		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: headerDeadline.Cancel}
 	}
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
@@ -549,13 +609,70 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		))
 	}
 
-	if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
+	upID := upstreamRequestID(resp.Header)
+	if upID != "" {
 		c.Set(common2.UpstreamRequestIdKey, upID)
+	}
+	if attemptErr := service.RecordSupplierAttemptResponse(c.Request.Context(), info, resp.StatusCode, resp.Header, upID); attemptErr != nil {
+		logger.LogError(c, "record supplier response metadata: "+attemptErr.Error())
 	}
 
 	_ = req.Body.Close()
 	_ = c.Request.Body.Close()
 	return resp, nil
+}
+
+type responseHeaderDeadline struct {
+	request *http.Request
+	timer   *time.Timer
+	cancel  context.CancelFunc
+}
+
+func newResponseHeaderDeadline(request *http.Request, timeout time.Duration) *responseHeaderDeadline {
+	ctx, cancel := context.WithCancel(request.Context())
+	deadline := &responseHeaderDeadline{cancel: cancel}
+	deadline.timer = time.AfterFunc(timeout, cancel)
+	trace := &httptrace.ClientTrace{GotFirstResponseByte: deadline.HeadersReceived}
+	deadline.request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
+	return deadline
+}
+
+func (d *responseHeaderDeadline) Request() *http.Request {
+	return d.request
+}
+
+func (d *responseHeaderDeadline) HeadersReceived() {
+	if d != nil && d.timer != nil {
+		d.timer.Stop()
+	}
+}
+
+func (d *responseHeaderDeadline) Cancel() {
+	if d == nil {
+		return
+	}
+	d.HeadersReceived()
+	d.cancel()
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (body *cancelOnCloseReadCloser) Close() error {
+	err := body.ReadCloser.Close()
+	body.cancel()
+	return err
+}
+
+func upstreamRequestID(header http.Header) string {
+	for _, name := range []string{common2.RequestIdKey, "request-id", "x-request-id"} {
+		if value := strings.TrimSpace(header.Get(name)); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {

@@ -1,0 +1,55 @@
+{
+  "status": "pass",
+  "scope": "ordinary-relay-production-path-feature-gated-default-off",
+  "invariants": {
+    "funding_token_and_ledger_share_one_transaction": true,
+    "initial_reserve_restart_replay_is_idempotent": true,
+    "extended_reserve_is_durable": true,
+    "reserved_stale_record_is_recoverable": true,
+    "dispatched_record_is_not_auto_refunded": true,
+    "settlement_restart_replay_is_idempotent": true,
+    "refund_replay_is_idempotent": true,
+    "concurrent_reserve_does_not_overdraw": true,
+    "playground_skips_token_accounting": true,
+    "unlimited_token_accounting_is_preserved": true,
+    "wallet_settlement_debt_is_bounded": true,
+    "quota_cache_publication_is_fenced": true,
+    "sqlite_busy_retries_the_full_transaction": true,
+    "ordinary_relay_service_lifecycle_uses_ledger": true,
+    "ordinary_relay_retry_state_round_trip": true,
+    "subscription_selection_occurs_in_transaction": true,
+    "master_maintenance_recovers_stale_reserved_records": true,
+    "legacy_batch_mode_is_mutually_exclusive": true,
+    "process_sigkill_pre_dispatch_recovers_exactly_once": true,
+    "process_sigkill_after_dispatch_fails_closed": true,
+    "real_redis_fences_block_stale_cache_publication": true,
+    "redis_disconnect_fails_before_database_mutation": true,
+    "redis_reconnect_settlement_retry_is_idempotent": true,
+    "redis_server_restart_reuses_client_and_recovers": true,
+    "http_gateway_process_kill_after_dispatch_fails_closed": true,
+    "consume_log_enqueue_is_atomic_with_settlement": true,
+    "consume_log_delivery_is_durable_and_idempotent": true,
+    "usage_counters_are_atomic_with_ledger_settlement": true,
+    "mysql_8_dialect_contract_passes": true,
+    "postgresql_15_dialect_contract_passes": true,
+    "mysql_deadlock_retries_the_full_transaction": true
+  },
+  "not_enabled_for": [
+    "realtime",
+    "task_submit_polling",
+    "mjproxy",
+    "violation_fee",
+    "legacy_postconsume"
+  ],
+  "not_proven": [
+    "supplier_invoice_reconciliation",
+    "error_log_outbox",
+    "clickhouse_strict_exactly_once",
+    "quota_data_export_crash_recovery",
+    "batch_update_migration"
+  ],
+  "deployment_state": [
+    "feature_flag_defaults_off",
+    "no_live_commercial_traffic_validated"
+  ]
+}

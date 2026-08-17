@@ -1,0 +1,23 @@
+{
+  "backend": "metal",
+  "profile": "replace-with-embedding-profile-identifier",
+  "runtime": "replace-with-metal-runtime-and-version",
+  "device": "replace-with-Apple-GPU-device",
+  "model_id": "llm-semantic-router/mmbert-embed-32k-2d-matryoshka",
+  "model_revision": "c544097d7603b10c546560e8be5d7fe0965a7909",
+  "tokenizer_revision": "c544097d7603b10c546560e8be5d7fe0965a7909",
+  "layers": 22,
+  "dtype": "float32",
+  "pooling": "mean",
+  "normalized": true,
+  "dimension": 768,
+  "max_input_tokens": 32768,
+  "auto_truncate": false,
+  "max_batch_requests": 16,
+  "max_batch_tokens": 262176,
+  "queue_capacity": 32,
+  "labels": {
+    "router_image": "replace-with-immutable-image-reference",
+    "router_config_hash": "replace-with-config-sha256"
+  }
+}

@@ -1,0 +1,121 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models.go b/src/semantic-router/pkg/extproc/auto_allowed_models.go
+index 9dd7623a..62271a4d 100644
+--- a/src/semantic-router/pkg/extproc/auto_allowed_models.go
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models.go
+@@ -15,6 +15,7 @@ import (
+ const (
+-	newAPIAutoControlsHeader      = "x-new-api-auto-controls"
+-	newAPIAutoAllowedModelsHeader = "x-new-api-auto-allowed-models"
+-	newAPIAutoControlsVersion     = "v1"
+-	maxNewAPIAutoAllowedModels    = 64
++	newAPIAutoControlsHeader       = "x-new-api-auto-controls"
++	newAPIAutoAllowedModelsHeader  = "x-new-api-auto-allowed-models"
++	newAPIAutoPreferredModelHeader = "x-new-api-auto-preferred-model"
++	newAPIAutoControlsVersion      = "v1"
++	maxNewAPIAutoAllowedModels     = 64
+ )
+@@ -57,3 +58,25 @@ func filterAutoAllowedModelRefs(ctx *RequestContext, modelRefs []config.ModelRef
+ 	}
+ 	return filtered, nil
+ }
++
++// preferredAutoModel returns new-api's continuation-affinity choice only when
++// it remains part of the request's already-filtered eligible model set. A
++// preference outside that set is stale or forged and must fail closed.
++func preferredAutoModel(ctx *RequestContext, modelRefs []config.ModelRef) (string, error) {
++	preferred := strings.TrimSpace(headerValueCI(ctx, newAPIAutoPreferredModelHeader))
++	if preferred == "" {
++		return "", nil
++	}
++	if strings.TrimSpace(headerValueCI(ctx, newAPIAutoControlsHeader)) != newAPIAutoControlsVersion {
++		return "", fmt.Errorf("%w: preferred model lacks valid Auto controls", ErrAutoRouteUnavailable)
++	}
++	for _, modelRef := range modelRefs {
++		if modelRef.Model == preferred {
++			return preferred, nil
++		}
++	}
++	return "", fmt.Errorf(
++		"%w: preferred model is not eligible for the selected decision",
++		ErrAutoRouteUnavailable,
++	)
++}
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+index 1c45c091..50b1859a 100644
+--- a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+@@ -67,3 +67,53 @@ func TestFilterAutoAllowedModelRefs(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestPreferredAutoModel(t *testing.T) {
++	t.Parallel()
++
++	modelRefs := []config.ModelRef{{Model: "opus48"}, {Model: "sonnet5"}}
++	tests := []struct {
++		name    string
++		headers map[string]string
++		want    string
++		wantErr string
++	}{
++		{name: "no preference keeps semantic selection", headers: map[string]string{}},
++		{
++			name: "eligible continuation preference is honored",
++			headers: map[string]string{
++				newAPIAutoControlsHeader:       newAPIAutoControlsVersion,
++				newAPIAutoPreferredModelHeader: "sonnet5",
++			},
++			want: "sonnet5",
++		},
++		{
++			name: "preference without controls fails closed",
++			headers: map[string]string{
++				newAPIAutoPreferredModelHeader: "sonnet5",
++			},
++			wantErr: "lacks valid Auto controls",
++		},
++		{
++			name: "ineligible preference fails closed",
++			headers: map[string]string{
++				newAPIAutoControlsHeader:       newAPIAutoControlsVersion,
++				newAPIAutoPreferredModelHeader: "deepseekv4-flash",
++			},
++			wantErr: "preferred model is not eligible",
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			got, err := preferredAutoModel(&RequestContext{Headers: test.headers}, modelRefs)
++			if test.wantErr != "" {
++				require.ErrorContains(t, err, test.wantErr)
++				return
++			}
++			require.NoError(t, err)
++			assert.Equal(t, test.want, got)
++		})
++	}
++}
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+index 9c2bfae1..809992d1 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+@@ -306,6 +306,16 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 		})
+ 		return selectedModel, entropy.ReasoningDecision{}, nil
+ 	}
++	preferredModel, err := preferredAutoModel(ctx, modelRefs)
++	if err != nil {
++		return "", entropy.ReasoningDecision{}, err
++	}
++	if preferredModel != "" {
++		ctx.VSRSelectedModel = preferredModel
++		ctx.VSRSelectionMethod = "continuation_affinity"
++		return preferredModel, entropy.ReasoningDecision{}, nil
++	}
++
+ 	if result.Decision.GetFastResponseConfig() != nil {
+ 		selectedModel := firstDecisionModelName(modelRefs)
+ 		if selectedModel == "" {

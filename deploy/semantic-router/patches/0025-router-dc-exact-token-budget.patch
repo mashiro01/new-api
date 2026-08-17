@@ -1,0 +1,743 @@
+diff --git a/src/semantic-router/go.mod b/src/semantic-router/go.mod
+index 0b81086..aff495c 100644
+--- a/src/semantic-router/go.mod
++++ b/src/semantic-router/go.mod
+@@ -17,6 +17,7 @@ replace (
+ require (
+ 	github.com/alecthomas/participle/v2 v2.1.4
+ 	github.com/anthropics/anthropic-sdk-go v1.19.0
++	github.com/daulet/tokenizers v1.27.0
+ 	github.com/envoyproxy/go-control-plane/envoy v1.36.0
+ 	github.com/fsnotify/fsnotify v1.9.0
+ 	github.com/google/go-cmp v0.7.0
+diff --git a/src/semantic-router/go.sum b/src/semantic-router/go.sum
+index c71d847..e4dd3dd 100644
+--- a/src/semantic-router/go.sum
++++ b/src/semantic-router/go.sum
+@@ -49,6 +49,8 @@ github.com/coreos/go-etcd v2.0.0+incompatible/go.mod h1:Jez6KQU2B/sWsbdaef3ED8Nz
+ github.com/coreos/go-semver v0.2.0/go.mod h1:nnelYz7RCh+5ahJtPPxZlU+153eP4D4r3EedlOD2RNk=
+ github.com/cpuguy83/go-md2man v1.0.10/go.mod h1:SmD6nW6nTyfqj6ABTjUi3V3JVMnlJmwcJI5acqYI6dE=
+ github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
++github.com/daulet/tokenizers v1.27.0 h1:MmFYAEDFz69s/nNQfHg59DWqHz3v94m99kEZ/JbL+s4=
++github.com/daulet/tokenizers v1.27.0/go.mod h1:YjFY1o1HGMyWkQgbXJDghhvke/yFDp2vGdIO2hYs4MQ=
+ github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
+diff --git a/src/semantic-router/pkg/config/selection_config.go b/src/semantic-router/pkg/config/selection_config.go
+index 7bb6c1f..380d1e5 100644
+--- a/src/semantic-router/pkg/config/selection_config.go
++++ b/src/semantic-router/pkg/config/selection_config.go
+@@ -175,10 +175,12 @@ type RouterDCSelectionConfig struct {
+ }
+ 
+ type RouterDCSemanticViewCompressionConfig struct {
+-	Revision     string `yaml:"revision"`
+-	Profile      string `yaml:"profile"`
+-	TargetTokens int    `yaml:"target_tokens"`
+-	MaxTokens    int    `yaml:"max_tokens"`
++	Revision          string `yaml:"revision"`
++	Profile           string `yaml:"profile"`
++	TokenizerRevision string `yaml:"tokenizer_revision"`
++	TargetTokens      int    `yaml:"target_tokens"`
++	MaxTokens         int    `yaml:"max_tokens"`
++	MaxBytes          int    `yaml:"max_bytes"`
+ }
+ 
+ type RouterDCEmbeddingCacheConfig struct {
+diff --git a/src/semantic-router/pkg/extproc/router_selection.go b/src/semantic-router/pkg/extproc/router_selection.go
+index 5c32755..258ea3c 100644
+--- a/src/semantic-router/pkg/extproc/router_selection.go
++++ b/src/semantic-router/pkg/extproc/router_selection.go
+@@ -2,8 +2,14 @@ package extproc
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
+ 	"time"
+ 
++	"github.com/daulet/tokenizers"
+ 	candle_binding "github.com/vllm-project/semantic-router/candle-binding"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/embedding"
+@@ -13,6 +19,36 @@ import (
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/selection/lookuptable"
+ )
+ 
++type candleSelectionEmbeddingProvider struct {
++	embedding.Provider
++	tokenizer      *tokenizers.Tokenizer
++	tokenizerID    string
++	maxInputTokens int
++}
++
++func (p *candleSelectionEmbeddingProvider) CountInputTokens(
++	ctx context.Context,
++	text string,
++	stopAfter int,
++) (int, bool, error) {
++	if err := ctx.Err(); err != nil {
++		return 0, false, err
++	}
++	tokenIDs, _, err := p.tokenizer.EncodeErr(text, true)
++	if err != nil {
++		return 0, false, err
++	}
++	if err := ctx.Err(); err != nil {
++		return 0, false, err
++	}
++	count := len(tokenIDs)
++	return count, count > stopAfter, nil
++}
++
++func (p *candleSelectionEmbeddingProvider) MaxInputTokens() int { return p.maxInputTokens }
++
++func (p *candleSelectionEmbeddingProvider) TokenizerID() string { return p.tokenizerID }
++
+ func createModelSelectorRegistries(startupCtx context.Context, cfg *config.RouterConfig, replayReader store.Reader) (map[config.RecipeName]*selection.Registry, *selection.Registry, lookuptable.LookupTableStorage, func(), error) {
+ 	lt, cancel := buildLookupTable(cfg, replayReader)
+ 	provider, err := resolveSelectionEmbeddingProvider(cfg)
+@@ -113,7 +149,7 @@ func resolveSelectionEmbeddingProvider(cfg *config.RouterConfig) (embedding.Prov
+ 			return output, nil
+ 		})
+ 	default:
+-		return embedding.NewFuncProvider(config.EmbeddingBackendCandle, selectionEmbeddingDimension(cfg, modelType), func(ctx context.Context, text string) ([]float32, error) {
++		provider, err := embedding.NewFuncProvider(config.EmbeddingBackendCandle, selectionEmbeddingDimension(cfg, modelType), func(ctx context.Context, text string) ([]float32, error) {
+ 			if err := ctx.Err(); err != nil {
+ 				return nil, err
+ 			}
+@@ -136,7 +172,64 @@ func resolveSelectionEmbeddingProvider(cfg *config.RouterConfig) (embedding.Prov
+ 			}
+ 			return output.Embedding, nil
+ 		})
++		if err != nil {
++			return nil, err
++		}
++		tokenizerPath, tokenizerID, maxInputTokens, err := selectionEmbeddingTokenizerIdentity(cfg, modelType)
++		if err != nil {
++			return nil, err
++		}
++		tokenizer, err := tokenizers.FromFile(tokenizerPath)
++		if err != nil {
++			return nil, fmt.Errorf("load selection embedding tokenizer: %w", err)
++		}
++		return &candleSelectionEmbeddingProvider{
++			Provider:       provider,
++			tokenizer:      tokenizer,
++			tokenizerID:    tokenizerID,
++			maxInputTokens: maxInputTokens,
++		}, nil
++	}
++}
++
++func selectionEmbeddingTokenizerIdentity(cfg *config.RouterConfig, modelType string) (string, string, int, error) {
++	var modelPath string
++	switch modelType {
++	case config.EmbeddingModelTypeQwen3:
++		modelPath = cfg.EmbeddingModels.Qwen3ModelPath
++	case "gemma":
++		modelPath = cfg.EmbeddingModels.GemmaModelPath
++	case "mmbert":
++		modelPath = cfg.EmbeddingModels.MmBertModelPath
++	default:
++		return "", "", 0, fmt.Errorf("exact tokenizer is unsupported for embedding model type %q", modelType)
++	}
++	if modelPath == "" {
++		return "", "", 0, fmt.Errorf("embedding model path is required for tokenizer identity")
++	}
++	tokenizerPath := filepath.Join(modelPath, "tokenizer.json")
++	tokenizerBytes, err := os.ReadFile(tokenizerPath)
++	if err != nil {
++		return "", "", 0, fmt.Errorf("read embedding tokenizer: %w", err)
++	}
++	var tokenizerConfig struct {
++		ModelMaxLength int `json:"model_max_length"`
++	}
++	configBytes, err := os.ReadFile(filepath.Join(modelPath, "tokenizer_config.json"))
++	if err != nil {
++		return "", "", 0, fmt.Errorf("read embedding tokenizer config: %w", err)
++	}
++	if err := json.Unmarshal(configBytes, &tokenizerConfig); err != nil {
++		return "", "", 0, fmt.Errorf("decode embedding tokenizer config: %w", err)
++	}
++	if tokenizerConfig.ModelMaxLength <= 0 {
++		return "", "", 0, fmt.Errorf("embedding tokenizer model_max_length must be positive")
+ 	}
++	digest := sha256.Sum256(tokenizerBytes)
++	return tokenizerPath,
++		fmt.Sprintf("hf-tokenizers-0.22.0+daulet-v1.27.0:sha256:%x", digest),
++		tokenizerConfig.ModelMaxLength,
++		nil
+ }
+ 
+ func selectionEmbeddingModelType(cfg *config.RouterConfig, backend string) string {
+@@ -288,10 +381,12 @@ func buildRouterDCSelectionConfig(
+ 	}
+ 	if compression := routerDCCfg.SemanticViewCompression; compression != nil {
+ 		result.SemanticViewCompression = &selection.RouterDCSemanticViewCompressionConfig{
+-			Revision:     compression.Revision,
+-			Profile:      compression.Profile,
+-			TargetTokens: compression.TargetTokens,
+-			MaxTokens:    compression.MaxTokens,
++			Revision:          compression.Revision,
++			Profile:           compression.Profile,
++			TokenizerRevision: compression.TokenizerRevision,
++			TargetTokens:      compression.TargetTokens,
++			MaxTokens:         compression.MaxTokens,
++			MaxBytes:          compression.MaxBytes,
+ 		}
+ 	}
+ 
+@@ -309,10 +404,12 @@ func buildRouterDCSelectionConfig(
+ 	}
+ 	if compression := decisionCfg.SemanticViewCompression; compression != nil {
+ 		result.SemanticViewCompression = &selection.RouterDCSemanticViewCompressionConfig{
+-			Revision:     compression.Revision,
+-			Profile:      compression.Profile,
+-			TargetTokens: compression.TargetTokens,
+-			MaxTokens:    compression.MaxTokens,
++			Revision:          compression.Revision,
++			Profile:           compression.Profile,
++			TokenizerRevision: compression.TokenizerRevision,
++			TargetTokens:      compression.TargetTokens,
++			MaxTokens:         compression.MaxTokens,
++			MaxBytes:          compression.MaxBytes,
+ 		}
+ 	}
+ 	return result
+diff --git a/src/semantic-router/pkg/extproc/router_selection_config_test.go b/src/semantic-router/pkg/extproc/router_selection_config_test.go
+index 52a5484..4355050 100644
+--- a/src/semantic-router/pkg/extproc/router_selection_config_test.go
++++ b/src/semantic-router/pkg/extproc/router_selection_config_test.go
+@@ -139,8 +139,10 @@ func TestBuildRouterDCSelectionConfigPropagatesSemanticViewCompressionFromYAML(t
+ semantic_view_compression:
+   revision: current-task-compressed-v1
+   profile: multi_turn
++  tokenizer_revision: sha256:test-tokenizer
+   target_tokens: 512
+-  max_tokens: 512
++  max_tokens: 1024
++  max_bytes: 4096
+ `), &decisionCfg)
+ 	if err != nil {
+ 		t.Fatalf("unmarshal RouterDC config: %v", err)
+@@ -157,12 +159,18 @@ semantic_view_compression:
+ 	if got.SemanticViewCompression.Profile != "multi_turn" {
+ 		t.Fatalf("profile = %q", got.SemanticViewCompression.Profile)
+ 	}
++	if got.SemanticViewCompression.TokenizerRevision != "sha256:test-tokenizer" {
++		t.Fatalf("tokenizer_revision = %q", got.SemanticViewCompression.TokenizerRevision)
++	}
+ 	if got.SemanticViewCompression.TargetTokens != 512 {
+ 		t.Fatalf("target_tokens = %d", got.SemanticViewCompression.TargetTokens)
+ 	}
+-	if got.SemanticViewCompression.MaxTokens != 512 {
++	if got.SemanticViewCompression.MaxTokens != 1024 {
+ 		t.Fatalf("max_tokens = %d", got.SemanticViewCompression.MaxTokens)
+ 	}
++	if got.SemanticViewCompression.MaxBytes != 4096 {
++		t.Fatalf("max_bytes = %d", got.SemanticViewCompression.MaxBytes)
++	}
+ }
+ 
+ func TestBuildHybridSelectionConfigMergesDecisionOverrides(t *testing.T) {
+diff --git a/src/semantic-router/pkg/selection/factory.go b/src/semantic-router/pkg/selection/factory.go
+index fdb9096..a232793 100644
+--- a/src/semantic-router/pkg/selection/factory.go
++++ b/src/semantic-router/pkg/selection/factory.go
+@@ -146,6 +146,9 @@ func (f *Factory) Create(ctx context.Context) (Selector, error) {
+ 			return nil, fmt.Errorf("create router_dc selector: embedding provider not set")
+ 		}
+ 		routerDCSelector.SetEmbeddingProvider(f.embeddingProvider)
++		if err := routerDCSelector.ValidateRuntimeConfig(); err != nil {
++			return nil, fmt.Errorf("validate router_dc runtime config: %w", err)
++		}
+ 		// Initialize model embeddings from descriptions in model config
+ 		if f.modelConfig == nil {
+ 			return nil, fmt.Errorf("create router_dc selector: model configuration not set")
+@@ -267,6 +270,9 @@ func (f *Factory) CreateAll(ctx context.Context, requiredMethods ...SelectionMet
+ 			return nil, fmt.Errorf("create router_dc selector: embedding provider not set")
+ 		}
+ 		routerDCSelector.SetEmbeddingProvider(f.embeddingProvider)
++		if err := routerDCSelector.ValidateRuntimeConfig(); err != nil {
++			return nil, fmt.Errorf("validate router_dc runtime config: %w", err)
++		}
+ 		if f.modelConfig == nil {
+ 			return nil, fmt.Errorf("create router_dc selector: model configuration not set")
+ 		}
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index b3fac11..b8acaa3 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -35,6 +35,14 @@ import (
+ 
+ var ErrRouterDCUnavailable = errors.New("router_dc unavailable")
+ 
++// InputTokenCounter is an optional embedding-provider capability. Implementations
++// must use the same tokenizer and special-token policy as Embed.
++type InputTokenCounter interface {
++	CountInputTokens(ctx context.Context, text string, stopAfter int) (count int, overflow bool, err error)
++	MaxInputTokens() int
++	TokenizerID() string
++}
++
+ const (
+ 	routerDCSemanticChunkBytes     = 24 * 1024
+ 	routerDCSemanticCacheSize      = 2048
+@@ -100,10 +108,12 @@ type RouterDCConfig struct {
+ }
+ 
+ type RouterDCSemanticViewCompressionConfig struct {
+-	Revision     string `yaml:"revision"`
+-	Profile      string `yaml:"profile"`
+-	TargetTokens int    `yaml:"target_tokens"`
+-	MaxTokens    int    `yaml:"max_tokens"`
++	Revision          string `yaml:"revision"`
++	Profile           string `yaml:"profile"`
++	TokenizerRevision string `yaml:"tokenizer_revision"`
++	TargetTokens      int    `yaml:"target_tokens"`
++	MaxTokens         int    `yaml:"max_tokens"`
++	MaxBytes          int    `yaml:"max_bytes"`
+ }
+ 
+ // DefaultRouterDCConfig returns the default RouterDC configuration
+@@ -183,6 +193,46 @@ func (r *RouterDCSelector) SetEmbeddingProvider(provider embedding.Provider) {
+ 	r.semanticChunkMu.Unlock()
+ }
+ 
++func (r *RouterDCSelector) ValidateRuntimeConfig() error {
++	compression := r.config.SemanticViewCompression
++	if compression == nil {
++		return nil
++	}
++	if strings.TrimSpace(compression.Revision) == "" {
++		return fmt.Errorf("semantic view compression revision is required")
++	}
++	switch compression.Profile {
++	case "coding", "medical", "security", "multi_turn":
++	default:
++		return fmt.Errorf("unsupported semantic view compression profile %q", compression.Profile)
++	}
++	if compression.TargetTokens <= 0 || compression.MaxTokens <= 0 || compression.TargetTokens > compression.MaxTokens {
++		return fmt.Errorf("semantic view compression requires 0 < target_tokens <= max_tokens")
++	}
++	if compression.MaxBytes <= 0 || compression.MaxBytes > routerDCSemanticChunkBytes {
++		return fmt.Errorf("semantic view compression max_bytes must be between 1 and %d", routerDCSemanticChunkBytes)
++	}
++	counter, ok := r.embeddingProvider.(InputTokenCounter)
++	if !ok {
++		return fmt.Errorf("semantic view compression requires an exact embedding tokenizer")
++	}
++	if strings.TrimSpace(compression.TokenizerRevision) == "" || compression.TokenizerRevision != counter.TokenizerID() {
++		return fmt.Errorf(
++			"semantic view compression tokenizer revision %q does not match provider %q",
++			compression.TokenizerRevision,
++			counter.TokenizerID(),
++		)
++	}
++	if counter.MaxInputTokens() <= 0 || compression.MaxTokens >= counter.MaxInputTokens() {
++		return fmt.Errorf(
++			"semantic view compression max_tokens %d must be below tokenizer limit %d",
++			compression.MaxTokens,
++			counter.MaxInputTokens(),
++		)
++	}
++	return nil
++}
++
+ // InitializeModelEmbeddings sets up model capability embeddings
+ // Each model is represented by an embedding that captures its strengths
+ func (r *RouterDCSelector) InitializeModelEmbeddings(ctx context.Context, modelDescriptions map[string]string) error {
+@@ -466,11 +516,11 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ 		return r.embedSemanticText(ctx, contextText)
+ 	}
+ 	var err error
+-	contextText, err = r.compressSemanticText(contextText)
++	contextText, err = r.compressSemanticText(ctx, contextText)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	query, err = r.compressSemanticText(query)
++	query, err = r.compressSemanticText(ctx, query)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -525,7 +575,7 @@ func (r *RouterDCSelector) embedSemanticConversation(ctx context.Context, histor
+ // embedding window.
+ func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) ([]float32, error) {
+ 	viewStarted := time.Now()
+-	text, err := r.compressSemanticText(strings.TrimSpace(text))
++	text, err := r.compressSemanticText(ctx, strings.TrimSpace(text))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -547,34 +597,48 @@ func (r *RouterDCSelector) embedSemanticText(ctx context.Context, text string) (
+ 	return pooled, err
+ }
+ 
+-func (r *RouterDCSelector) compressSemanticText(text string) (string, error) {
++func (r *RouterDCSelector) compressSemanticText(ctx context.Context, text string) (string, error) {
+ 	compression := r.config.SemanticViewCompression
+-	if compression == nil || compression.MaxTokens <= 0 {
++	if compression == nil {
+ 		return text, nil
+ 	}
+-	if strings.TrimSpace(compression.Revision) == "" {
+-		return "", fmt.Errorf("%w: semantic view compression revision is required", ErrRouterDCUnavailable)
++	if err := r.ValidateRuntimeConfig(); err != nil {
++		return "", fmt.Errorf("%w: %v", ErrRouterDCUnavailable, err)
++	}
++	counter := r.embeddingProvider.(InputTokenCounter)
++	originalTokens, originalOverflow, err := counter.CountInputTokens(ctx, text, compression.MaxTokens)
++	if err != nil {
++		return "", fmt.Errorf("%w: count semantic view tokens: %v", ErrRouterDCUnavailable, err)
+ 	}
+-	originalTokens := estimateSemanticTokens(text)
+-	if originalTokens <= compression.MaxTokens {
++	if !originalOverflow && originalTokens <= compression.MaxTokens && len(text) <= compression.MaxBytes {
+ 		return text, nil
+ 	}
+-	// Keep the extraction target separate from the conservative hard limit.
+ 	budget := compression.TargetTokens
+-	if budget <= 0 || budget > compression.MaxTokens {
+-		budget = compression.MaxTokens
+-	}
+ 	compressedTokens := originalTokens
++	compressedBytes := len(text)
+ 	for range 8 {
++		if err := ctx.Err(); err != nil {
++			return "", err
++		}
+ 		result := promptcompression.Compress(
+ 			text,
+ 			promptcompression.ProfileConfig(compression.Profile, budget),
+ 		)
+-		compressedTokens = estimateSemanticTokens(result.Compressed)
+-		if result.Compressed != "" && compressedTokens <= compression.MaxTokens && compressedTokens < originalTokens {
++		compressedBytes = len(result.Compressed)
++		var compressedOverflow bool
++		compressedTokens, compressedOverflow, err = counter.CountInputTokens(ctx, result.Compressed, compression.MaxTokens)
++		if err != nil {
++			return "", fmt.Errorf("%w: count compressed semantic view tokens: %v", ErrRouterDCUnavailable, err)
++		}
++		if result.Compressed != "" &&
++			!compressedOverflow &&
++			compressedTokens <= compression.MaxTokens &&
++			compressedBytes <= compression.MaxBytes &&
++			(compressedTokens < originalTokens || compressedBytes < len(text)) {
+ 			return result.Compressed, nil
+ 		}
+ 		nextBudget := budget * compression.MaxTokens / max(1, compressedTokens)
++		nextBudget = min(nextBudget, budget*compression.MaxBytes/max(1, compressedBytes))
+ 		if nextBudget >= budget {
+ 			nextBudget = budget - 1
+ 		}
+@@ -584,19 +648,18 @@ func (r *RouterDCSelector) compressSemanticText(text string) (string, error) {
+ 		budget = nextBudget
+ 	}
+ 	return "", fmt.Errorf(
+-		"%w: semantic view compression %q did not satisfy the %d-token estimate budget (%d -> %d)",
++		"%w: semantic view compression %q did not satisfy %d tokens/%d bytes (%d/%d -> %d/%d)",
+ 		ErrRouterDCUnavailable,
+ 		compression.Revision,
+ 		compression.MaxTokens,
++		compression.MaxBytes,
+ 		originalTokens,
++		len(text),
+ 		compressedTokens,
++		compressedBytes,
+ 	)
+ }
+ 
+-func estimateSemanticTokens(text string) int {
+-	return max(promptcompression.CountTokensApprox(text), (len(text)+3)/4)
+-}
+-
+ func poolSemanticChunkEmbeddings(ctx context.Context, chunks []string, embeddings [][]float32) ([]float32, error) {
+ 	var pooled []float64
+ 	var totalWeight float64
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index e52595d..70d19a7 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -118,6 +118,38 @@ func setRouterDCTestEmbeddingProvider(
+ 	selector.SetEmbeddingProvider(provider)
+ }
+ 
++type routerDCTestTokenCountingProvider struct {
++	embedding.Provider
++	tokenizerID string
++	maxTokens   int
++}
++
++func (p *routerDCTestTokenCountingProvider) CountInputTokens(
++	_ context.Context,
++	text string,
++	stopAfter int,
++) (int, bool, error) {
++	count := len(strings.Fields(text)) + 2
++	return count, count > stopAfter, nil
++}
++
++func (p *routerDCTestTokenCountingProvider) MaxInputTokens() int { return p.maxTokens }
++
++func (p *routerDCTestTokenCountingProvider) TokenizerID() string { return p.tokenizerID }
++
++func setRouterDCTestTokenCountingProvider(t *testing.T, selector *RouterDCSelector) {
++	t.Helper()
++	provider, err := embedding.NewFuncProvider("test", 2, func(_ context.Context, text string) ([]float32, error) {
++		return []float32{float32(len(text)), 1}, nil
++	})
++	require.NoError(t, err)
++	selector.SetEmbeddingProvider(&routerDCTestTokenCountingProvider{
++		Provider:    provider,
++		tokenizerID: "sha256:test-tokenizer",
++		maxTokens:   32768,
++	})
++}
++
+ func TestRouterDCEmbedsFullConversation(t *testing.T) {
+ 	selector := NewRouterDCSelector(nil)
+ 	var embedded []string
+@@ -164,39 +196,116 @@ func TestRouterDCCurrentTurnOutweighsCompleteContext(t *testing.T) {
+ func TestRouterDCCompressesSemanticViewWithinConfiguredEstimateBudget(t *testing.T) {
+ 	selector := NewRouterDCSelector(&RouterDCConfig{
+ 		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{
+-			Revision:  "current-task-compressed-v1",
+-			Profile:   "multi_turn",
+-			MaxTokens: 32,
++			Revision:          "current-task-compressed-v1",
++			Profile:           "multi_turn",
++			TokenizerRevision: "sha256:test-tokenizer",
++			TargetTokens:      16,
++			MaxTokens:         32,
++			MaxBytes:          128,
+ 		},
+ 	})
+ 	var embedded string
+-	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, text string) ([]float32, error) {
+-		embedded = text
+-		return []float32{1, 0}, nil
++	setRouterDCTestTokenCountingProvider(t, selector)
++	provider := selector.embeddingProvider
++	selector.SetEmbeddingProvider(&routerDCTestTokenCountingProvider{
++		Provider: &routerDCTestBatchProvider{embedBatch: func(_ context.Context, texts []string) ([][]float32, error) {
++			embedded = texts[0]
++			return [][]float32{{1, 0}}, nil
++		}},
++		tokenizerID: provider.(InputTokenCounter).TokenizerID(),
++		maxTokens:   provider.(InputTokenCounter).MaxInputTokens(),
+ 	})
+ 
+ 	_, err := selector.embedSemanticText(t.Context(), strings.Repeat("Preserve billing invariants. ", 100))
+ 
+ 	require.NoError(t, err)
+-	assert.LessOrEqual(t, estimateSemanticTokens(embedded), 32)
++	count, overflow, countErr := selector.embeddingProvider.(InputTokenCounter).CountInputTokens(t.Context(), embedded, 32)
++	require.NoError(t, countErr)
++	assert.False(t, overflow)
++	assert.LessOrEqual(t, count, 32)
++	assert.LessOrEqual(t, len(embedded), 128)
+ }
+ 
+ func TestRouterDCCompressionFailsClosedWhenInputCannotBeReduced(t *testing.T) {
+ 	selector := NewRouterDCSelector(&RouterDCConfig{
+ 		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{
+-			Revision:  "current-task-compressed-v1",
+-			Profile:   "multi_turn",
+-			MaxTokens: 8,
++			Revision:          "current-task-compressed-v1",
++			Profile:           "multi_turn",
++			TokenizerRevision: "sha256:test-tokenizer",
++			TargetTokens:      4,
++			MaxTokens:         8,
++			MaxBytes:          32,
++		},
++	})
++	setRouterDCTestTokenCountingProvider(t, selector)
++
++	_, err := selector.embedSemanticText(t.Context(), strings.Repeat("unbroken", 100))
++
++	assert.ErrorIs(t, err, ErrRouterDCUnavailable)
++	assert.ErrorContains(t, err, "did not satisfy")
++}
++
++func TestRouterDCCompressionFailsClosedWithoutExactTokenizer(t *testing.T) {
++	selector := NewRouterDCSelector(&RouterDCConfig{
++		SemanticViewCompression: &RouterDCSemanticViewCompressionConfig{
++			Revision:          "current-task-compressed-v1",
++			Profile:           "multi_turn",
++			TokenizerRevision: "sha256:test-tokenizer",
++			TargetTokens:      4,
++			MaxTokens:         8,
++			MaxBytes:          32,
+ 		},
+ 	})
+ 	setRouterDCTestEmbeddingProvider(t, selector, func(_ context.Context, text string) ([]float32, error) {
+ 		return []float32{1, 0}, nil
+ 	})
+ 
+-	_, err := selector.embedSemanticText(t.Context(), strings.Repeat("unbroken", 100))
++	_, err := selector.embedSemanticText(t.Context(), "short input")
+ 
+ 	assert.ErrorIs(t, err, ErrRouterDCUnavailable)
+-	assert.ErrorContains(t, err, "did not satisfy")
++	assert.ErrorContains(t, err, "requires an exact embedding tokenizer")
++}
++
++func TestRouterDCValidatesSemanticViewCompressionAtStartup(t *testing.T) {
++	valid := RouterDCSemanticViewCompressionConfig{
++		Revision:          "current-task-compressed-v2",
++		Profile:           "multi_turn",
++		TokenizerRevision: "sha256:test-tokenizer",
++		TargetTokens:      16,
++		MaxTokens:         32,
++		MaxBytes:          128,
++	}
++	tests := []struct {
++		name     string
++		mutate   func(*RouterDCSemanticViewCompressionConfig)
++		expected string
++	}{
++		{name: "valid"},
++		{name: "missing revision", mutate: func(c *RouterDCSemanticViewCompressionConfig) { c.Revision = "" }, expected: "revision is required"},
++		{name: "unknown profile", mutate: func(c *RouterDCSemanticViewCompressionConfig) { c.Profile = "default" }, expected: "unsupported"},
++		{name: "invalid targets", mutate: func(c *RouterDCSemanticViewCompressionConfig) { c.TargetTokens = 33 }, expected: "target_tokens"},
++		{name: "missing byte bound", mutate: func(c *RouterDCSemanticViewCompressionConfig) { c.MaxBytes = 0 }, expected: "max_bytes"},
++		{name: "tokenizer mismatch", mutate: func(c *RouterDCSemanticViewCompressionConfig) { c.TokenizerRevision = "sha256:other" }, expected: "does not match"},
++		{name: "budget reaches tokenizer truncation", mutate: func(c *RouterDCSemanticViewCompressionConfig) { c.MaxTokens = 32768 }, expected: "below tokenizer limit"},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			compression := valid
++			if tt.mutate != nil {
++				tt.mutate(&compression)
++			}
++			selector := NewRouterDCSelector(&RouterDCConfig{SemanticViewCompression: &compression})
++			setRouterDCTestTokenCountingProvider(t, selector)
++
++			err := selector.ValidateRuntimeConfig()
++			if tt.expected == "" {
++				require.NoError(t, err)
++				return
++			}
++			assert.ErrorContains(t, err, tt.expected)
++		})
++	}
+ }
+ 
+ func TestRouterDCChunksWithoutDroppingUTF8(t *testing.T) {
+diff --git a/src/semantic-router/pkg/extproc/router_selection_tokenizer_integration_test.go b/src/semantic-router/pkg/extproc/router_selection_tokenizer_integration_test.go
+new file mode 100644
+index 0000000..b9367f2
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/router_selection_tokenizer_integration_test.go
+@@ -0,0 +1,104 @@
++//go:build integration
++
++package extproc
++
++import (
++	"context"
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/daulet/tokenizers"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestCandleSelectionTokenizerGolden(t *testing.T) {
++	tokenizerPath := os.Getenv("ROUTER_DC_TOKENIZER_PATH")
++	require.NotEmpty(t, tokenizerPath)
++	tokenizerBytes, err := os.ReadFile(tokenizerPath)
++	require.NoError(t, err)
++	require.Equal(
++		t,
++		"5b14c7584d507951e1723f53f4e82cc76db81b7c0df3dc3c48bed45954b0277c",
++		fmt.Sprintf("%x", sha256.Sum256(tokenizerBytes)),
++	)
++
++	tokenizer, err := tokenizers.FromFile(tokenizerPath)
++	require.NoError(t, err)
++	t.Cleanup(func() { require.NoError(t, tokenizer.Close()) })
++	provider := &candleSelectionEmbeddingProvider{
++		tokenizer:      tokenizer,
++		tokenizerID:    "hf-tokenizers-0.22.0+daulet-v1.27.0:sha256:5b14c7584d507951e1723f53f4e82cc76db81b7c0df3dc3c48bed45954b0277c",
++		maxInputTokens: 32768,
++	}
++	longUnbrokenIDs := []uint32{2, 120261}
++	for range 39 {
++		longUnbrokenIDs = append(longUnbrokenIDs, 549, 36774)
++	}
++	longUnbrokenIDs = append(longUnbrokenIDs, 1)
++
++	tests := []struct {
++		name  string
++		input string
++		ids   []uint32
++	}{
++		{
++			name:  "ascii",
++			input: "Fix the nil check in relay.go.",
++			ids:   []uint32{2, 22191, 573, 3227, 2701, 575, 35464, 235265, 1052, 235265, 1},
++		},
++		{
++			name:  "chinese and japanese",
++			input: "修复计费溢出，并保持数据库兼容。日本語も確認する。",
++			ids:   []uint32{2, 48655, 236465, 236115, 236699, 239682, 235531, 235365, 236203, 39876, 46555, 142027, 235362, 62938, 235459, 26685, 3902, 235362, 1},
++		},
++		{
++			name:  "emoji and combining mark",
++			input: "emoji: 👩🏽‍💻 cafe\u0301 ✅",
++			ids:   []uint32{2, 52810, 235292, 235248, 241355, 239518, 235879, 242482, 18772, 236703, 92641, 1},
++		},
++		{
++			name:  "json tool result",
++			input: `{"tool":"search","result":{"status":"ok","items":["alpha","beta"]}}`,
++			ids:   []uint32{2, 19946, 10968, 9330, 2631, 8332, 2667, 168789, 3325, 9330, 1124, 8332, 7325, 199831, 4705, 8332, 6949, 4437, 2304, 1},
++		},
++		{
++			name:  "long unbroken text",
++			input: strings.Repeat("unbroken", 40),
++			ids:   longUnbrokenIDs,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ids, _, encodeErr := tokenizer.EncodeErr(tt.input, true)
++			require.NoError(t, encodeErr)
++			assert.Equal(t, tt.ids, ids)
++		})
++	}
++
++	boundaries := []struct {
++		name         string
++		repetitions  int
++		wantCount    int
++		wantOverflow bool
++	}{
++		{name: "max minus one", repetitions: 1020, wantCount: 1023},
++		{name: "max", repetitions: 1021, wantCount: 1024},
++		{name: "max plus one", repetitions: 1022, wantCount: 1025, wantOverflow: true},
++	}
++	for _, tt := range boundaries {
++		t.Run(tt.name, func(t *testing.T) {
++			count, overflow, countErr := provider.CountInputTokens(
++				context.Background(),
++				strings.Repeat("token ", tt.repetitions),
++				1024,
++			)
++			require.NoError(t, countErr)
++			assert.Equal(t, tt.wantCount, count)
++			assert.Equal(t, tt.wantOverflow, overflow)
++		})
++	}
++}

@@ -8,6 +8,7 @@ const (
 	ContextKeyEstimatedTokens ContextKey = "estimated_tokens"
 
 	ContextKeyOriginalModel    ContextKey = "original_model"
+	ContextKeyAutoRoutePlan    ContextKey = "auto_route_plan"
 	ContextKeyRequestStartTime ContextKey = "request_start_time"
 
 	/* token related keys */

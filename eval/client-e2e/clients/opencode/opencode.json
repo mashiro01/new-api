@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "",
+  "provider": {
+    "new-api": {
+      "name": "new-api E2E",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "apiKey": "{env:NEW_API_API_KEY}",
+        "baseURL": "{env:NEW_API_BASE_URL}"
+      },
+      "models": {}
+    }
+  },
+  "permission": {
+    "edit": "deny",
+    "external_directory": "deny",
+    "webfetch": "deny"
+  },
+  "share": "disabled"
+}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	sharedcache "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/cache"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
 
@@ -41,11 +42,24 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 	}
 
 	isOpenRouter := convmeta.OptionsOf(info).OpenRouterDialect
-	if isOpenRouter {
-		if effort := claudeRequest.GetEfforts(); effort != "" {
-			effortBytes, _ := kitutil.Marshal(effort)
-			openAIRequest.Verbosity = effortBytes
+	if effort := claudeRequest.GetEfforts(); effort != "" {
+		openAIRequest.ReasoningEffort = effort
+	}
+	if claudeRequest.Thinking != nil {
+		thinkingType := claudeRequest.Thinking.Type
+		if thinkingType == "adaptive" {
+			thinkingType = "enabled"
 		}
+		thinking, err := kitutil.Marshal(map[string]string{"type": thinkingType})
+		if err != nil {
+			return nil, fmt.Errorf("marshal thinking control: %w", err)
+		}
+		openAIRequest.THINKING = thinking
+	}
+	if isOpenRouter && sharedcache.ValidControl(claudeRequest.CacheControl) {
+		openAIRequest.CacheControl = claudeRequest.CacheControl
+	}
+	if isOpenRouter {
 		if claudeRequest.Thinking != nil {
 			var reasoningConfig openRouterRequestReasoning
 			if claudeRequest.Thinking.Type == "enabled" {
@@ -107,14 +121,18 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 				openAIMessage := dto.Message{
 					Role: "system",
 				}
-				isOpenRouterClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
-				if isOpenRouterClaude {
+				if isOpenRouter {
 					systemMediaMessages := make([]dto.MediaContent, 0, len(systems))
 					for _, system := range systems {
+						if system.Type != "text" && system.Type != "input_text" {
+							return nil, fmt.Errorf("unsupported Claude system content type %q", system.Type)
+						}
 						message := dto.MediaContent{
-							Type:         "text",
-							Text:         system.GetText(),
-							CacheControl: system.CacheControl,
+							Type: "text",
+							Text: system.GetText(),
+						}
+						if sharedcache.ValidControl(system.CacheControl) {
+							message.CacheControl = system.CacheControl
 						}
 						systemMediaMessages = append(systemMediaMessages, message)
 					}
@@ -122,6 +140,9 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 				} else {
 					systemStr := ""
 					for _, system := range systems {
+						if system.Type != "text" && system.Type != "input_text" {
+							return nil, fmt.Errorf("unsupported Claude system content type %q", system.Type)
+						}
 						if system.Text != nil {
 							systemStr += *system.Text
 						}
@@ -146,21 +167,34 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 			}
 			var toolCalls []dto.ToolCallRequest
 			mediaMessages := make([]dto.MediaContent, 0, len(content))
+			var reasoningContent strings.Builder
 
 			for _, mediaMsg := range content {
 				switch mediaMsg.Type {
 				case "text", "input_text":
 					message := dto.MediaContent{
-						Type:         "text",
-						Text:         mediaMsg.GetText(),
-						CacheControl: mediaMsg.CacheControl,
+						Type: "text",
+						Text: mediaMsg.GetText(),
+					}
+					if isOpenRouter && sharedcache.ValidControl(mediaMsg.CacheControl) {
+						message.CacheControl = mediaMsg.CacheControl
 					}
 					mediaMessages = append(mediaMessages, message)
+				case "thinking":
+					if thinking := mediaMsg.Thinking; thinking != nil {
+						reasoningContent.WriteString(*thinking)
+					}
 				case "image":
-					imageData := fmt.Sprintf("data:%s;base64,%s", mediaMsg.Source.MediaType, mediaMsg.Source.Data)
+					imageURL, err := claudeImageSourceToChatURL(mediaMsg.Source)
+					if err != nil {
+						return nil, err
+					}
 					mediaMessage := dto.MediaContent{
 						Type:     "image_url",
-						ImageUrl: &dto.MessageImageUrl{Url: imageData},
+						ImageUrl: &dto.MessageImageUrl{Url: imageURL},
+					}
+					if isOpenRouter && sharedcache.ValidControl(mediaMsg.CacheControl) {
+						mediaMessage.CacheControl = mediaMsg.CacheControl
 					}
 					mediaMessages = append(mediaMessages, mediaMessage)
 				case "tool_use":
@@ -191,17 +225,23 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 						oaiToolMessage.SetStringContent(string(encodedJSON))
 					}
 					openAIMessages = append(openAIMessages, oaiToolMessage)
+				default:
+					return nil, fmt.Errorf("unsupported Claude message content type %q", mediaMsg.Type)
 				}
 			}
 
 			if len(toolCalls) > 0 {
 				openAIMessage.SetToolCalls(toolCalls)
 			}
-			if len(mediaMessages) > 0 && len(toolCalls) == 0 {
+			if len(mediaMessages) > 0 {
 				openAIMessage.SetMediaContent(mediaMessages)
 			}
+			if reasoningContent.Len() > 0 {
+				reasoning := reasoningContent.String()
+				openAIMessage.ReasoningContent = &reasoning
+			}
 		}
-		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 {
+		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 || openAIMessage.ReasoningContent != nil {
 			openAIMessages = append(openAIMessages, openAIMessage)
 		}
 	}
@@ -216,4 +256,28 @@ func requestToJSONString(v interface{}) string {
 		return "{}"
 	}
 	return string(b)
+}
+
+func claudeImageSourceToChatURL(source *dto.ClaudeMessageSource) (string, error) {
+	if source == nil {
+		return "", fmt.Errorf("Claude image content is missing source")
+	}
+	if url := strings.TrimSpace(source.Url); url != "" {
+		return url, nil
+	}
+
+	data := strings.TrimSpace(kitutil.Interface2String(source.Data))
+	if data == "" {
+		return "", fmt.Errorf("Claude image content is missing source data")
+	}
+	if strings.HasPrefix(data, "data:") || strings.HasPrefix(data, "http://") || strings.HasPrefix(data, "https://") {
+		return data, nil
+	}
+	if source.Type != "" && source.Type != "base64" {
+		return "", fmt.Errorf("unsupported Claude image source type %q", source.Type)
+	}
+	if strings.TrimSpace(source.MediaType) == "" {
+		return "", fmt.Errorf("Claude base64 image source is missing media_type")
+	}
+	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data), nil
 }

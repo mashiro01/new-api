@@ -159,7 +159,23 @@ var SyncFrequency int // unit is second
 var BatchUpdateEnabled = false
 var BatchUpdateInterval int
 
-var RelayTimeout int // unit is second
+// BillingLedgerEnabled moves synchronous relay billing to the durable ledger.
+// It must never run together with the legacy quota batch updater.
+var BillingLedgerEnabled = false
+
+var RelayTimeout int               // unit is second
+var RelayResponseHeaderTimeout int // unit is second; streaming requests only
+var AutoRouteKillSwitch bool
+var AutoRouteAutoStopEnabled bool
+var AutoCandidateFailureThreshold int
+var AutoCandidateOpenSeconds int
+var AutoCandidateProbeLeaseSeconds int
+var AutoCandidateHealthEnabled bool
+var AutoSupplierAttemptLedgerEnabled bool
+var AutoRouteAutoStopWindowSeconds int
+var AutoRouteAutoStopMinSamples int
+var AutoRouteAutoStopFailureRateBPS int
+var AutoRouteAutoStopP99LatencyMS int
 
 var RelayIdleConnTimeout int // unit is second
 var RelayMaxIdleConns int

@@ -36,7 +36,7 @@ func Distribute() func(c *gin.Context) {
 		channelId, ok := common.GetContextKey(c, constant.ContextKeyTokenSpecificChannelId)
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
 		if err != nil {
-			abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
+			abortWithProtocolMessage(c, http.StatusBadRequest, "invalid request", types.ErrorCodeInvalidRequest)
 			return
 		}
 		if ok {
@@ -155,7 +155,7 @@ func Distribute() func(c *gin.Context) {
 						return
 					}
 					if channel == nil {
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorNoAvailableChannel, map[string]any{"Group": usingGroup, "Model": modelRequest.Model}), types.ErrorCodeModelNotFound)
+						abortWithProtocolMessage(c, http.StatusServiceUnavailable, "no compatible channel is available for this request", types.ErrorCodeNoCompatibleChannel)
 						return
 					}
 				}

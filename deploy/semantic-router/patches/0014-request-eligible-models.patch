@@ -1,0 +1,175 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models.go b/src/semantic-router/pkg/extproc/auto_allowed_models.go
+new file mode 100644
+index 00000000..9dd7623a
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models.go
+@@ -0,0 +1,59 @@
++package extproc
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++)
++
++const (
++	newAPIAutoControlsHeader      = "x-new-api-auto-controls"
++	newAPIAutoAllowedModelsHeader = "x-new-api-auto-allowed-models"
++	newAPIAutoControlsVersion     = "v1"
++	maxNewAPIAutoAllowedModels    = 64
++)
++
++// filterAutoAllowedModelRefs intersects recipe candidates with the eligibility
++// decision already made by new-api for this exact request. The header is only
++// authoritative when accompanied by the internal Auto control marker.
++func filterAutoAllowedModelRefs(ctx *RequestContext, modelRefs []config.ModelRef) ([]config.ModelRef, error) {
++	marker := strings.TrimSpace(headerValueCI(ctx, newAPIAutoControlsHeader))
++	if marker == "" {
++		return modelRefs, nil
++	}
++	if marker != newAPIAutoControlsVersion {
++		return nil, fmt.Errorf("%w: unsupported eligibility control version", ErrAutoRouteUnavailable)
++	}
++
++	raw := strings.TrimSpace(headerValueCI(ctx, newAPIAutoAllowedModelsHeader))
++	if raw == "" {
++		return nil, fmt.Errorf("%w: eligible model set is missing", ErrAutoRouteUnavailable)
++	}
++	parts := strings.Split(raw, ",")
++	if len(parts) > maxNewAPIAutoAllowedModels {
++		return nil, fmt.Errorf("%w: eligible model set is too large", ErrAutoRouteUnavailable)
++	}
++	allowed := make(map[string]struct{}, len(parts))
++	for _, part := range parts {
++		model := strings.TrimSpace(part)
++		if model == "" || len(model) > 64 || strings.IndexFunc(model, func(r rune) bool {
++			return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
++				(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.')
++		}) >= 0 {
++			return nil, fmt.Errorf("%w: eligible model set is invalid", ErrAutoRouteUnavailable)
++		}
++		allowed[model] = struct{}{}
++	}
++
++	filtered := make([]config.ModelRef, 0, len(modelRefs))
++	for _, modelRef := range modelRefs {
++		if _, ok := allowed[modelRef.Model]; ok {
++			filtered = append(filtered, modelRef)
++		}
++	}
++	if len(filtered) == 0 {
++		return nil, fmt.Errorf("%w: no eligible models belong to the selected decision", ErrAutoRouteUnavailable)
++	}
++	return filtered, nil
++}
+diff --git a/src/semantic-router/pkg/extproc/auto_allowed_models_test.go b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+new file mode 100644
+index 00000000..1c45c091
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_allowed_models_test.go
+@@ -0,0 +1,69 @@
++package extproc
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++)
++
++func TestFilterAutoAllowedModelRefs(t *testing.T) {
++	t.Parallel()
++
++	modelRefs := []config.ModelRef{{Model: "opus48"}, {Model: "sonnet5"}, {Model: "deepseekv4-flash"}}
++	tests := []struct {
++		name    string
++		headers map[string]string
++		want    []string
++		wantErr string
++	}{
++		{name: "ordinary request keeps recipe candidates", headers: map[string]string{}, want: []string{"opus48", "sonnet5", "deepseekv4-flash"}},
++		{
++			name: "Auto request keeps only eligible candidates in recipe order",
++			headers: map[string]string{
++				newAPIAutoControlsHeader:      newAPIAutoControlsVersion,
++				newAPIAutoAllowedModelsHeader: "deepseekv4-flash,opus48",
++			},
++			want: []string{"opus48", "deepseekv4-flash"},
++		},
++		{
++			name:    "missing eligible set fails closed",
++			headers: map[string]string{newAPIAutoControlsHeader: newAPIAutoControlsVersion},
++			wantErr: "eligible model set is missing",
++		},
++		{
++			name: "configuration drift fails closed",
++			headers: map[string]string{
++				newAPIAutoControlsHeader:      newAPIAutoControlsVersion,
++				newAPIAutoAllowedModelsHeader: "unknown-model",
++			},
++			wantErr: "no eligible models belong",
++		},
++		{
++			name: "malformed eligible set fails closed",
++			headers: map[string]string{
++				newAPIAutoControlsHeader:      newAPIAutoControlsVersion,
++				newAPIAutoAllowedModelsHeader: "opus48,invalid model",
++			},
++			wantErr: "eligible model set is invalid",
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			filtered, err := filterAutoAllowedModelRefs(&RequestContext{Headers: test.headers}, modelRefs)
++			if test.wantErr != "" {
++				require.ErrorContains(t, err, test.wantErr)
++				return
++			}
++			require.NoError(t, err)
++			models := make([]string, 0, len(filtered))
++			for _, modelRef := range filtered {
++				models = append(models, modelRef.Model)
++			}
++			assert.Equal(t, test.want, models)
++		})
++	}
++}
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+index b70e0dd1..9c2bfae1 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+@@ -284,7 +284,11 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 	ctx *RequestContext,
+ ) (string, entropy.ReasoningDecision, error) {
+ 	method := r.getSelectionMethod(result.Decision.Algorithm)
+-	if len(result.Decision.ModelRefs) == 0 {
++	modelRefs, err := filterAutoAllowedModelRefs(ctx, result.Decision.ModelRefs)
++	if err != nil {
++		return "", entropy.ReasoningDecision{}, err
++	}
++	if len(modelRefs) == 0 {
+ 		if method == selection.MethodRouterDC {
+ 			return "", entropy.ReasoningDecision{}, fmt.Errorf(
+ 				"%w: decision %q has no candidate models",
+@@ -303,7 +307,7 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 		return selectedModel, entropy.ReasoningDecision{}, nil
+ 	}
+ 	if result.Decision.GetFastResponseConfig() != nil {
+-		selectedModel := firstDecisionModelName(result.Decision.ModelRefs)
++		selectedModel := firstDecisionModelName(modelRefs)
+ 		if selectedModel == "" {
+ 			if method == selection.MethodRouterDC {
+ 				return "", entropy.ReasoningDecision{}, fmt.Errorf(
+@@ -322,7 +326,7 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 	}
+ 
+ 	selCtx := r.buildSelectionContext(
+-		result.Decision.ModelRefs,
++		modelRefs,
+ 		decisionName,
+ 		userContent,
+ 		result.Decision.Algorithm,

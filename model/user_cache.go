@@ -1,8 +1,10 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -12,6 +14,8 @@ import (
 )
 
 const userCacheSchemaVersion = 2
+
+var ErrUserQuotaCachePending = errors.New("user quota update is pending")
 
 type UserBase struct {
 	Id          int    `json:"id"`
@@ -51,12 +55,38 @@ func getUserCacheKey(userId int) string {
 	return fmt.Sprintf("user:%d", userId)
 }
 
+func getUserQuotaCacheFenceKey(userId int) string {
+	return fmt.Sprintf("user:quota:fence:%d", userId)
+}
+
 func userCacheTTLSeconds() int {
 	ttl := common.RedisKeyCacheSeconds()
 	if ttl <= 0 {
 		return 60
 	}
 	return ttl
+}
+
+// userQuotaCacheFenceSeconds must outlive a direct quota mutation's database
+// write plus any in-flight reader's DB-read-to-cache-init gap. The fence is
+// deliberately allowed to expire after commit: readers serve the database
+// without caching while it exists, so an older snapshot cannot repopulate the
+// hash after the mutation has invalidated it.
+const userQuotaCacheFenceSeconds = 10
+
+// invalidateUserQuotaCacheForMutation must run before a direct database quota
+// mutation that does not apply the same delta to Redis. Existing atomic quota
+// paths synchronize the live hash and do not need this fence.
+func invalidateUserQuotaCacheForMutation(userId int) error {
+	if !common.RedisEnabled || userId <= 0 {
+		return nil
+	}
+	ctx := context.Background()
+	if err := common.RDB.Set(ctx, getUserQuotaCacheFenceKey(userId), 1,
+		time.Duration(userQuotaCacheFenceSeconds)*time.Second).Err(); err != nil {
+		return err
+	}
+	return common.RDB.Del(ctx, getUserCacheKey(userId)).Err()
 }
 
 // invalidateUserCache clears user cache
@@ -123,6 +153,13 @@ func cacheGetUserBase(userId int) (*UserBase, error) {
 	err := common.RedisHGetObj(getUserCacheKey(userId), &userCache)
 	if err != nil {
 		return nil, err
+	}
+	fenced, err := common.RDB.Exists(context.Background(), getUserQuotaCacheFenceKey(userId)).Result()
+	if err != nil {
+		return nil, err
+	}
+	if fenced > 0 {
+		return nil, ErrUserQuotaCachePending
 	}
 	if userCache.Id != userId || userCache.CacheSchema != userCacheSchemaVersion || userCache.AuthVersion <= 0 {
 		return nil, fmt.Errorf("user cache schema is stale")

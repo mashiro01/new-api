@@ -1,0 +1,196 @@
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import readiness_gate
+
+
+class ReadinessGateTest(unittest.TestCase):
+    def write_json(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value) + "\n", encoding="utf-8")
+        return path
+
+    def sha(self, path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def artifact(self, path):
+        return {"path": str(path), "sha256": self.sha(path)}
+
+    def fixture(self, root):
+        suite = self.write_json(root / "suite.json", {
+            "arms": [
+                {"id": "fixed", "mode": "fixed", "candidate": "candidate-a"},
+                {"id": "semantic-auto", "mode": "semantic-auto", "model": "newapi-auto"},
+            ]
+        })
+        record = {
+            "sample_score": {
+                "sample_id": "1",
+                "score": {"main_score_name": "acc", "value": {"acc": 1}},
+            },
+            "messages": [{"role": "user", "content": "solve"}],
+        }
+        fixed_review = self.write_json(root / "fixed" / "reviews" / "bench_review.jsonl", record)
+        auto_review = self.write_json(root / "auto" / "reviews" / "bench_review.jsonl", record)
+        manifest = self.write_json(root / "manifest.json", {
+            "profile": "smoke",
+            "suite_sha256": self.sha(suite),
+            "runs": [
+                {"arm_id": "fixed", "benchmark_id": "bench", "kind": "quality", "status": "completed", "metric": "acc", "output_dir": str(root / "fixed")},
+                {"arm_id": "semantic-auto", "benchmark_id": "bench", "kind": "quality", "status": "completed", "metric": "acc", "output_dir": str(root / "auto")},
+            ],
+        })
+        routes = root / "routes.jsonl"
+        routes.write_text(json.dumps({
+            "id": "bench/review/1", "selected_model": "candidate-a",
+            "status": "routing_decision", "routing_latency_ms": 1,
+        }) + "\n", encoding="utf-8")
+        profiles = self.write_json(root / "profiles.json", {
+            "schema_version": 1,
+            "candidates": [{
+                "candidate": "candidate-a", "profile_id": 1, "profile_revision": 1,
+                "status": "eligible", "identity_hash": "a" * 64, "revision_hash": "b" * 64,
+                "checked_at": 900, "expires_at": 1100,
+            }],
+        })
+        capacity = self.write_json(root / "capacity.json", {
+            "schema_version": 1,
+            "candidates": [{
+                "candidate": "candidate-a",
+                "capacity_identity_hash": "c" * 64,
+                "capacity_revision_hash": "d" * 64,
+                "claimed_context_tokens": 200000,
+                "verified_context_tokens": 200000,
+                "verification_level": "claimed_window",
+                "checked_at": 900,
+                "expires_at": 1100,
+            }],
+        })
+        production = root / "production.yaml"
+        production.write_text("router_dc:\n  operational_tie_break_margin: 0\n", encoding="utf-8")
+        gate = {
+            "schema_version": 1,
+            "evaluation_time": 1000,
+            "data_classification": {
+                "role": "immutable_verifier_holdout", "holdout_id": "holdout-v2",
+                "frozen_at": "2026-08-16T00:00:00Z", "immutable": True,
+                "used_for_calibration": False,
+            },
+            "advertised_contract": {
+                "public_model": "newapi-auto", "context_window_tokens": 200000,
+            },
+            "artifacts": {
+                "suite": self.artifact(suite), "manifest": self.artifact(manifest),
+                "routes": self.artifact(routes),
+                "reviews": [self.artifact(fixed_review), self.artifact(auto_review)],
+                "profile_evidence": self.artifact(profiles),
+                "capacity_evidence": self.artifact(capacity),
+                "production_config": self.artifact(production),
+            },
+            "calibration_artifact_sha256": [],
+        }
+        gate_path = self.write_json(root / "readiness.json", gate)
+        return gate_path, gate
+
+    def test_accepts_complete_immutable_holdout_without_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gate_path, _ = self.fixture(Path(directory))
+
+            result = readiness_gate.evaluate(gate_path)
+
+            self.assertTrue(result["ready"])
+            self.assertEqual(0.0, result["checks"]["production_operational_margin"])
+            self.assertFalse(result["checks"]["generation_invoked"])
+            self.assertEqual(1, result["checks"]["profile_evidence_candidates"])
+            self.assertEqual(1, result["checks"]["capacity_evidence_candidates"])
+            self.assertIn("--allow-generation", result["live_command"])
+            self.assertIn("--public-model newapi-auto", result["live_command"])
+            self.assertIn("--suite", result["live_command"])
+
+    def test_rejects_calibration_artifact_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            gate["calibration_artifact_sha256"] = [gate["artifacts"]["routes"]["sha256"]]
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "reuses calibration artifacts"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_stale_profile_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            profile_path = Path(gate["artifacts"]["profile_evidence"]["path"])
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile["candidates"][0]["expires_at"] = 1000
+            self.write_json(profile_path, profile)
+            gate["artifacts"]["profile_evidence"] = self.artifact(profile_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "stale or future-dated"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_nonzero_production_margin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            config_path = Path(gate["artifacts"]["production_config"]["path"])
+            config_path.write_text("operational_tie_break_margin: 0.001\n", encoding="utf-8")
+            gate["artifacts"]["production_config"] = self.artifact(config_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "must remain 0"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_lower_bound_capacity_for_advertised_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            capacity_path = Path(gate["artifacts"]["capacity_evidence"]["path"])
+            capacity = json.loads(capacity_path.read_text(encoding="utf-8"))
+            capacity["candidates"][0]["verification_level"] = "lower_bound"
+            capacity["candidates"][0]["verified_context_tokens"] = 100000
+            self.write_json(capacity_path, capacity)
+            gate["artifacts"]["capacity_evidence"] = self.artifact(capacity_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "lacks claimed_window verification"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_stale_capacity_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            capacity_path = Path(gate["artifacts"]["capacity_evidence"]["path"])
+            capacity = json.loads(capacity_path.read_text(encoding="utf-8"))
+            capacity["candidates"][0]["expires_at"] = 1000
+            self.write_json(capacity_path, capacity)
+            gate["artifacts"]["capacity_evidence"] = self.artifact(capacity_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "capacity evidence is stale"):
+                readiness_gate.evaluate(gate_path)
+
+    def test_rejects_partial_verification_labeled_claimed_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate_path, gate = self.fixture(root)
+            capacity_path = Path(gate["artifacts"]["capacity_evidence"]["path"])
+            capacity = json.loads(capacity_path.read_text(encoding="utf-8"))
+            capacity["candidates"][0]["claimed_context_tokens"] = 250000
+            self.write_json(capacity_path, capacity)
+            gate["artifacts"]["capacity_evidence"] = self.artifact(capacity_path)
+            self.write_json(gate_path, gate)
+
+            with self.assertRaisesRegex(ValueError, "verify the complete claimed window"):
+                readiness_gate.evaluate(gate_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

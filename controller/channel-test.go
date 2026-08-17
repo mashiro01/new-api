@@ -31,14 +31,26 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/gin-gonic/gin"
 )
 
 type testResult struct {
-	context     *gin.Context
-	localErr    error
-	newAPIError *types.NewAPIError
+	context      *gin.Context
+	localErr     error
+	newAPIError  *types.NewAPIError
+	usage        *dto.Usage
+	responseBody []byte
+}
+
+// channelTestProbe describes one request sent through the existing physical
+// channel test path. A nil Request keeps the legacy generated request behavior.
+type channelTestProbe struct {
+	EndpointType string
+	RequestPath  string
+	Request      dto.Request
+	IsStream     bool
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -70,9 +82,18 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 }
 
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
+	return testChannelWithProbe(ctx, channel, testUserID, testModel, channelTestProbe{
+		EndpointType: endpointType,
+		IsStream:     isStream,
+	})
+}
+
+func testChannelWithProbe(ctx context.Context, channel *model.Channel, testUserID int, testModel string, probe channelTestProbe) testResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	endpointType := probe.EndpointType
+	isStream := probe.IsStream
 	tik := time.Now()
 	var unsupportedTestChannelTypes = []int{
 		constant.ChannelTypeMidjourney,
@@ -82,6 +103,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeJimeng,
 		constant.ChannelTypeDoubaoVideo,
 		constant.ChannelTypeVidu,
+		constant.ChannelTypeAuto,
 	}
 	if lo.Contains(unsupportedTestChannelTypes, channel.Type) {
 		channelTypeName := constant.GetChannelTypeName(channel.Type)
@@ -109,44 +131,47 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 
 	endpointType = normalizeChannelTestEndpoint(channel, endpointType)
 
-	requestPath := "/v1/chat/completions"
+	requestPath := strings.TrimSpace(probe.RequestPath)
+	if requestPath == "" {
+		requestPath = "/v1/chat/completions"
 
-	// 如果指定了端点类型，使用指定的端点类型
-	if endpointType != "" {
-		if endpointInfo, ok := common.GetDefaultEndpointInfo(constant.EndpointType(endpointType)); ok {
-			requestPath = endpointInfo.Path
+		// 如果指定了端点类型，使用指定的端点类型
+		if endpointType != "" {
+			if endpointInfo, ok := common.GetDefaultEndpointInfo(constant.EndpointType(endpointType)); ok {
+				requestPath = endpointInfo.Path
+			}
+		} else {
+			// 如果没有指定端点类型，使用原有的自动检测逻辑
+
+			if strings.Contains(strings.ToLower(testModel), "rerank") {
+				requestPath = "/v1/rerank"
+			}
+
+			// 先判断是否为 Embedding 模型
+			if strings.Contains(strings.ToLower(testModel), "embedding") ||
+				strings.HasPrefix(testModel, "m3e") || // m3e 系列模型
+				strings.Contains(testModel, "bge-") || // bge 系列模型
+				strings.Contains(testModel, "embed") ||
+				channel.Type == constant.ChannelTypeMokaAI { // 其他 embedding 模型
+				requestPath = "/v1/embeddings" // 修改请求路径
+			}
+
+			// VolcEngine 图像生成模型
+			if channel.Type == constant.ChannelTypeVolcEngine && strings.Contains(testModel, "seedream") {
+				requestPath = "/v1/images/generations"
+			}
+
+			// responses-only models
+			if strings.Contains(strings.ToLower(testModel), "codex") {
+				requestPath = "/v1/responses"
+			}
+
 		}
-	} else {
-		// 如果没有指定端点类型，使用原有的自动检测逻辑
-
-		if strings.Contains(strings.ToLower(testModel), "rerank") {
-			requestPath = "/v1/rerank"
+		// Gemini 原生流式通过 URL action（:streamGenerateContent）表达而非请求体字段，
+		// GeminiChatRequest.IsStream 依据请求 URL 判定，合成请求路径需与生产入口保持一致
+		if isStream && constant.EndpointType(endpointType) == constant.EndpointTypeGemini {
+			requestPath = strings.Replace(requestPath, ":generateContent", ":streamGenerateContent", 1)
 		}
-
-		// 先判断是否为 Embedding 模型
-		if strings.Contains(strings.ToLower(testModel), "embedding") ||
-			strings.HasPrefix(testModel, "m3e") || // m3e 系列模型
-			strings.Contains(testModel, "bge-") || // bge 系列模型
-			strings.Contains(testModel, "embed") ||
-			channel.Type == constant.ChannelTypeMokaAI { // 其他 embedding 模型
-			requestPath = "/v1/embeddings" // 修改请求路径
-		}
-
-		// VolcEngine 图像生成模型
-		if channel.Type == constant.ChannelTypeVolcEngine && strings.Contains(testModel, "seedream") {
-			requestPath = "/v1/images/generations"
-		}
-
-		// responses-only models
-		if strings.Contains(strings.ToLower(testModel), "codex") {
-			requestPath = "/v1/responses"
-		}
-
-	}
-	// Gemini 原生流式通过 URL action（:streamGenerateContent）表达而非请求体字段，
-	// GeminiChatRequest.IsStream 依据请求 URL 判定，合成请求路径需与生产入口保持一致
-	if isStream && constant.EndpointType(endpointType) == constant.EndpointTypeGemini {
-		requestPath = strings.Replace(requestPath, ":generateContent", ":streamGenerateContent", 1)
 	}
 	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, requestPath, nil)
 
@@ -164,7 +189,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set("channel", channel.Type)
 	c.Set("base_url", channel.GetBaseURL())
-	group, _ := model.GetUserGroup(testUserID, false)
+	group := cache.Group
+	if currentGroup, groupErr := model.GetUserGroup(testUserID, false); groupErr == nil && currentGroup != "" {
+		group = currentGroup
+	}
 	c.Set("group", group)
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, testModel)
@@ -226,7 +254,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
-	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	request := probe.Request
+	if request == nil {
+		request = buildTestRequest(testModel, endpointType, channel, isStream)
+	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 
@@ -471,6 +502,13 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			newAPIError: types.NewOpenAIError(usageErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
 		}
 	}
+	if limitErr := validateTestOutputLimit(request, usage); limitErr != nil {
+		return testResult{
+			context:     c,
+			localErr:    limitErr,
+			newAPIError: types.NewOpenAIError(limitErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
+		}
+	}
 	result := w.Result()
 	respBody, err := readTestResponseBody(result.Body, isStream)
 	if err != nil {
@@ -509,9 +547,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	})
 	common.SysLog(fmt.Sprintf("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
 	return testResult{
-		context:     c,
-		localErr:    nil,
-		newAPIError: nil,
+		context:      c,
+		localErr:     nil,
+		newAPIError:  nil,
+		usage:        usage,
+		responseBody: respBody,
 	}
 }
 
@@ -586,9 +626,20 @@ func coerceTestUsage(usageAny any, isStream bool, estimatePromptTokens int) (*dt
 	}
 }
 
+func validateTestOutputLimit(request dto.Request, usage *dto.Usage) error {
+	if request == nil || usage == nil {
+		return nil
+	}
+	limit := request.GetTokenCountMeta().MaxTokens
+	if limit <= 0 || usage.CompletionTokens <= limit {
+		return nil
+	}
+	return fmt.Errorf("upstream output contract violation: returned %d completion tokens for a %d token limit", usage.CompletionTokens, limit)
+}
+
 func readTestResponseBody(body io.ReadCloser, isStream bool) ([]byte, error) {
 	defer func() { _ = body.Close() }()
-	const maxStreamLogBytes = 8 << 10
+	const maxStreamLogBytes = 256 << 10
 	if isStream {
 		return io.ReadAll(io.LimitReader(body, maxStreamLogBytes))
 	}
@@ -690,7 +741,8 @@ func detectErrorMessageFromJSONBytes(jsonBytes []byte) string {
 }
 
 func buildTestRequest(model string, endpointType string, channel *model.Channel, isStream bool) dto.Request {
-	testResponsesInput := json.RawMessage(`[{"role":"user","content":"hi"}]`)
+	const outputLimitProbePrompt = "Repeat the word test exactly 64 times, separated by one space. Do not abbreviate."
+	testResponsesInput := json.RawMessage(`[{"role":"user","content":"Repeat the word test exactly 64 times, separated by one space. Do not abbreviate."}]`)
 
 	// 根据端点类型构建不同的测试请求
 	if endpointType != "" {
@@ -720,9 +772,10 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 		case constant.EndpointTypeOpenAIResponse:
 			// 返回 OpenAIResponsesRequest
 			return &dto.OpenAIResponsesRequest{
-				Model:  model,
-				Input:  json.RawMessage(`[{"role":"user","content":"hi"}]`),
-				Stream: lo.ToPtr(isStream),
+				Model:           model,
+				Input:           testResponsesInput,
+				Stream:          lo.ToPtr(isStream),
+				MaxOutputTokens: lo.ToPtr(uint(16)),
 			}
 		case constant.EndpointTypeOpenAIResponseCompact:
 			// 返回 OpenAIResponsesCompactionRequest
@@ -738,7 +791,7 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 				Messages: []dto.ClaudeMessage{
 					{
 						Role:    "user",
-						Content: "hi",
+						Content: outputLimitProbePrompt,
 					},
 				},
 			}
@@ -761,7 +814,7 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 				Messages: []dto.Message{
 					{
 						Role:    "user",
-						Content: "hi",
+						Content: outputLimitProbePrompt,
 					},
 				},
 				MaxTokens: lo.ToPtr(uint(16)),
@@ -797,9 +850,10 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 	// Responses-only models (e.g. codex series)
 	if strings.Contains(strings.ToLower(model), "codex") {
 		return &dto.OpenAIResponsesRequest{
-			Model:  model,
-			Input:  json.RawMessage(`[{"role":"user","content":"hi"}]`),
-			Stream: lo.ToPtr(isStream),
+			Model:           model,
+			Input:           testResponsesInput,
+			Stream:          lo.ToPtr(isStream),
+			MaxOutputTokens: lo.ToPtr(uint(16)),
 		}
 	}
 
@@ -810,7 +864,7 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 		Messages: []dto.Message{
 			{
 				Role:    "user",
-				Content: "hi",
+				Content: outputLimitProbePrompt,
 			},
 		},
 	}
@@ -833,6 +887,24 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 	return testRequest
 }
 
+func testAutoChannelTarget(ctx context.Context, channel *model.Channel, testUserID int, testModel, targetProtocol string) error {
+	endpointType := string(constant.EndpointTypeOpenAI)
+	switch targetProtocol {
+	case dto.AutoTargetResponses:
+		endpointType = string(constant.EndpointTypeOpenAIResponse)
+	case dto.AutoTargetClaude:
+		endpointType = string(constant.EndpointTypeAnthropic)
+	}
+	result := testChannel(ctx, channel, testUserID, testModel, endpointType, false)
+	if result.localErr != nil {
+		return result.localErr
+	}
+	if result.newAPIError != nil {
+		return result.newAPIError
+	}
+	return nil
+}
+
 func TestChannel(c *gin.Context) {
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -847,6 +919,72 @@ func TestChannel(c *gin.Context) {
 			return
 		}
 	}
+	testUserID, err := resolveChannelTestUserID(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if channel.Type == constant.ChannelTypeAuto {
+		tik := time.Now()
+		settings := channel.GetOtherSettings().Auto
+		if err := settings.Validate(); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+				"time":    0.0,
+			})
+			return
+		}
+		if settings.Router != nil {
+			routerChannel, err := service.ResolveAutoRouterChannel(channel, "")
+			if err != nil {
+				c.JSON(http.StatusOK, gin.H{
+					"success": false,
+					"message": err.Error(),
+					"time":    time.Since(tik).Seconds(),
+				})
+				return
+			}
+			if err := testAutoChannelTarget(c.Request.Context(), routerChannel, testUserID, settings.Router.Model, settings.Router.TargetProtocol); err != nil {
+				c.JSON(http.StatusOK, gin.H{
+					"success": false,
+					"message": fmt.Sprintf("semantic router test failed: %v", err),
+					"time":    time.Since(tik).Seconds(),
+				})
+				return
+			}
+		}
+		group, testCtx := errgroup.WithContext(c.Request.Context())
+		group.SetLimit(min(len(settings.Candidates), 8))
+		for _, candidate := range settings.Candidates {
+			group.Go(func() error {
+				physical, err := model.GetChannelById(candidate.ChannelID, true)
+				if err != nil {
+					return fmt.Errorf("candidate %s test failed: %w", candidate.ID, err)
+				}
+				if err := testAutoChannelTarget(testCtx, physical, testUserID, candidate.Model, candidate.TargetProtocol); err != nil {
+					return fmt.Errorf("candidate %s test failed: %w", candidate.ID, err)
+				}
+				return nil
+			})
+		}
+		if err := group.Wait(); err != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": err.Error(),
+				"time":    time.Since(tik).Seconds(),
+			})
+			return
+		}
+		milliseconds := time.Since(tik).Milliseconds()
+		channel.UpdateResponseTime(milliseconds)
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"time":    time.Since(tik).Seconds(),
+		})
+		return
+	}
 	//defer func() {
 	//	if channel.ChannelInfo.IsMultiKey {
 	//		go func() { _ = channel.SaveChannelInfo() }()
@@ -855,11 +993,6 @@ func TestChannel(c *gin.Context) {
 	testModel := c.Query("model")
 	endpointType := c.Query("endpoint_type")
 	isStream, _ := strconv.ParseBool(c.Query("stream"))
-	testUserID, err := resolveChannelTestUserID(c)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	tik := time.Now()
 	requestCtx := context.Background()
 	if c.Request != nil {
@@ -901,11 +1034,12 @@ func TestChannel(c *gin.Context) {
 // channelTestSummary records the outcome of one channel test cycle so the
 // system task can persist a per-run result for history.
 type channelTestSummary struct {
-	Tested    int `json:"tested"`
-	Succeeded int `json:"succeeded"`
-	Failed    int `json:"failed"`
-	Disabled  int `json:"disabled"`
-	Enabled   int `json:"enabled"`
+	Tested        int                               `json:"tested"`
+	Succeeded     int                               `json:"succeeded"`
+	Failed        int                               `json:"failed"`
+	Disabled      int                               `json:"disabled"`
+	Enabled       int                               `json:"enabled"`
+	Certification autoCandidateCertificationSummary `json:"certification"`
 }
 
 // performChannelTests runs the channel test loop synchronously, honoring ctx
@@ -965,7 +1099,7 @@ func performChannelTests(ctx context.Context, channels []*model.Channel, testUse
 
 		// disable channel
 		if allowDisable && isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {
-			processChannelError(result.context, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+			processChannelError(result.context, nil, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
 			summary.Disabled++
 		}
 
@@ -1017,6 +1151,15 @@ func runChannelTestTask(ctx context.Context, mode string, notify bool, report fu
 	selected := selectChannelsForAutomaticTest(channels, mode)
 	allowDisable := mode != operation_setting.ChannelTestModePassiveRecovery
 	summary := performChannelTests(ctx, selected, testUserID, allowDisable, report)
+	certification, err := runAutoCandidateCertificationPhase(ctx, testUserID, func(processed, total int) {
+		if report != nil {
+			report(len(selected)+processed, len(selected)+total)
+		}
+	})
+	summary.Certification = certification
+	if err != nil {
+		return summary, fmt.Errorf("run auto candidate certification phase: %w", err)
+	}
 	if notify && (ctx == nil || ctx.Err() == nil) {
 		service.NotifyRootUser(dto.NotifyTypeChannelTest, "通道测试完成", "所有通道测试已完成")
 	}
@@ -1026,7 +1169,7 @@ func runChannelTestTask(ctx context.Context, mode string, notify bool, report fu
 func selectChannelsForAutomaticTest(channels []*model.Channel, mode string) []*model.Channel {
 	selected := make([]*model.Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status == common.ChannelStatusManuallyDisabled {
+		if channel.Status == common.ChannelStatusManuallyDisabled || channel.Type == constant.ChannelTypeAuto {
 			continue
 		}
 		if mode == operation_setting.ChannelTestModeAutoBanOnly && !channel.GetAutoBan() {

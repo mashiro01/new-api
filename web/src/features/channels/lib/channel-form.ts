@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { z } from 'zod'
 
 import {
+  CHANNEL_TYPE_AUTO,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_STATUS,
   ERROR_MESSAGES,
@@ -114,6 +115,24 @@ function isOptionalJsonObject(value: string | undefined): boolean {
   try {
     const parsed = parseOptionalJson(value)
     return parsed === undefined || isJsonObjectValue(parsed)
+  } catch {
+    return false
+  }
+}
+
+function isCompleteAutoSelection(value: string | undefined): boolean {
+  try {
+    const parsed = parseOptionalJson(value)
+    if (!isJsonObjectValue(parsed) || !isJsonObjectValue(parsed.router)) {
+      return false
+    }
+    return (
+      Number(parsed.router.channel_id) > 0 &&
+      typeof parsed.router.model === 'string' &&
+      parsed.router.model.trim().length > 0 &&
+      Array.isArray(parsed.candidates) &&
+      parsed.candidates.length > 0
+    )
   } catch {
     return false
   }
@@ -243,6 +262,10 @@ export const channelFormSchema = z
       .optional()
       .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
     advanced_custom: z.string().optional(),
+    auto_config: z
+      .string()
+      .optional()
+      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
     other: z.string().optional(),
     // Multi-key options (not sent to backend directly)
     multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
@@ -321,6 +344,17 @@ export const channelFormSchema = z
           'OpenAI Models route is required to enable upstream model checks'
         )
       }
+    }
+
+    if (
+      data.type === CHANNEL_TYPE_AUTO &&
+      !isCompleteAutoSelection(data.auto_config)
+    ) {
+      addRequiredIssue(
+        ctx,
+        'auto_config',
+        'Select a Semantic Router channel and at least one model'
+      )
     }
 
     if ([3, 18, 21, 39, 41, 49].includes(data.type) && !data.other?.trim()) {
@@ -451,6 +485,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
+  auto_config: '',
 }
 
 // ============================================================================
@@ -487,8 +522,7 @@ export function transformChannelToFormDefaults(
         thinking_to_content: parsed.thinking_to_content || false,
         proxy: parsed.proxy || '',
         http_protocol: protocol,
-        http2_connection_shards:
-          protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
+        http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
@@ -516,6 +550,7 @@ export function transformChannelToFormDefaults(
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
+  let autoConfig = ''
 
   if (channel.settings) {
     try {
@@ -543,6 +578,9 @@ export function transformChannelToFormDefaults(
         : ''
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
+      }
+      if (parsed.auto) {
+        autoConfig = JSON.stringify(parsed.auto, null, 2)
       }
     } catch (error) {
       // eslint-disable-next-line no-console
@@ -595,6 +633,7 @@ export function transformChannelToFormDefaults(
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
+    auto_config: autoConfig,
   }
 }
 
@@ -754,6 +793,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     }
   } else if ('advanced_custom' in settingsObj) {
     delete settingsObj.advanced_custom
+  }
+
+  if (formData.type === CHANNEL_TYPE_AUTO && formData.auto_config) {
+    settingsObj.auto = JSON.parse(formData.auto_config)
+  } else if ('auto' in settingsObj) {
+    delete settingsObj.auto
   }
 
   return JSON.stringify(settingsObj)

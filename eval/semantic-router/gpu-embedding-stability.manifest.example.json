@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "kind": "semantic_router_embedding_stability",
+  "experiment_id": "replace-with-non-secret-run-id",
+  "cache_semantics": "cold requires an explicit L1 and L2 clear before the phase. process-cold-l2-warm requires a router process restart while preserving L2. warm is an immediate exact replay. Changing backend, profile, runtime, device, model_id, model_revision, or dtype creates a different measurement population.",
+  "environment_file": "eval/semantic-router/metal-environment.example.json",
+  "runs": [
+    {"id": "cold", "phase": "cold", "dataset": "eval/semantic-router/coding-agent-holdout.jsonl", "concurrency": 1},
+    {"id": "process-cold-l2-warm", "phase": "process-cold-l2-warm", "dataset": "eval/semantic-router/coding-agent-holdout.jsonl", "concurrency": 1},
+    {"id": "warm", "phase": "warm", "dataset": "eval/semantic-router/coding-agent-holdout.jsonl", "concurrency": 1},
+    {"id": "partial-hit", "phase": "partial-hit", "dataset": "eval/semantic-router/agent-turn-ladder.jsonl", "concurrency": 1},
+    {"id": "concurrency-burst", "phase": "concurrency-burst", "dataset": "eval/semantic-router/same-cold-burst.jsonl", "concurrency": 32},
+    {"id": "timeout", "phase": "timeout", "dataset": "eval/semantic-router/agent-context-ladder.jsonl", "concurrency": 1, "timeout": "30s"},
+    {"id": "overload", "phase": "overload", "dataset": "eval/semantic-router/same-cold-burst.jsonl", "concurrency": 32, "timeout": "30s"}
+  ]
+}

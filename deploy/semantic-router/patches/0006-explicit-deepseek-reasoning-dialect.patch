@@ -1,0 +1,41 @@
+diff --git a/src/semantic-router/pkg/extproc/req_filter_reason.go b/src/semantic-router/pkg/extproc/req_filter_reason.go
+--- a/src/semantic-router/pkg/extproc/req_filter_reason.go
++++ b/src/semantic-router/pkg/extproc/req_filter_reason.go
+@@ -244,7 +244,7 @@ func usesDeepSeekOfficialReasoning(
+ 	familyConfig *config.ReasoningFamilyConfig,
+ 	dialect openAIBackendDialect,
+ ) bool {
+-	return familyConfig != nil && dialect.usesDeepSeekOfficialReasoning()
++	return familyConfig != nil && (familyConfig.Type == "deepseek_official" || dialect.usesDeepSeekOfficialReasoning())
+ }
+ 
+ func applyDeepSeekOfficialReasoningMutation(mutation *reasoningRequestMutation, enabled bool, effort string) {
+diff --git a/src/semantic-router/pkg/extproc/req_filter_reason_deepseek_test.go b/src/semantic-router/pkg/extproc/req_filter_reason_deepseek_test.go
+--- a/src/semantic-router/pkg/extproc/req_filter_reason_deepseek_test.go
++++ b/src/semantic-router/pkg/extproc/req_filter_reason_deepseek_test.go
+@@ -107,6 +107,25 @@ func TestDeepSeekOfficialRemovesChatTemplateKwargs(t *testing.T) {
+ 	assert.False(t, ok)
+ }
+ 
++func TestDeepSeekOfficialReasoningThroughGateway(t *testing.T) {
++	router := newDeepSeekOfficialReasoningRouter()
++	router.Config.ReasoningFamilies["deepseek"] = config.ReasoningFamilyConfig{
++		Type: "deepseek_official", Parameter: "thinking",
++	}
++
++	modifiedRequest := setReasoningModeForProvider(
++		t,
++		router,
++		"deepseek-v4-pro",
++		nil,
++		false,
++		"low-effort-task",
++		localVLLMProviderProfile(),
++	)
++
++	assertDeepSeekOfficialReasoningRequest(t, modifiedRequest, "disabled", "")
++}
++
+ func newDeepSeekOfficialReasoningRouter() *OpenAIRouter {
+ 	return newReasoningRouter(
+ 		config.ReasoningConfig{

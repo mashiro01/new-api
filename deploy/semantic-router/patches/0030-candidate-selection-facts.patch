@@ -1,0 +1,458 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_facts.go b/src/semantic-router/pkg/extproc/auto_selection_facts.go
+new file mode 100644
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_selection_facts.go
+@@ -0,0 +1,206 @@
++package extproc
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"strings"
++
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/selection"
++)
++
++const (
++	autoSelectionFactsField          = "_auto_selection_facts"
++	autoRoutingViewsField            = "_auto_routing_views"
++	maxAutoSelectionFactsRevisionLen = 128
++	maxSupplierCostMicrousd          = int64(1_000_000_000_000)
++)
++
++func preserveAutoSelectionSidebands(source, translated []byte) ([]byte, error) {
++	var sourceEnvelope, translatedEnvelope map[string]json.RawMessage
++	if err := json.Unmarshal(source, &sourceEnvelope); err != nil {
++		return nil, err
++	}
++	if _, hasViews := sourceEnvelope[autoRoutingViewsField]; !hasViews {
++		if _, hasFacts := sourceEnvelope[autoSelectionFactsField]; !hasFacts {
++			return translated, nil
++		}
++	}
++	if err := json.Unmarshal(translated, &translatedEnvelope); err != nil {
++		return nil, err
++	}
++	for _, field := range []string{autoRoutingViewsField, autoSelectionFactsField} {
++		if raw, exists := sourceEnvelope[field]; exists {
++			translatedEnvelope[field] = raw
++		}
++	}
++	return json.Marshal(translatedEnvelope)
++}
++
++func parseAutoSelectionFacts(ctx *RequestContext, modelRefs []config.ModelRef) (*selection.CandidateSelectionFactsEnvelope, error) {
++	if ctx == nil || len(ctx.OriginalRequestBody) == 0 {
++		return nil, nil
++	}
++	var root map[string]json.RawMessage
++	if err := json.Unmarshal(ctx.OriginalRequestBody, &root); err != nil {
++		return nil, nil
++	}
++	raw, present := root[autoSelectionFactsField]
++	if !present {
++		return nil, nil
++	}
++	selectionOnly, err := autoSelectionOnly(ctx)
++	if err != nil || !selectionOnly {
++		return nil, fmt.Errorf("%w: selection facts lack valid internal controls", ErrAutoRouteUnavailable)
++	}
++	semanticRequest, recognized := semanticRoutingRequest(ctx.OriginalRequestBody)
++	if !recognized || semanticRequest == nil || strings.TrimSpace(semanticRequest.Schema) == "" {
++		return nil, fmt.Errorf("%w: selection facts require canonical routing views", ErrAutoRouteUnavailable)
++	}
++
++	var envelope map[string]json.RawMessage
++	if err := decodeJSONObject(raw, &envelope); err != nil || !hasExactFields(envelope, "version", "revision", "candidates") {
++		return nil, fmt.Errorf("%w: invalid selection facts envelope", ErrAutoRouteUnavailable)
++	}
++	var version, revision string
++	if err := json.Unmarshal(envelope["version"], &version); err != nil || version != newAPIAutoControlsVersion {
++		return nil, fmt.Errorf("%w: unsupported selection facts version", ErrAutoRouteUnavailable)
++	}
++	if err := json.Unmarshal(envelope["revision"], &revision); err != nil {
++		return nil, fmt.Errorf("%w: invalid selection facts revision", ErrAutoRouteUnavailable)
++	}
++	revision = strings.TrimSpace(revision)
++	if revision == "" || len(revision) > maxAutoSelectionFactsRevisionLen {
++		return nil, fmt.Errorf("%w: invalid selection facts revision", ErrAutoRouteUnavailable)
++	}
++	var candidates []json.RawMessage
++	if err := json.Unmarshal(envelope["candidates"], &candidates); err != nil || len(candidates) == 0 || len(candidates) > maxNewAPIAutoAllowedModels {
++		return nil, fmt.Errorf("%w: invalid selection facts candidates", ErrAutoRouteUnavailable)
++	}
++
++	want := make(map[string]struct{}, len(modelRefs))
++	for _, modelRef := range modelRefs {
++		want[modelRef.Model] = struct{}{}
++	}
++	parsed := make(map[string]selection.CandidateSelectionFacts, len(candidates))
++	for _, candidateRaw := range candidates {
++		candidate, candidateErr := parseCandidateSelectionFacts(candidateRaw)
++		if candidateErr != nil {
++			return nil, candidateErr
++		}
++		if _, exists := parsed[candidate.id]; exists {
++			return nil, fmt.Errorf("%w: duplicate selection facts candidate", ErrAutoRouteUnavailable)
++		}
++		if _, exists := want[candidate.id]; !exists {
++			return nil, fmt.Errorf("%w: selection facts contain an unknown candidate", ErrAutoRouteUnavailable)
++		}
++		parsed[candidate.id] = candidate.facts
++	}
++	if len(parsed) != len(want) {
++		return nil, fmt.Errorf("%w: selection facts do not match eligible candidates", ErrAutoRouteUnavailable)
++	}
++	return &selection.CandidateSelectionFactsEnvelope{Revision: revision, Candidates: parsed}, nil
++}
++
++type parsedCandidateSelectionFacts struct {
++	id    string
++	facts selection.CandidateSelectionFacts
++}
++
++func parseCandidateSelectionFacts(raw json.RawMessage) (parsedCandidateSelectionFacts, error) {
++	var fields map[string]json.RawMessage
++	if err := decodeJSONObject(raw, &fields); err != nil || !hasExactFields(fields,
++		"candidate_id", "profile_id", "profile_revision", "pricing_version", "supplier_estimated_cost_microusd") {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid candidate selection facts", ErrAutoRouteUnavailable)
++	}
++	var id string
++	if err := json.Unmarshal(fields["candidate_id"], &id); err != nil || !validAutoCandidateID(id) {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts candidate id", ErrAutoRouteUnavailable)
++	}
++	profileID, err := nullableInt64(fields["profile_id"], 1, int64(^uint64(0)>>1))
++	if err != nil {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts profile id", ErrAutoRouteUnavailable)
++	}
++	profileRevision64, err := nullableInt64(fields["profile_revision"], 1, int64(^uint(0)>>1))
++	if err != nil {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts profile revision", ErrAutoRouteUnavailable)
++	}
++	if (profileID == nil) != (profileRevision64 == nil) {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: incomplete selection facts profile identity", ErrAutoRouteUnavailable)
++	}
++	pricingVersion, err := nullableBoundedString(fields["pricing_version"], maxAutoSelectionFactsRevisionLen)
++	if err != nil {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts pricing version", ErrAutoRouteUnavailable)
++	}
++	cost, err := nullableInt64(fields["supplier_estimated_cost_microusd"], 0, maxSupplierCostMicrousd)
++	if err != nil || (cost != nil && pricingVersion == nil) {
++		return parsedCandidateSelectionFacts{}, fmt.Errorf("%w: invalid selection facts supplier cost", ErrAutoRouteUnavailable)
++	}
++	var profileRevision *int
++	if profileRevision64 != nil {
++		value := int(*profileRevision64)
++		profileRevision = &value
++	}
++	return parsedCandidateSelectionFacts{id: id, facts: selection.CandidateSelectionFacts{
++		ProfileID: profileID, ProfileRevision: profileRevision, PricingVersion: pricingVersion,
++		SupplierEstimatedCostMicrousd: cost,
++	}}, nil
++}
++
++func decodeJSONObject(raw json.RawMessage, target *map[string]json.RawMessage) error {
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	if err := decoder.Decode(target); err != nil || *target == nil {
++		return fmt.Errorf("invalid object")
++	}
++	if err := decoder.Decode(&struct{}{}); err != io.EOF {
++		return fmt.Errorf("trailing data")
++	}
++	return nil
++}
++
++func hasExactFields(fields map[string]json.RawMessage, names ...string) bool {
++	if len(fields) != len(names) {
++		return false
++	}
++	for _, name := range names {
++		if _, exists := fields[name]; !exists {
++			return false
++		}
++	}
++	return true
++}
++
++func validAutoCandidateID(id string) bool {
++	return id != "" && len(id) <= 64 && strings.IndexFunc(id, func(r rune) bool {
++		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
++			(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.')
++	}) < 0
++}
++
++func nullableInt64(raw json.RawMessage, minimum, maximum int64) (*int64, error) {
++	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
++		return nil, nil
++	}
++	var value int64
++	if err := json.Unmarshal(raw, &value); err != nil || value < minimum || value > maximum {
++		return nil, fmt.Errorf("invalid integer")
++	}
++	return &value, nil
++}
++
++func nullableBoundedString(raw json.RawMessage, maximumLength int) (*string, error) {
++	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
++		return nil, nil
++	}
++	var value string
++	if err := json.Unmarshal(raw, &value); err != nil {
++		return nil, err
++	}
++	value = strings.TrimSpace(value)
++	if value == "" || len(value) > maximumLength {
++		return nil, fmt.Errorf("invalid string")
++	}
++	return &value, nil
++}
+diff --git a/src/semantic-router/pkg/extproc/auto_selection_facts_test.go b/src/semantic-router/pkg/extproc/auto_selection_facts_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_selection_facts_test.go
+@@ -0,0 +1,128 @@
++package extproc
++
++import (
++	"encoding/json"
++	"errors"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
++)
++
++func TestParseAutoSelectionFacts(t *testing.T) {
++	t.Parallel()
++	body := []byte(`{
++		"model":"router",
++		"messages":[{"role":"user","content":"fix tests"}],
++		"_auto_routing_views":{"schema":"canonical-v1","revision":"state-v1","task":{},"capabilities":{}},
++		"_auto_selection_facts":{
++			"version":"v1",
++			"revision":"candidate-config-v1",
++			"candidates":[
++				{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null},
++				{"candidate_id":"quality","profile_id":9,"profile_revision":2,"pricing_version":"supplier-v3","supplier_estimated_cost_microusd":1840}
++			]
++		}
++	}`)
++	ctx := autoSelectionFactsContext(body)
++
++	facts, err := parseAutoSelectionFacts(ctx, []config.ModelRef{{Model: "fast"}, {Model: "quality"}})
++
++	require.NoError(t, err)
++	require.NotNil(t, facts)
++	assert.Equal(t, "candidate-config-v1", facts.Revision)
++	require.Len(t, facts.Candidates, 2)
++	assert.Nil(t, facts.Candidates["fast"].SupplierEstimatedCostMicrousd)
++	require.NotNil(t, facts.Candidates["quality"].SupplierEstimatedCostMicrousd)
++	assert.Equal(t, int64(1840), *facts.Candidates["quality"].SupplierEstimatedCostMicrousd)
++}
++
++func TestParseAutoSelectionFactsRejectsInvalidProtocol(t *testing.T) {
++	t.Parallel()
++	valid := `{"version":"v1","revision":"candidate-config-v1","candidates":[` +
++		`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null},` +
++		`{"candidate_id":"quality","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}`
++	tests := []struct {
++		name    string
++		body    string
++		headers map[string]string
++	}{
++		{name: "missing controls", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":` + valid + `}`, headers: map[string]string{}},
++		{name: "missing canonical view", body: `{"_auto_selection_facts":` + valid + `}`},
++		{name: "unknown envelope field", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[],"extra":true}}`},
++		{name: "duplicate candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null},` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}}`},
++		{name: "unknown candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++			`{"candidate_id":"other","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}}`},
++		{name: "missing candidate", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":null}]}}`},
++		{name: "missing nullable field", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null}]}}`},
++		{name: "fractional cost", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":"p","supplier_estimated_cost_microusd":1.5}]}}`},
++		{name: "cost without pricing version", body: `{"_auto_routing_views":{"schema":"canonical-v1"},"_auto_selection_facts":{"version":"v1","revision":"r","candidates":[` +
++			`{"candidate_id":"fast","profile_id":null,"profile_revision":null,"pricing_version":null,"supplier_estimated_cost_microusd":1}]}}`},
++	}
++	for _, test := range tests {
++		test := test
++		t.Run(test.name, func(t *testing.T) {
++			t.Parallel()
++			ctx := autoSelectionFactsContext([]byte(test.body))
++			if test.headers != nil {
++				ctx.Headers = test.headers
++			}
++			_, err := parseAutoSelectionFacts(ctx, []config.ModelRef{{Model: "fast"}, {Model: "quality"}})
++			require.Error(t, err)
++			assert.True(t, errors.Is(err, ErrAutoRouteUnavailable))
++		})
++	}
++}
++
++func TestSelectionFactsDoNotChangeSemanticRoutingInput(t *testing.T) {
++	t.Parallel()
++	canonical := `"_auto_routing_views":{"schema":"canonical-v1","task":{"initial":{"role":"user","parts":[{"kind":"text","text":"fix tests"}]}}}`
++	first := []byte(`{` + canonical + `,"_auto_selection_facts":{"version":"v1","revision":"one","candidates":[]}}`)
++	second := []byte(`{` + canonical + `,"_auto_selection_facts":{"version":"v1","revision":"two","candidates":[]}}`)
++
++	firstRequest, firstRecognized := semanticRoutingRequest(first)
++	secondRequest, secondRecognized := semanticRoutingRequest(second)
++
++	require.True(t, firstRecognized)
++	require.True(t, secondRecognized)
++	assert.Equal(t, firstRequest, secondRequest)
++	assert.Equal(t, semanticRoutingView(first), semanticRoutingView(second))
++}
++
++func TestPreserveAutoSelectionSidebandsAcrossResponsesTranslation(t *testing.T) {
++	t.Parallel()
++	source := []byte(`{"model":"router","input":"fix tests","_auto_routing_views":{"schema":"canonical-v1"},` +
++		`"_auto_selection_facts":{"version":"v1","revision":"candidate-config-v1","candidates":[]}}`)
++	translated := []byte(`{"model":"router","messages":[{"role":"user","content":"fix tests"}]}`)
++
++	result, err := preserveAutoSelectionSidebands(source, translated)
++
++	require.NoError(t, err)
++	var envelope map[string]any
++	require.NoError(t, json.Unmarshal(result, &envelope))
++	assert.Contains(t, envelope, autoRoutingViewsField)
++	assert.Contains(t, envelope, autoSelectionFactsField)
++	assert.Contains(t, envelope, "messages")
++	assert.NotContains(t, envelope, "input")
++}
++
++func TestParseAutoSelectionFactsAllowsAbsentEnvelope(t *testing.T) {
++	t.Parallel()
++	facts, err := parseAutoSelectionFacts(&RequestContext{OriginalRequestBody: []byte(`{"model":"router"}`)},
++		[]config.ModelRef{{Model: "fast"}})
++	require.NoError(t, err)
++	assert.Nil(t, facts)
++}
++
++func autoSelectionFactsContext(body []byte) *RequestContext {
++	return &RequestContext{Headers: map[string]string{
++		newAPIAutoControlsHeader:      newAPIAutoControlsVersion,
++		newAPIAutoSelectionOnlyHeader: newAPIAutoControlsVersion,
++	}, OriginalRequestBody: body}
++}
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+--- a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+@@ -45,6 +45,11 @@ func (r *OpenAIRouter) translateResponseAPIRequest(
+ 			"Invalid Response API request: 'input' field is required. Use 'input' instead of 'messages' for Response API.",
+ 		)
+ 	}
++	translatedBody, err = preserveAutoSelectionSidebands(requestBody, translatedBody)
++	if err != nil {
++		logging.Errorf("Response API selection sideband preservation error: %v", err)
++		return nil, r.createErrorResponse(503, "Auto response routing state is unavailable")
++	}
+ 
+ 	ctx.ResponseAPICtx = respCtx
+ 	populateSessionTransitionFields(ctx)
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification.go b/src/semantic-router/pkg/extproc/req_filter_classification.go
+--- a/src/semantic-router/pkg/extproc/req_filter_classification.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification.go
+@@ -251,5 +251,6 @@ func (r *OpenAIRouter) buildSelectionContext(
+ 	algorithm *config.AlgorithmConfig,
+ 	categoryName string,
+ 	candidateIterations []config.CandidateIterationConfig,
++	candidateFacts *selection.CandidateSelectionFactsEnvelope,
+ 	reqCtx *RequestContext,
+ ) *selection.SelectionContext {
+@@ -287,5 +288,6 @@ func (r *OpenAIRouter) buildSelectionContext(
+ 		RecipeName:                 recipeName,
+ 		CategoryName:               categoryName,
+ 		CandidateModels:            modelRefs,
++		CandidateFacts:             candidateFacts,
+ 		CandidateIterations:        candidateIterations,
+ 		CostWeight:                 costWeight,
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_runtime.go
+@@ -306,4 +306,8 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 		})
+ 		return selectedModel, entropy.ReasoningDecision{}, nil
+ 	}
++	candidateFacts, err := parseAutoSelectionFacts(ctx, modelRefs)
++	if err != nil {
++		return "", entropy.ReasoningDecision{}, err
++	}
+ 	preferredModel, err := preferredAutoModel(ctx, modelRefs)
+@@ -340,5 +344,6 @@ func (r *OpenAIRouter) selectDecisionRuntimeModel(
+ 		result.Decision.Algorithm,
+ 		categoryName,
+ 		result.Decision.CandidateIterations,
++		candidateFacts,
+ 		ctx,
+ 	)
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go b/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
+@@ -546,4 +546,5 @@ func TestBuildSelectionContextUsesPinnedSessionIDAndToolLoopFacts(t *testing.T)
+ 		nil,
+ 		"",
+ 		nil,
++		nil,
+ 		reqCtx,
+@@ -580,4 +581,5 @@ func TestBuildSelectionContextMarksUserAfterToolResultAsToolLoop(t *testing.T) {
+ 		nil,
+ 		"",
+ 		nil,
++		nil,
+ 		reqCtx,
+@@ -606,4 +608,5 @@ func TestBuildSelectionContextMarksPreviousResponseIDAsNonPortableContext(t *tes
+ 		nil,
+ 		"",
+ 		nil,
++		nil,
+ 		reqCtx,
+@@ -632,4 +635,5 @@ func TestBuildSelectionContextUsesCompleteCanonicalRequestForSemanticRouting(t *
+ 		nil,
+ 		"",
+ 		nil,
++		nil,
+ 		reqCtx,
+@@ -665,4 +669,5 @@ func TestBuildSelectionContextUsesValidatedAutoScopeForSemanticCache(t *testing.
+ 		nil,
+ 		"",
+ 		nil,
++		nil,
+ 		reqCtx,
+diff --git a/src/semantic-router/pkg/selection/selector.go b/src/semantic-router/pkg/selection/selector.go
+--- a/src/semantic-router/pkg/selection/selector.go
++++ b/src/semantic-router/pkg/selection/selector.go
+@@ -182,4 +182,9 @@ type SelectionContext struct {
+ 	// CandidateModels is the list of models to select from
+ 	CandidateModels []config.ModelRef
+ 
++	// CandidateFacts is validated, selection-only operational evidence keyed by
++	// the same public candidate IDs as CandidateModels. Unknown supplier facts
++	// remain nil and selectors must never interpret them as zero.
++	CandidateFacts *CandidateSelectionFactsEnvelope
++
+ 	// CandidateIterations carries bounded DSL FOR ... IN metadata for selectors
+@@ -217,4 +222,16 @@ type SelectionContext struct {
+ 	CacheAffinityCtx *CacheAffinityContext
+ }
+ 
++type CandidateSelectionFactsEnvelope struct {
++	Revision   string
++	Candidates map[string]CandidateSelectionFacts
++}
++
++type CandidateSelectionFacts struct {
++	ProfileID                     *int64
++	ProfileRevision               *int
++	PricingVersion                *string
++	SupplierEstimatedCostMicrousd *int64
++}
++
+ type SemanticSegment struct {

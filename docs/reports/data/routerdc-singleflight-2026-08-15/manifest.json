@@ -1,0 +1,178 @@
+{
+  "kind": "routerdc_singleflight_fixture_only_comparison",
+  "recorded_at": "2026-08-15T08:30:00+08:00",
+  "repository": {
+    "head": "e56e502a568e0ea2b8a3e96d4a0f30efb3bbf816",
+    "dirty_worktree": true,
+    "vsr_upstream_commit": "dcfe31d59a3211c3eae09737c779de09d7af921d"
+  },
+  "runtime": {
+    "router_binary_sha256": "e5e75452ca6bbb5fb0b3d800bb68c17d8e834ad3021f6a4c76491b0085d9132a",
+    "vsr_image_id": "sha256:0842794a9b5d95376da8067c4f0fd4fc470c886694217714332512f702864a78",
+    "embedding_model": "llm-semantic-router/mmbert-embed-32k-2d-matryoshka",
+    "embedding_backend": "candle_cpu",
+    "fixture_url": "http://127.0.0.1:18056/v1",
+    "data_plane_url": "http://127.0.0.1:18999"
+  },
+  "hashes": {
+    "deploy/semantic-router/Dockerfile": "665014a54a75780da71dec49747ea5546ee3e4e858126f4e1dcb1765a9d86c9a",
+    "deploy/semantic-router/fixture-only/docker-compose.yml": "37a1d40a7a2b6dca38a12d6da3695aba29da70aed875bd3c936389aabc83b809",
+    "deploy/semantic-router/fixture-only/config.yaml": "a028c0cd78c2eea3494737a4e47d07b49cc1397decebaf1ac09f5ad6c6653bbf",
+    "deploy/semantic-router/fixture-only/envoy.yaml": "3f1eaf652ea3d868b2879abaff2d51276651dc6ceaa29a8f9103be51200274b2",
+    "deploy/semantic-router/patches/0007-router-dc-singleflight.patch": "0ab163ef811a2d3984406d3cb8f8b6191848f9a9bff01cc845b5eabd77b5fcff",
+    "eval/semantic-router/coding-agent.jsonl": "2c4773f304f752689c55e1cf8864e53f11a786d4b687c09a8a70af58ba26daf1",
+    "eval/semantic-router/agent-turn-ladder.jsonl": "33a0e24e1d0aa83365c381eedb1459fe03190b88fab05f86c0057ef9a72554be",
+    "eval/semantic-router/agent-context-ladder.jsonl": "18ccb02c7d6de23f872874fc518c195d8623b7f66cddac9b13e23efd4e1dff4f",
+    "eval/semantic-router/same-cold-burst.jsonl": "dd9bc4ee383759c4947719ccfed05484c5f7fb6bc0be366c4912f7e83b59e414"
+  },
+  "isolation": {
+    "fixture_only_header_required": true,
+    "fixture_runtime_network_internal": true,
+    "vsr_envoy_fixture_have_egress": false,
+    "ingress_has_provider_configuration": false,
+    "ingress_has_provider_credentials": false,
+    "ingress_read_only": true,
+    "ingress_capabilities_dropped": true,
+    "ingress_no_new_privileges": true,
+    "real_provider_requests": 0,
+    "database_connections": 0
+  },
+  "baseline": {
+    "same_cold_dual": {
+      "routing_latency_ms": [313, 316],
+      "e2e_latency_ms": [323.1, 329.4]
+    },
+    "seed": {
+      "accepted": 20,
+      "cases": 20,
+      "e2e_p50_ms": 269,
+      "e2e_p95_ms": 312,
+      "model_counts": {
+        "opus48": 13,
+        "deepseekv4-flash": 6,
+        "opus46": 1,
+        "sonnet5": 0
+      }
+    }
+  },
+  "measurements": {
+    "probe": {
+      "http_status": 200,
+      "fixture_only": true,
+      "algorithm": "router_dc",
+      "completion_tokens": 1
+    },
+    "same_cold_dual": {
+      "accepted": 2,
+      "cases": 2,
+      "routing_latency_ms": [178, 177],
+      "e2e_latency_ms": [184.960, 185.157]
+    },
+    "exact_warm": {
+      "routing_latency_ms": [1, 1, 1],
+      "e2e_latency_ms": [10.650, 11.219, 12.020]
+    },
+    "same_cold_cpu_control": {
+      "same_key_workers": 8,
+      "same_key_cpu_seconds_delta": 0.58,
+      "distinct_key_workers": 8,
+      "distinct_key_cpu_seconds_delta": 3.33,
+      "same_key_reduction_percent": 82.6
+    },
+    "seed": {
+      "accepted": 20,
+      "cases": 20,
+      "e2e_p50_ms": 190,
+      "e2e_p95_ms": 290,
+      "e2e_p99_ms": 347,
+      "routing_p50_ms": 183,
+      "routing_p95_ms": 288,
+      "routing_p99_ms": 345,
+      "model_counts": {
+        "opus48": 13,
+        "deepseekv4-flash": 6,
+        "opus46": 1,
+        "sonnet5": 0
+      },
+      "artifact": "seed.jsonl"
+    },
+    "turn_ladder": {
+      "accepted": 12,
+      "cases": 12,
+      "e2e_p50_ms": 562,
+      "e2e_p95_ms": 2060,
+      "routing_p50_ms": 561,
+      "routing_p95_ms": 2058,
+      "model_counts": {"opus48": 12},
+      "artifact": "turn-ladder.jsonl"
+    },
+    "context_ladder_overlapped": {
+      "accepted": 3,
+      "cases": 5,
+      "timeouts": 2,
+      "invalid_for_clean_latency_curve": true,
+      "reason": "turn ladder and context ladder overlapped; timed-out work could continue and contaminate later samples",
+      "artifact": "context-ladder-overlapped.jsonl"
+    },
+    "context_isolated": {
+      "2_kib": {
+        "accepted": true,
+        "routing_latency_ms": 1708,
+        "e2e_latency_ms": 1711,
+        "artifact": "context-2k-isolated.jsonl"
+      },
+      "8_kib": {
+        "accepted": true,
+        "routing_latency_ms": 8177,
+        "e2e_latency_ms": 8180,
+        "artifact": "context-8k-isolated.jsonl"
+      },
+      "24_kib": {
+        "accepted": true,
+        "routing_latency_ms": 43154,
+        "e2e_latency_ms": 43178,
+        "artifact": "context-24k-isolated.jsonl"
+      },
+      "32_kib": {
+        "measured_cleanly": false
+      },
+      "96_kib": {
+        "accepted_with_30_second_gate": false,
+        "status": "timeout",
+        "measured_cleanly": false
+      },
+      "near_256k_virtual_context": {
+        "measured": false,
+        "reason": "24 KiB already required 43.154 seconds of RouterDC time and failed the commercial latency objective; no larger result was fabricated"
+      }
+    },
+    "same_cold_concurrency": {
+      "1": {"accepted": 1, "routing_p50_ms": 177, "routing_p95_ms": 177, "e2e_p50_ms": 245, "e2e_p95_ms": 245, "artifact": "concurrency-1.jsonl"},
+      "4": {"accepted": 4, "routing_p50_ms": 176, "routing_p95_ms": 176, "e2e_p50_ms": 180, "e2e_p95_ms": 180, "artifact": "concurrency-4.jsonl"},
+      "8": {"accepted": 8, "routing_p50_ms": 176, "routing_p95_ms": 177, "e2e_p50_ms": 180, "e2e_p95_ms": 180, "artifact": "concurrency-8.jsonl"},
+      "16": {"accepted": 16, "routing_p50_ms": 176, "routing_p95_ms": 178, "e2e_p50_ms": 184, "e2e_p95_ms": 1009, "artifact": "concurrency-16.jsonl"},
+      "32": {"accepted": 32, "routing_p50_ms": 184, "routing_p95_ms": 189, "e2e_p50_ms": 202, "e2e_p95_ms": 1020, "artifact": "concurrency-32.jsonl"}
+    },
+    "fixture_ingress_tail_investigation": {
+      "root_cause": "socat listener default backlog caused concurrent TCP SYN retransmission before requests reached Envoy",
+      "fix": "TCP-LISTEN:18999,fork,reuseaddr,backlog=256",
+      "direct_envoy_32": {"accepted": 32, "routing_p95_ms": 178, "e2e_p95_ms": 184, "artifact": "tail-direct-envoy.jsonl"},
+      "socat_default_backlog_32": {"accepted": 32, "routing_p95_ms": 181, "e2e_p95_ms": 1265, "artifact": "tail-socat-default-backlog.jsonl"},
+      "socat_numeric_backend_32": {"accepted": 32, "routing_p95_ms": 172, "e2e_p95_ms": 1043, "artifact": "tail-socat-numeric-backend.jsonl"},
+      "socat_backlog_256_16": {"accepted": 16, "routing_p95_ms": 192, "e2e_p95_ms": 263, "artifact": "tail-socat-backlog-256-concurrency-16.jsonl"},
+      "socat_backlog_256_32": {"accepted": 32, "routing_p95_ms": 196, "e2e_p95_ms": 207, "artifact": "tail-socat-backlog-256.jsonl"}
+    },
+    "candidate_identity_mapping": {
+      "opus48": "claude-opus-4-8",
+      "sonnet5": "claude-sonnet-5",
+      "opus46": "claude-opus-4-6",
+      "deepseekv4-flash": "deepseek-v4-flash"
+    }
+  },
+  "limitations": [
+    "The fixture-only topology differs from the frozen baseline topology, so end-to-end latency comparisons are directional.",
+    "Fixture runs do not measure answer quality, billing, real provider protocols, provider latency, or provider prompt caches.",
+    "The datasets have no execution-eval winner labels and therefore do not establish routing accuracy.",
+    "The original 16 and 32 concurrency artifacts include a fixture ingress backlog artifact; use the backlog-256 artifact for the corrected fixture topology."
+  ]
+}

@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"synthetic"}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":503,"error":"synthetic omitted upstream detail","session_id":"synthetic"}
+{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1000,"error_status":503,"error":"synthetic omitted upstream detail","session_id":"synthetic"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"result":"synthetic omitted result text","session_id":"synthetic"}

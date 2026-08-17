@@ -1,0 +1,63 @@
+services:
+  semantic-router-b:
+    image: new-api-vsr-fixture-only:local
+    command: ["/app/config.yaml"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - fixture_only_models:/app/models:ro
+    environment:
+      HF_TOKEN: ""
+      FIXTURE_ONLY_TOKEN: fixture-only-not-a-secret
+    networks:
+      - fixture-runtime
+    depends_on:
+      redis:
+        condition: service_healthy
+      embedding-cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+  fixture-b:
+    image: new-api-routerdc-fixture:local
+    network_mode: "service:semantic-router-b"
+    depends_on:
+      semantic-router-b:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18056/ready"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  envoy-b:
+    image: envoyproxy/envoy:v1.34-latest
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    network_mode: "service:semantic-router-b"
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    depends_on:
+      semantic-router-b:
+        condition: service_healthy
+      fixture-b:
+        condition: service_healthy
+
+  ingress-b:
+    image: new-api-routerdc-fixture-ingress:local
+    command: ["TCP-LISTEN:18998,fork,reuseaddr,backlog=256", "TCP:semantic-router-b:8899"]
+    ports:
+      - "127.0.0.1:18998:18998"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - fixture-runtime
+      - fixture-ingress
+    depends_on:
+      envoy-b:
+        condition: service_started

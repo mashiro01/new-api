@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "holdout_id": "newapi-auto-verifier-v1",
+  "role": "immutable_verifier_holdout",
+  "lifecycle": "reserved_blocked",
+  "frozen_at": "2026-08-16T00:00:00+08:00",
+  "immutable": true,
+  "used_for_calibration": false,
+  "public_model": "newapi-auto",
+  "suite": {
+    "path": "eval/evalscope/newapi-auto-suite.json",
+    "sha256": "466af0b821f3e7d6c303b2e2ec30cb6c07b248b008772c9dd4325ec193d78cc6"
+  },
+  "task_structure_source": {
+    "path": "eval/evalscope/suite.json",
+    "sha256": "1499b6f7f2a2ebbc24f60b21f9ae7c7d9b3257717815455c37729f4ebdc68f3d"
+  },
+  "reuse_policy": {
+    "task_structure_only": true,
+    "baseline_reviews_allowed": false,
+    "baseline_routes_allowed": false,
+    "baseline_scores_allowed": false
+  }
+}

@@ -9,11 +9,19 @@ import (
 )
 
 const (
-	BillingModeRatio      = "ratio"
-	BillingModeTieredExpr = "tiered_expr"
-	BillingModeField      = "billing_mode"
-	BillingExprField      = "billing_expr"
+	BillingModeRatio                       = "ratio"
+	BillingModeTieredExpr                  = "tiered_expr"
+	BillingModeField                       = "billing_mode"
+	BillingExprField                       = "billing_expr"
+	DefaultEstimatedCompletionTokens int64 = 8192
 )
+
+func EstimatedCompletionTokens(requested int64) int64 {
+	if requested > 0 {
+		return requested
+	}
+	return DefaultEstimatedCompletionTokens
+}
 
 // BillingSetting is managed by config.GlobalConfig.Register.
 // DB keys: billing_setting.billing_mode, billing_setting.billing_expr

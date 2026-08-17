@@ -1,0 +1,14 @@
+# Rendered into a temporary CODEX_HOME by run.sh. Keep credentials in the
+# environment; never add bearer tokens to this file.
+model = "__NEW_API_PUBLIC_MODEL__"
+model_provider = "new_api_e2e"
+
+[model_providers.new_api_e2e]
+name = "new-api client E2E"
+base_url = "__NEW_API_BASE_URL__"
+env_key = "NEW_API_API_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+supports_websockets = false

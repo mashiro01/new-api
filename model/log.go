@@ -345,6 +345,28 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		return
 	}
 	logger.LogInfo(c, fmt.Sprintf("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	log := BuildConsumeLog(c, userId, params)
+	err := createLog(log)
+	if err != nil {
+		logger.LogError(c, "failed to record log: "+err.Error())
+	}
+	if common.DataExportEnabled {
+		LogQuotaData(QuotaDataLogParams{
+			UserID:    userId,
+			Username:  log.Username,
+			ModelName: params.ModelName,
+			Quota:     params.Quota,
+			CreatedAt: log.CreatedAt,
+			TokenUsed: params.PromptTokens + params.CompletionTokens,
+			UseGroup:  params.Group,
+			TokenID:   params.TokenId,
+			ChannelID: params.ChannelId,
+			NodeName:  common.NodeName,
+		})
+	}
+}
+
+func BuildConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) *Log {
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
@@ -357,7 +379,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			needRecordIp = true
 		}
 	}
-	log := &Log{
+	return &Log{
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        createdAt,
@@ -382,24 +404,6 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
-	}
-	err := createLog(log)
-	if err != nil {
-		logger.LogError(c, "failed to record log: "+err.Error())
-	}
-	if common.DataExportEnabled {
-		LogQuotaData(QuotaDataLogParams{
-			UserID:    userId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			TokenUsed: params.PromptTokens + params.CompletionTokens,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  common.NodeName,
-		})
 	}
 }
 
@@ -613,6 +617,45 @@ type Stat struct {
 	Quota int `json:"quota"`
 	Rpm   int `json:"rpm"`
 	Tpm   int `json:"tpm"`
+}
+
+type AutoRouteShadowLogMetadata struct {
+	Id        int64  `gorm:"column:id"`
+	CreatedAt int64  `gorm:"column:created_at"`
+	Type      int    `gorm:"column:type"`
+	RequestId string `gorm:"column:request_id"`
+	Other     string `gorm:"column:other"`
+}
+
+// GetAutoRouteShadowLogMetadata returns only the admin metadata needed to
+// summarize semantic-router shadow decisions. The fixed LIKE predicate keeps
+// JSON parsing portable across SQLite, MySQL, PostgreSQL, and ClickHouse.
+func GetAutoRouteShadowLogMetadata(ctx context.Context, startTimestamp int64, endTimestamp int64, modelName string, limit int) (records []AutoRouteShadowLogMetadata, truncated bool, err error) {
+	if limit <= 0 {
+		return records, false, nil
+	}
+
+	tx := LOG_DB.WithContext(ctx).
+		Model(&Log{}).
+		Select("id, created_at, type, request_id, other").
+		Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
+		Where("type IN ?", []int{LogTypeConsume, LogTypeError}).
+		Where("other LIKE ?", `%"semantic_shadow"%`)
+	if modelName != "" {
+		tx = tx.Where("model_name = ?", modelName)
+	}
+	order := "created_at DESC, id DESC"
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		order = clickHouseLogOrder("")
+	}
+	if err := tx.Order(order).Limit(limit + 1).Find(&records).Error; err != nil {
+		return nil, false, err
+	}
+	if len(records) > limit {
+		records = records[:limit]
+		truncated = true
+	}
+	return records, truncated, nil
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {

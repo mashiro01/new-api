@@ -1,0 +1,131 @@
+name: new-api-routerdc-fixture-only
+
+services:
+  semantic-router:
+    build:
+      context: ../../..
+      dockerfile: deploy/semantic-router/Dockerfile
+    image: new-api-vsr-fixture-only:local
+    command: ["/app/config.yaml"]
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - fixture_only_models:/app/models:ro
+    environment:
+      HF_TOKEN: ""
+      FIXTURE_ONLY_TOKEN: fixture-only-not-a-secret
+    networks:
+      - fixture-runtime
+    depends_on:
+      redis:
+        condition: service_healthy
+      embedding-cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - fixture_only_response_state:/data
+    networks:
+      - fixture-runtime
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  embedding-cache:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lfu
+    networks:
+      - fixture-runtime
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  fixture:
+    build:
+      context: ../../..
+      dockerfile: deploy/semantic-router/fixture-only/Dockerfile.fixture
+    image: new-api-routerdc-fixture:local
+    network_mode: "service:semantic-router"
+    depends_on:
+      semantic-router:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18056/ready"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+
+  envoy:
+    image: envoyproxy/envoy:v1.34-latest
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+    network_mode: "service:semantic-router"
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    depends_on:
+      semantic-router:
+        condition: service_healthy
+      fixture:
+        condition: service_healthy
+
+  ingress:
+    build:
+      context: ../../..
+      dockerfile: deploy/semantic-router/fixture-only/Dockerfile.ingress
+    image: new-api-routerdc-fixture-ingress:local
+    command: ["TCP-LISTEN:18999,fork,reuseaddr,backlog=256", "TCP:semantic-router:8899"]
+    ports:
+      - "127.0.0.1:18999:18999"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - fixture-runtime
+      - fixture-ingress
+    depends_on:
+      envoy:
+        condition: service_started
+
+  model-loader:
+    profiles: ["model-download"]
+    image: python:3.12-slim
+    command:
+      - sh
+      - -ec
+      - |
+        pip install --disable-pip-version-check --no-cache-dir 'huggingface_hub==0.34.4'
+        python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='llm-semantic-router/mmbert-embed-32k-2d-matryoshka', local_dir='/models/mmbert-embed-32k-2d-matryoshka')"
+    volumes:
+      - fixture_only_models:/models
+    networks:
+      - model-download
+
+volumes:
+  fixture_only_models:
+  fixture_only_response_state:
+
+networks:
+  fixture-runtime:
+    internal: true
+  model-download:
+  fixture-ingress:

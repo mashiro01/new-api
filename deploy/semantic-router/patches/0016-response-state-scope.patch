@@ -1,0 +1,357 @@
+diff --git a/src/semantic-router/pkg/extproc/auto_response_state_scope.go b/src/semantic-router/pkg/extproc/auto_response_state_scope.go
+new file mode 100644
+index 0000000..19c717f
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_response_state_scope.go
+@@ -0,0 +1,36 @@
++package extproc
++
++import (
++	"context"
++	"encoding/hex"
++	"fmt"
++	"strings"
++)
++
++const newAPIAutoStateScopeHeader = "x-new-api-auto-state-scope"
++
++type autoResponseStateScopeKey struct{}
++
++func withAutoResponseStateScope(base context.Context, reqCtx *RequestContext) (context.Context, error) {
++	marker := strings.TrimSpace(headerValueCI(reqCtx, newAPIAutoControlsHeader))
++	if marker == "" {
++		return base, nil
++	}
++	if marker != newAPIAutoControlsVersion {
++		return nil, fmt.Errorf("%w: unsupported state control version", ErrAutoRouteUnavailable)
++	}
++	scope := strings.TrimSpace(headerValueCI(reqCtx, newAPIAutoStateScopeHeader))
++	decoded, err := hex.DecodeString(scope)
++	if err != nil || len(decoded) != 32 {
++		return nil, fmt.Errorf("%w: state scope is invalid", ErrAutoRouteUnavailable)
++	}
++	return context.WithValue(base, autoResponseStateScopeKey{}, scope), nil
++}
++
++func autoResponseStateScope(ctx context.Context) string {
++	if ctx == nil {
++		return ""
++	}
++	scope, _ := ctx.Value(autoResponseStateScopeKey{}).(string)
++	return scope
++}
+diff --git a/src/semantic-router/pkg/extproc/auto_response_state_scope_test.go b/src/semantic-router/pkg/extproc/auto_response_state_scope_test.go
+new file mode 100644
+index 0000000..77a5029
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/auto_response_state_scope_test.go
+@@ -0,0 +1,102 @@
++package extproc
++
++import (
++	"context"
++	"testing"
++
++	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/responseapi"
++)
++
++func TestWithAutoResponseStateScope(t *testing.T) {
++	t.Parallel()
++
++	scope := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
++	ctx, err := withAutoResponseStateScope(context.Background(), &RequestContext{Headers: map[string]string{
++		newAPIAutoControlsHeader:   newAPIAutoControlsVersion,
++		newAPIAutoStateScopeHeader: scope,
++	}})
++	require.NoError(t, err)
++	assert.Equal(t, scope, autoResponseStateScope(ctx))
++
++	_, err = withAutoResponseStateScope(context.Background(), &RequestContext{Headers: map[string]string{
++		newAPIAutoControlsHeader:   newAPIAutoControlsVersion,
++		newAPIAutoStateScopeHeader: "invalid",
++	}})
++	require.ErrorContains(t, err, "state scope is invalid")
++}
++
++func TestResponseAPIStateScopeOwnsContinuation(t *testing.T) {
++	t.Parallel()
++
++	const (
++		ownedScope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
++		otherScope = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
++	)
++	store := NewMockResponseStore()
++	store.responses["resp_owned"] = &responseapi.StoredResponse{
++		ID: "resp_owned", StateScope: ownedScope, ConversationID: "conv_owned",
++	}
++	filter := NewResponseAPIFilter(store)
++	body := []byte(`{"model":"coding-auto","input":"continue","previous_response_id":"resp_owned"}`)
++
++	ownedCtx := context.WithValue(context.Background(), autoResponseStateScopeKey{}, ownedScope)
++	responseCtx, _, err := filter.TranslateRequest(ownedCtx, body)
++	require.NoError(t, err)
++	assert.Equal(t, ownedScope, responseCtx.StateScope)
++	assert.Equal(t, "conv_owned", responseCtx.ConversationID)
++
++	otherCtx := context.WithValue(context.Background(), autoResponseStateScopeKey{}, otherScope)
++	_, _, err = filter.TranslateRequest(otherCtx, body)
++	require.ErrorContains(t, err, "response state is unavailable")
++
++	missingBody := []byte(`{"model":"coding-auto","input":"continue","previous_response_id":"resp_missing"}`)
++	_, _, err = filter.TranslateRequest(ownedCtx, missingBody)
++	require.ErrorContains(t, err, "response state is unavailable")
++}
++
++func TestResponseAPIStateScopePersistsWithoutPublicMetadata(t *testing.T) {
++	t.Parallel()
++
++	const scope = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
++	filter := NewResponseAPIFilter(NewMockResponseStore())
++	responseCtx, _, err := filter.TranslateRequest(
++		context.WithValue(context.Background(), autoResponseStateScopeKey{}, scope),
++		[]byte(`{"model":"coding-auto","input":"hello"}`),
++	)
++	require.NoError(t, err)
++
++	stored := filter.toStoredResponse(responseCtx, &responseapi.ResponseAPIResponse{ID: "resp_new"})
++	assert.Equal(t, scope, stored.StateScope)
++	assert.Empty(t, stored.Metadata)
++}
++
++func TestResponseAPIStateScopeProtectsStoredEndpoints(t *testing.T) {
++	t.Parallel()
++
++	const (
++		ownedScope = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
++		otherScope = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
++	)
++	store := NewMockResponseStore()
++	store.responses["resp_owned"] = &responseapi.StoredResponse{ID: "resp_owned", StateScope: ownedScope}
++	filter := NewResponseAPIFilter(store)
++
++	ownedCtx := context.WithValue(context.Background(), autoResponseStateScopeKey{}, ownedScope)
++	response, err := filter.HandleGetResponse(ownedCtx, "resp_owned")
++	require.NoError(t, err)
++	assert.Equal(t, typev3.StatusCode_OK, response.GetImmediateResponse().GetStatus().GetCode())
++
++	otherCtx := context.WithValue(context.Background(), autoResponseStateScopeKey{}, otherScope)
++	response, err = filter.HandleGetResponse(otherCtx, "resp_owned")
++	require.NoError(t, err)
++	assert.Equal(t, typev3.StatusCode_NotFound, response.GetImmediateResponse().GetStatus().GetCode())
++
++	response, err = filter.HandleDeleteResponse(otherCtx, "resp_owned")
++	require.NoError(t, err)
++	assert.Equal(t, typev3.StatusCode_NotFound, response.GetImmediateResponse().GetStatus().GetCode())
++	_, stillStored := store.responses["resp_owned"]
++	assert.True(t, stillStored)
++}
+diff --git a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+index 362bb8a..4fdebd5 100644
+--- a/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
++++ b/src/semantic-router/pkg/extproc/processor_req_body_prepare.go
+@@ -28,7 +28,11 @@ func (r *OpenAIRouter) translateResponseAPIRequest(
+ 	}
+ 
+ 	started := time.Now()
+-	respCtx, translatedBody, err := r.ResponseAPIFilter.TranslateRequest(ctx.TraceContext, requestBody)
++	stateCtx, err := withAutoResponseStateScope(ctx.TraceContext, ctx)
++	if err != nil {
++		return nil, r.createErrorResponse(503, "Auto response state is unavailable")
++	}
++	respCtx, translatedBody, err := r.ResponseAPIFilter.TranslateRequest(stateCtx, requestBody)
+ 	ctx.RequestTranslationLatencyMS = max(int(time.Since(started).Milliseconds()), 0)
+ 	if err != nil {
+ 		logging.Errorf("Response API translation error: %v", err)
+diff --git a/src/semantic-router/pkg/extproc/processor_req_header_endpoints.go b/src/semantic-router/pkg/extproc/processor_req_header_endpoints.go
+index afeb034..8f2f80f 100644
+--- a/src/semantic-router/pkg/extproc/processor_req_header_endpoints.go
++++ b/src/semantic-router/pkg/extproc/processor_req_header_endpoints.go
+@@ -36,6 +36,10 @@ func (r *OpenAIRouter) handleResponseAPIRequestHeaders(
+ 	if r.ResponseAPIFilter == nil || !r.ResponseAPIFilter.IsEnabled() || !strings.HasPrefix(path, "/v1/responses") {
+ 		return nil, nil
+ 	}
++	stateCtx, err := withAutoResponseStateScope(ctx.TraceContext, ctx)
++	if err != nil {
++		return r.createErrorResponse(503, "Auto response state is unavailable"), nil
++	}
+ 
+ 	if method == "GET" && strings.HasSuffix(path, "/input_items") {
+ 		responseID := extractResponseIDFromInputItemsPath(path)
+@@ -47,7 +51,7 @@ func (r *OpenAIRouter) handleResponseAPIRequestHeaders(
+ 				"operation":   "get_input_items",
+ 				"response_id": responseID,
+ 			})
+-			return r.ResponseAPIFilter.HandleGetInputItems(ctx.TraceContext, responseID)
++			return r.ResponseAPIFilter.HandleGetInputItems(stateCtx, responseID)
+ 		}
+ 	}
+ 
+@@ -61,7 +65,7 @@ func (r *OpenAIRouter) handleResponseAPIRequestHeaders(
+ 				"operation":   "get_response",
+ 				"response_id": responseID,
+ 			})
+-			return r.ResponseAPIFilter.HandleGetResponse(ctx.TraceContext, responseID)
++			return r.ResponseAPIFilter.HandleGetResponse(stateCtx, responseID)
+ 		}
+ 	}
+ 
+@@ -75,7 +79,7 @@ func (r *OpenAIRouter) handleResponseAPIRequestHeaders(
+ 				"operation":   "delete_response",
+ 				"response_id": responseID,
+ 			})
+-			return r.ResponseAPIFilter.HandleDeleteResponse(ctx.TraceContext, responseID)
++			return r.ResponseAPIFilter.HandleDeleteResponse(stateCtx, responseID)
+ 		}
+ 	}
+ 
+diff --git a/src/semantic-router/pkg/extproc/req_filter_response_api.go b/src/semantic-router/pkg/extproc/req_filter_response_api.go
+index 86d1eb3..01245d8 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_response_api.go
++++ b/src/semantic-router/pkg/extproc/req_filter_response_api.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"fmt"
+ 
+ 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+ 	ext_proc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+@@ -50,6 +51,10 @@ type ResponseAPIContext struct {
+ 	// PreviousResponseID from the request (for conversation chaining)
+ 	PreviousResponseID string
+ 
++	// StateScope binds server-managed response history to one new-api tenant and
++	// virtual model. It never enters the public Responses payload.
++	StateScope string
++
+ 	// ConversationHistory fetched from store
+ 	ConversationHistory []*responseapi.StoredResponse
+ 
+@@ -114,15 +119,29 @@ func (f *ResponseAPIFilter) TranslateRequest(ctx context.Context, body []byte) (
+ 		OriginalRequest:      &req,
+ 		PreviousResponseID:   req.PreviousResponseID,
+ 		GeneratedResponseID:  responseapi.GenerateResponseID(),
++		StateScope:           autoResponseStateScope(ctx),
+ 	}
+ 
+ 	detectImageGenTool(&req, respCtx)
+ 
+ 	if req.PreviousResponseID != "" {
+ 		history, err := f.store.GetConversationChain(ctx, req.PreviousResponseID)
++		if respCtx.StateScope != "" && err != nil {
++			return nil, nil, fmt.Errorf("response state is unavailable")
++		}
+ 		if err != nil && !errors.Is(err, responsestore.ErrNotFound) {
+ 			logging.Warnf("Failed to fetch conversation history for %s: %v", req.PreviousResponseID, err)
+ 		}
++		if respCtx.StateScope != "" {
++			if len(history) == 0 {
++				return nil, nil, fmt.Errorf("response state is unavailable")
++			}
++			for _, stored := range history {
++				if stored == nil || stored.StateScope != respCtx.StateScope {
++					return nil, nil, fmt.Errorf("response state is unavailable")
++				}
++			}
++		}
+ 		respCtx.ConversationHistory = history
+ 	}
+ 
+@@ -248,7 +267,7 @@ func (f *ResponseAPIFilter) maybeStoreTranslatedResponse(
+ ) {
+ 	shouldStore := respCtx.OriginalRequest.Store == nil || *respCtx.OriginalRequest.Store
+ 	if shouldStore && f.store.IsEnabled() {
+-		stored := f.toStoredResponse(respCtx.OriginalRequest, responseAPIResp)
++		stored := f.toStoredResponse(respCtx, responseAPIResp)
+ 		if err := f.store.StoreResponse(ctx, stored); err != nil {
+ 			logging.Warnf("Response API: Failed to store response: %v", err)
+ 		}
+@@ -269,7 +288,8 @@ func marshalTranslatedResponse(
+ }
+ 
+ // toStoredResponse converts request and response to a StoredResponse for storage.
+-func (f *ResponseAPIFilter) toStoredResponse(req *responseapi.ResponseAPIRequest, resp *responseapi.ResponseAPIResponse) *responseapi.StoredResponse {
++func (f *ResponseAPIFilter) toStoredResponse(respCtx *ResponseAPIContext, resp *responseapi.ResponseAPIResponse) *responseapi.StoredResponse {
++	req := respCtx.OriginalRequest
+ 	inputItems := parseResponseAPIInputItems(req.Input)
+ 
+ 	return &responseapi.StoredResponse{
+@@ -286,6 +306,7 @@ func (f *ResponseAPIFilter) toStoredResponse(req *responseapi.ResponseAPIRequest
+ 		Usage:              resp.Usage,
+ 		Instructions:       resp.Instructions,
+ 		Metadata:           resp.Metadata,
++		StateScope:         respCtx.StateScope,
+ 	}
+ }
+ 
+@@ -338,6 +359,9 @@ func (f *ResponseAPIFilter) HandleGetResponse(ctx context.Context, responseID st
+ 		logging.Errorf("Response API: Error getting response %s: %v", responseID, err)
+ 		return createResponseAPIError(500, "Error retrieving response"), nil
+ 	}
++	if !responseStateOwnedByContext(ctx, stored) {
++		return createResponseAPIError(404, "Response not found: "+responseID), nil
++	}
+ 
+ 	// Convert to Response API format
+ 	resp := f.storedToResponseAPIResponse(stored)
+@@ -358,12 +382,18 @@ func (f *ResponseAPIFilter) HandleDeleteResponse(ctx context.Context, responseID
+ 		return createResponseAPIError(404, "Response API not enabled"), nil
+ 	}
+ 
+-	// Delete response from store
+-	err := f.store.DeleteResponse(ctx, responseID)
++	stored, err := f.store.GetResponse(ctx, responseID)
+ 	if err != nil {
+ 		if errors.Is(err, responsestore.ErrNotFound) {
+ 			return createResponseAPIError(404, "Response not found: "+responseID), nil
+ 		}
++		logging.Errorf("Response API: Error getting response %s before delete: %v", responseID, err)
++		return createResponseAPIError(500, "Error retrieving response"), nil
++	}
++	if !responseStateOwnedByContext(ctx, stored) {
++		return createResponseAPIError(404, "Response not found: "+responseID), nil
++	}
++	if err := f.store.DeleteResponse(ctx, responseID); err != nil {
+ 		logging.Errorf("Response API: Error deleting response %s: %v", responseID, err)
+ 		return createResponseAPIError(500, "Error deleting response"), nil
+ 	}
+@@ -399,6 +429,9 @@ func (f *ResponseAPIFilter) HandleGetInputItems(ctx context.Context, responseID
+ 		logging.Errorf("Response API: Error getting response %s: %v", responseID, err)
+ 		return createResponseAPIError(500, "Error retrieving response"), nil
+ 	}
++	if !responseStateOwnedByContext(ctx, stored) {
++		return createResponseAPIError(404, "Response not found: "+responseID), nil
++	}
+ 
+ 	// Build input items list from stored response
+ 	inputItems := f.buildInputItemsList(stored)
+@@ -426,6 +459,11 @@ func (f *ResponseAPIFilter) HandleGetInputItems(ctx context.Context, responseID
+ 	return createImmediateJSONResponse(200, body), nil
+ }
+ 
++func responseStateOwnedByContext(ctx context.Context, stored *responseapi.StoredResponse) bool {
++	scope := autoResponseStateScope(ctx)
++	return scope == "" || (stored != nil && stored.StateScope == scope)
++}
++
+ // buildInputItemsList builds the input items list from a stored response.
+ func (f *ResponseAPIFilter) buildInputItemsList(stored *responseapi.StoredResponse) []responseapi.InputItem {
+ 	var items []responseapi.InputItem
+diff --git a/src/semantic-router/pkg/responseapi/store.go b/src/semantic-router/pkg/responseapi/store.go
+index fc35296..016357e 100644
+--- a/src/semantic-router/pkg/responseapi/store.go
++++ b/src/semantic-router/pkg/responseapi/store.go
+@@ -44,6 +44,10 @@ type StoredResponse struct {
+ 	// Metadata from the request
+ 	Metadata map[string]string `json:"metadata,omitempty"`
+ 
++	// StateScope is an internal tenant and virtual-model ownership key. It is
++	// persisted with the response but never returned by the public API.
++	StateScope string `json:"new_api_state_scope,omitempty"`
++
+ 	// TTL is the expiration time
+ 	TTL time.Time `json:"ttl,omitempty"`
+ 

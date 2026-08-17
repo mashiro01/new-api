@@ -21,7 +21,7 @@ func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing
 			{Role: "developer", Content: "developer rules"},
 			{Role: "user", Content: []any{
 				map[string]any{"type": "text", "text": "look"},
-				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.test/a.png"}},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.test/a.png", "detail": "low"}},
 			}},
 			assistantMessageWithTool("partial text", "call_1", "lookup", `{"q":"x"}`),
 			{Role: "tool", ToolCallId: "call_1", Content: "tool result"},
@@ -34,9 +34,39 @@ func TestChatCompletionsRequestToResponsesRequestInstructionsAndTools(t *testing
 	assert.Equal(t, "gpt-test", got.Model)
 	assert.Equal(t, `"system rules\n\ndeveloper rules"`, string(got.Instructions))
 	assert.Equal(t, "input_image", gjson.GetBytes(got.Input, "0.content.1.type").String())
+	assert.Equal(t, "low", gjson.GetBytes(got.Input, "0.content.1.detail").String())
 	assert.Equal(t, "function_call", gjson.GetBytes(got.Input, "2.type").String())
 	assert.Equal(t, "call_1", gjson.GetBytes(got.Input, "2.call_id").String())
 	assert.Equal(t, "function_call_output", gjson.GetBytes(got.Input, "3.type").String())
+}
+
+func TestChatCompletionsRequestToResponsesRequestRejectsUnknownContentPart(t *testing.T) {
+	_, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
+		Model: "gpt-test",
+		Messages: []dto.Message{{
+			Role:    "user",
+			Content: []any{map[string]any{"type": "archive", "data": "..."}},
+		}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "archive")
+}
+
+func TestChatCompletionsRequestToResponsesRequestRejectsMediaInstructions(t *testing.T) {
+	_, err := ChatCompletionsRequestToResponsesRequest(&dto.GeneralOpenAIRequest{
+		Model: "gpt-test",
+		Messages: []dto.Message{{
+			Role: "system",
+			Content: []any{map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": "https://example.test/system.png",
+				},
+			}},
+		}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "instructions")
 }
 
 func TestChatCompletionsRequestToResponsesRequestPreservesQwenThinkingBudget(t *testing.T) {

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -100,6 +101,66 @@ func TestTryReserveQuotaWithoutRedis(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, reserved)
 	assert.Equal(t, 55, getTokenFromDB(t, token.Id).RemainQuota)
+}
+
+func TestConcurrentQuotaReserveAllowsOnlyOneWinner(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+
+	user := createReserveTestUser(t, 10)
+	token := createReserveTestToken(t, 10)
+
+	tests := []struct {
+		name      string
+		reserve   func() (bool, error)
+		remaining func() int
+	}{
+		{
+			name: "user wallet",
+			reserve: func() (bool, error) {
+				return TryReserveUserQuota(user.Id, 7)
+			},
+			remaining: func() int { return getUserQuotaFromDB(t, user.Id) },
+		},
+		{
+			name: "token quota",
+			reserve: func() (bool, error) {
+				return TryReserveTokenQuota(token.Id, token.Key, 7, false)
+			},
+			remaining: func() int { return getTokenFromDB(t, token.Id).RemainQuota },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := make(chan struct{})
+			results := make(chan bool, 2)
+			errors := make(chan error, 2)
+			var ready sync.WaitGroup
+			ready.Add(2)
+			for range 2 {
+				go func() {
+					ready.Done()
+					<-start
+					reserved, err := tt.reserve()
+					results <- reserved
+					errors <- err
+				}()
+			}
+			ready.Wait()
+			close(start)
+
+			wins := 0
+			for range 2 {
+				require.NoError(t, <-errors)
+				if <-results {
+					wins++
+				}
+			}
+			assert.Equal(t, 1, wins)
+			assert.Equal(t, 3, tt.remaining())
+		})
+	}
 }
 
 func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
@@ -225,4 +286,54 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	cached, err = cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
 	assert.Equal(t, 100, cached.RemainQuota)
+}
+
+func TestUserQuotaMutationFenceBlocksStaleSnapshot(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+
+	user := createReserveTestUser(t, 100)
+	loaded, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	stale := *loaded
+
+	result, err := cacheApplyUserQuotaDelta(user.Id, -70)
+	require.NoError(t, err)
+	require.Equal(t, cacheQuotaOK, result)
+
+	// A normal cache refresh must preserve quota already changed atomically.
+	require.NoError(t, populateUserCache(user))
+	cached, err := cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 30, cached.Quota)
+
+	// Once the fence is visible, readers must reject even a hash that has not
+	// yet been deleted by the invalidator's following Redis command.
+	require.NoError(t, common.RDB.Set(t.Context(), getUserQuotaCacheFenceKey(user.Id), 1,
+		time.Duration(userQuotaCacheFenceSeconds)*time.Second).Err())
+	_, err = cacheGetUserBase(user.Id)
+	assert.ErrorIs(t, err, ErrUserQuotaCachePending)
+	require.NoError(t, common.RDB.Del(t.Context(), getUserQuotaCacheFenceKey(user.Id)).Err())
+
+	// A direct transactional writer fences before touching the database. An
+	// in-flight reader holding the old snapshot cannot restore it afterward.
+	require.NoError(t, invalidateUserQuotaCacheForMutation(user.Id))
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Update("quota", 40).Error)
+	require.NoError(t, writeUserCache(&stale, true))
+	assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+
+	// Reads remain available from the database while hydration is fenced.
+	fresh, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 40, fresh.Quota)
+	assert.False(t, server.Exists(getUserCacheKey(user.Id)))
+
+	server.FastForward(time.Duration(userQuotaCacheFenceSeconds+1) * time.Second)
+	fresh, err = GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 40, fresh.Quota)
+	cached, err = cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 40, cached.Quota)
 }

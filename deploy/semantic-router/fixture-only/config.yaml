@@ -1,0 +1,213 @@
+version: v0.3
+
+listeners:
+  - name: auto-api
+    address: 0.0.0.0
+    port: 8899
+    timeout: 300s
+
+# Every candidate deliberately terminates at the fixture in this network
+# namespace. This file must never contain a provider or new-api address.
+providers:
+  defaults:
+    default_model: sonnet5
+    default_reasoning_effort: high
+    reasoning_families:
+      deepseek:
+        type: deepseek_official
+        parameter: thinking
+  models:
+    - name: opus48
+      provider_model_id: claude-opus-4-8
+      api_format: openai
+      backend_refs:
+        - name: fixture-only
+          base_url: http://127.0.0.1:18056/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: FIXTURE_ONLY_TOKEN
+    - name: sonnet5
+      provider_model_id: claude-sonnet-5
+      api_format: openai
+      backend_refs:
+        - name: fixture-only
+          base_url: http://127.0.0.1:18056/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: FIXTURE_ONLY_TOKEN
+    - name: opus46
+      provider_model_id: claude-opus-4-6
+      api_format: openai
+      backend_refs:
+        - name: fixture-only
+          base_url: http://127.0.0.1:18056/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: FIXTURE_ONLY_TOKEN
+    - name: deepseekv4-flash
+      provider_model_id: deepseek-v4-flash
+      api_format: openai
+      reasoning_family: deepseek
+      backend_refs:
+        - name: fixture-only
+          base_url: http://127.0.0.1:18056/v1
+          provider: openai
+          auth_header: Authorization
+          auth_prefix: Bearer
+          weight: 100
+          api_key_env: FIXTURE_ONLY_TOKEN
+
+routing:
+  modelCards:
+    - name: opus48
+      modality: text
+      context_window_size: 262144
+      description: Use for repository-scale multi-file work, production incidents, billing or security invariants, cross-system architecture, ambiguous root-cause analysis, and long tool-driven tasks. Avoid for localized edits, documentation, and routine feature implementation.
+      capabilities: [coding, agentic, architecture, debugging, code_review, long_context, reasoning, tools]
+    - name: sonnet5
+      modality: text
+      context_window_size: 262144
+      description: Use for routine production implementation, React forms, database compatibility, tests, ordinary debugging, code review, and medium multi-step coding work. Prefer this balanced model when neither a tiny edit nor repository-scale architecture is required.
+      capabilities: [coding, agentic, debugging, code_review, testing, tools]
+    - name: opus46
+      modality: text
+      context_window_size: 262144
+      description: Use for formal reasoning, concurrency and correctness proofs, careful refactoring analysis, architecture tradeoffs, and demanding code review. Prefer when analysis rigor matters more than executing a long repository task.
+      capabilities: [coding, agentic, architecture, code_review, reasoning, tools]
+    - name: deepseekv4-flash
+      modality: text
+      context_window_size: 262144
+      description: Use for tiny localized edits, renames, null checks, comments, test assertion changes, shell command fixes, simple algorithms, and short straightforward debugging. Avoid protocol conversion, architecture, billing, migrations, and repository-scale work.
+      capabilities: [coding, quick_edit, command_execution, debugging, tools, low_latency]
+
+entrypoints:
+  - model_names: [coding-auto]
+    recipe: coding-agent-auto
+  - model_names: [coding-auto-compressed-v1]
+    recipe: coding-agent-auto-compressed-v1
+
+recipes:
+  - name: coding-agent-auto
+    description: Select the best eligible model for coding and agent requests.
+    routing:
+      decisions:
+        - name: coding-agent-auto
+          description: Select the best eligible model for coding and agent requests.
+          priority: 100
+          rules:
+            operator: AND
+            conditions: []
+          modelRefs:
+            - model: opus48
+            - model: sonnet5
+            - model: opus46
+            - model: deepseekv4-flash
+          algorithm:
+            type: router_dc
+            router_dc:
+              temperature: 0.07
+              dimension_size: 768
+              min_similarity: 0.3
+              use_query_contrastive: true
+              use_model_contrastive: true
+              require_descriptions: true
+              use_capabilities: false
+              embedding_cache:
+                address: embedding-cache:6379
+                db: 0
+                key_prefix: 'new-api:fixture:auto:routerdc:embedding:'
+                revision: 'mmbert-embed-32k-2d-matryoshka-layer22-d768-v1'
+                ttl_seconds: 2592000
+                dial_timeout_ms: 100
+                read_timeout_ms: 100
+                write_timeout_ms: 100
+
+  - name: coding-agent-auto-compressed-v1
+    description: Evaluate the bounded current-task semantic view without changing canonical or upstream content.
+    routing:
+      decisions:
+        - name: coding-agent-auto-compressed-v1
+          description: Select from the same eligible fixture candidates using the versioned compressed routing view.
+          priority: 100
+          rules:
+            operator: AND
+            conditions: []
+          modelRefs:
+            - model: opus48
+            - model: sonnet5
+            - model: opus46
+            - model: deepseekv4-flash
+          algorithm:
+            type: router_dc
+            router_dc:
+              temperature: 0.07
+              dimension_size: 768
+              min_similarity: 0.3
+              use_query_contrastive: true
+              use_model_contrastive: true
+              require_descriptions: true
+              use_capabilities: false
+              semantic_view_compression:
+                revision: 'current-task-stable-units-v4-raw-key-hf022-daulet127-exact-b1024'
+                profile: multi_turn
+                tokenizer_revision: 'hf-tokenizers-0.22.0+daulet-v1.27.0:sha256:5b14c7584d507951e1723f53f4e82cc76db81b7c0df3dc3c48bed45954b0277c'
+                target_tokens: 512
+                max_tokens: 1024
+                max_bytes: 4096
+              embedding_cache:
+                address: embedding-cache:6379
+                db: 0
+                key_prefix: 'new-api:fixture:auto:routerdc:embedding:'
+                revision: 'mmbert-embed-32k-2d-matryoshka-layer22-d768-current-task-stable-units-v4-raw-key-hf022-daulet127-exact-b1024'
+                ttl_seconds: 2592000
+                dial_timeout_ms: 100
+                read_timeout_ms: 100
+                write_timeout_ms: 100
+
+global:
+  router:
+    streamed_body:
+      enabled: true
+      max_bytes: 134217728
+      timeout_sec: 300
+  services:
+    response_api:
+      enabled: true
+      store_backend: redis
+      ttl_seconds: 2592000
+      max_responses: 100000
+      redis:
+        address: redis:6379
+        db: 0
+        key_prefix: 'new-api:fixture:auto:response-state:'
+        pool_size: 4
+        min_idle_conns: 1
+        max_retries: 3
+        dial_timeout: 5
+        read_timeout: 3
+        write_timeout: 3
+    router_replay:
+      enabled: false
+  model_catalog:
+    embeddings:
+      semantic:
+        mmbert_model_path: models/mmbert-embed-32k-2d-matryoshka
+        use_cpu: true
+        embedding_config:
+          backend: candle
+          model_type: mmbert
+          preload_embeddings: true
+          target_dimension: 768
+          target_layer: 22
+          enable_soft_matching: true
+          top_k: 1
+          min_score_threshold: 0.3
+  stores:
+    response_cache:
+      enabled: false

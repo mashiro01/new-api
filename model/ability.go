@@ -61,13 +61,19 @@ func GetAllEnableAbilities() []Ability {
 }
 
 func getPriority(group string, model string, retry int) (int, error) {
+	return getPriorityExcluding(group, model, retry, nil)
+}
 
+func getPriorityExcluding(group string, model string, retry int, excluded []int) (int, error) {
 	var priorities []int
-	err := DB.Model(&Ability{}).
+	query := DB.Model(&Ability{}).
 		Select("DISTINCT(priority)").
-		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
-		Order("priority DESC").              // 按优先级降序排序
-		Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
+		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
+	if len(excluded) > 0 {
+		query = query.Not("channel_id IN ?", excluded)
+	}
+	err := query.Order("priority DESC"). // 按优先级降序排序
+						Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
 
 	if err != nil {
 		// 处理错误
@@ -91,10 +97,19 @@ func getPriority(group string, model string, retry int) (int, error) {
 }
 
 func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
+	return getChannelQueryExcluding(group, model, retry, nil)
+}
+
+func getChannelQueryExcluding(group string, model string, retry int, excluded []int) (*gorm.DB, error) {
 	maxPrioritySubQuery := DB.Model(&Ability{}).Select("MAX(priority)").Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
 	channelQuery := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = (?)", group, model, true, maxPrioritySubQuery)
+	if len(excluded) > 0 {
+		maxPrioritySubQuery = maxPrioritySubQuery.Not("channel_id IN ?", excluded)
+		channelQuery = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = (?)", group, model, true, maxPrioritySubQuery).
+			Not("channel_id IN ?", excluded)
+	}
 	if retry != 0 {
-		priority, err := getPriority(group, model, retry)
+		priority, err := getPriorityExcluding(group, model, retry, excluded)
 		if err != nil {
 			return nil, err
 		} else {
@@ -106,10 +121,24 @@ func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
 }
 
 func GetChannel(group string, model string, retry int, requestPath string) (*Channel, error) {
+	return GetChannelExcluding(group, model, retry, requestPath, nil)
+}
+
+func GetChannelExcluding(
+	group string,
+	model string,
+	retry int,
+	requestPath string,
+	excluded map[int]struct{},
+) (*Channel, error) {
 	var abilities []Ability
 
 	var err error = nil
-	channelQuery, err := getChannelQuery(group, model, retry)
+	excludedIDs := make([]int, 0, len(excluded))
+	for channelID := range excluded {
+		excludedIDs = append(excludedIDs, channelID)
+	}
+	channelQuery, err := getChannelQueryExcluding(group, model, retry, excludedIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +151,15 @@ func GetChannel(group string, model string, retry int, requestPath string) (*Cha
 		return nil, err
 	}
 	abilities = filterAbilitiesByRequestPathAndModel(abilities, requestPath, model)
+	if len(excluded) > 0 {
+		available := make([]Ability, 0, len(abilities))
+		for _, ability := range abilities {
+			if _, skip := excluded[ability.ChannelId]; !skip {
+				available = append(available, ability)
+			}
+		}
+		abilities = available
+	}
 	channel := Channel{}
 	if len(abilities) > 0 {
 		// Randomly choose one

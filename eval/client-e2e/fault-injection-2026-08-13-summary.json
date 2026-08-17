@@ -1,0 +1,15 @@
+{
+  "status": "pass",
+  "scope": "deterministic-controller-boundary",
+  "cases": [
+    {"fault": "429_before_output", "retry_allowed": true},
+    {"fault": "502_before_output", "retry_allowed": true},
+    {"fault": "empty_response_before_output", "retry_allowed": true},
+    {"fault": "sse_disconnect_before_first_event", "retry_allowed": true, "responses_spliced": false},
+    {"fault": "sse_disconnect_after_first_event", "retry_allowed": false, "responses_spliced": false},
+    {"fault": "malformed_sse_before_first_visible_event", "retry_allowed": true, "responses_spliced": false},
+    {"fault": "malformed_sse_after_first_visible_event", "retry_allowed": false, "responses_spliced": false},
+    {"fault": "client_cancel_before_output", "retry_allowed": false, "responses_spliced": false},
+    {"fault": "client_cancel_after_output", "retry_allowed": false, "responses_spliced": false}
+  ]
+}

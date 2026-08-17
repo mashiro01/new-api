@@ -71,8 +71,13 @@ type GeneralOpenAIRequest struct {
 	// 是否存储此次请求数据供 OpenAI 用于评估和优化产品
 	// 注意：默认允许透传，可通过 disable_store 禁用；禁用后可能导致 Codex 无法正常使用
 	Store json.RawMessage `json:"store,omitempty"`
+	// CacheControl is accepted by OpenRouter's Chat Completions dialect. It is
+	// preserved for native Chat requests and translated only for destinations
+	// with a documented equivalent.
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	// Used by OpenAI to cache responses for similar requests to optimize your cache hit rates. Replaces the user field
 	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
+	PromptCacheOptions   json.RawMessage `json:"prompt_cache_options,omitempty"`
 	PromptCacheRetention json.RawMessage `json:"prompt_cache_retention,omitempty"`
 	LogitBias            json.RawMessage `json:"logit_bias,omitempty"`
 	Metadata             json.RawMessage `json:"metadata,omitempty"`
@@ -301,8 +306,11 @@ func (r *GeneralOpenAIRequest) ParseInput() []string {
 }
 
 type Message struct {
-	Role             string          `json:"role"`
-	Content          any             `json:"content"`
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+	// Refusal is populated for assistant messages that contain a model safety
+	// refusal. It is a pointer so ordinary messages omit the field entirely.
+	Refusal          *string         `json:"refusal,omitempty"`
 	Name             *string         `json:"name,omitempty"`
 	Prefix           *bool           `json:"prefix,omitempty"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
@@ -467,6 +475,13 @@ func (m *Message) GetReasoningContent() string {
 	return *m.Reasoning
 }
 
+func (m *Message) GetRefusalContent() string {
+	if m == nil || m.Refusal == nil {
+		return ""
+	}
+	return *m.Refusal
+}
+
 func (m *Message) GetPrefix() bool {
 	if m.Prefix == nil {
 		return false
@@ -587,10 +602,16 @@ func (m *Message) ParseContent() []MediaContent {
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
-				contentList = append(contentList, MediaContent{
+				mediaContent := MediaContent{
 					Type: ContentTypeText,
 					Text: text,
-				})
+				}
+				if cacheControl, exists := contentItem["cache_control"]; exists {
+					if raw, err := kitutil.Marshal(cacheControl); err == nil {
+						mediaContent.CacheControl = raw
+					}
+				}
+				contentList = append(contentList, mediaContent)
 			}
 
 		case ContentTypeImageURL:
@@ -611,10 +632,16 @@ func (m *Message) ParseContent() []MediaContent {
 					temp.Url = url
 				}
 			}
-			contentList = append(contentList, MediaContent{
+			mediaContent := MediaContent{
 				Type:     ContentTypeImageURL,
 				ImageUrl: temp,
-			})
+			}
+			if cacheControl, exists := contentItem["cache_control"]; exists {
+				if raw, err := kitutil.Marshal(cacheControl); err == nil {
+					mediaContent.CacheControl = raw
+				}
+			}
+			contentList = append(contentList, mediaContent)
 
 		case ContentTypeInputAudio:
 			if audioData, ok := contentItem["input_audio"].(map[string]interface{}); ok {
@@ -859,14 +886,14 @@ type OpenAIResponsesRequest struct {
 	Include json.RawMessage `json:"include,omitempty"`
 	// 在后台运行推理，暂时还不支持依赖的接口
 	// Background         json.RawMessage `json:"background,omitempty"`
-	Conversation       json.RawMessage `json:"conversation,omitempty"`
-	ContextManagement  json.RawMessage `json:"context_management,omitempty"`
-	Instructions       json.RawMessage `json:"instructions,omitempty"`
-	MaxOutputTokens    *uint           `json:"max_output_tokens,omitempty"`
-	TopLogProbs        *int            `json:"top_logprobs,omitempty"`
-	Metadata           json.RawMessage `json:"metadata,omitempty"`
-	Moderation         json.RawMessage `json:"moderation,omitempty"`
-	ParallelToolCalls  json.RawMessage `json:"parallel_tool_calls,omitempty"`
+	Conversation      json.RawMessage `json:"conversation,omitempty"`
+	ContextManagement json.RawMessage `json:"context_management,omitempty"`
+	Instructions      json.RawMessage `json:"instructions,omitempty"`
+	MaxOutputTokens   *uint           `json:"max_output_tokens,omitempty"`
+	TopLogProbs       *int            `json:"top_logprobs,omitempty"`
+	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	Moderation        json.RawMessage `json:"moderation,omitempty"`
+	ParallelToolCalls json.RawMessage `json:"parallel_tool_calls,omitempty"`
 	// FrequencyPenalty/PresencePenalty are not part of the official OpenAI
 	// Responses API; they are forwarded verbatim for OpenAI-compatible upstreams
 	// (e.g. vLLM) that accept them.

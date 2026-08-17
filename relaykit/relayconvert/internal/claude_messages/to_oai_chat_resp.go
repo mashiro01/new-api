@@ -48,6 +48,9 @@ func StreamResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.ChatCo
 			if claudeResponse.ContentBlock.Type == "text" && claudeResponse.ContentBlock.Text != nil {
 				choice.Delta.SetContentString(*claudeResponse.ContentBlock.Text)
 			}
+			if claudeResponse.ContentBlock.Type == "refusal" && claudeResponse.ContentBlock.Refusal != "" {
+				choice.Delta.Refusal = &claudeResponse.ContentBlock.Refusal
+			}
 			if claudeResponse.ContentBlock.Type == "tool_use" {
 				tools = append(tools, dto.ToolCallResponse{
 					Index: kitutil.GetPointer(fcIdx),
@@ -66,6 +69,12 @@ func StreamResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.ChatCo
 		if claudeResponse.Delta != nil {
 			choice.Delta.Content = claudeResponse.Delta.Text
 			switch claudeResponse.Delta.Type {
+			case "refusal_delta":
+				refusal := claudeResponse.Delta.Refusal
+				if refusal == "" {
+					refusal = claudeResponse.Delta.GetText()
+				}
+				choice.Delta.Refusal = &refusal
 			case "input_json_delta":
 				tools = append(tools, dto.ToolCallResponse{
 					Type:  "function",
@@ -111,6 +120,7 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 	}
 	var responseText string
 	var responseThinking string
+	var responseRefusal string
 	if len(claudeResponse.Content) > 0 {
 		responseText = claudeResponse.Content[0].GetText()
 		if claudeResponse.Content[0].Thinking != nil {
@@ -139,6 +149,11 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 			}
 		case "text":
 			responseText = message.GetText()
+		case "refusal":
+			responseRefusal = message.Refusal
+			if responseRefusal == "" {
+				responseRefusal = message.GetText()
+			}
 		}
 	}
 	choice := dto.OpenAITextResponseChoice{
@@ -157,6 +172,9 @@ func ResponseClaude2OpenAI(claudeResponse *dto.ClaudeResponse) *dto.OpenAITextRe
 	}
 	if thinkingContent != "" {
 		choice.Message.ReasoningContent = &thinkingContent
+	}
+	if responseRefusal != "" {
+		choice.Message.Refusal = &responseRefusal
 	}
 	fullTextResponse.Model = claudeResponse.Model
 	choices = append(choices, choice)

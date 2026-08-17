@@ -1,0 +1,237 @@
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 58d7b129..0203f94f 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -730,8 +730,47 @@ func (r *RouterDCSelector) runSemanticChunkBatches(batches []*routerDCEmbeddingB
+ 
+ func (r *RouterDCSelector) runSemanticChunkBatch(batch *routerDCEmbeddingBatch) error {
+ 	texts := make([]string, len(batch.flights))
++	digests := make([][sha256.Size]byte, len(batch.flights))
+ 	for i, flight := range batch.flights {
+ 		texts[i] = flight.text
++		digests[i] = flight.digest
++	}
++
++	var releaseLease func(context.Context) error
++	if coordinator, ok := r.semanticChunkL2.(semanticEmbeddingBatchCoordinator); ok {
++		cached, release, err := coordinator.WaitOrAcquire(batch.ctx, digests)
++		if err != nil {
++			if batch.ctx.Err() != nil {
++				r.completeSemanticChunkBatch(batch, nil, batch.ctx.Err(), 0, false)
++				return batch.ctx.Err()
++			}
++			RecordRouterDCSemanticChunkCache("l2_coordination_error")
++			logging.ComponentWarnEvent("selection", "router_dc_embedding_coordination_failed", map[string]interface{}{
++				"error": err.Error(),
++			})
++		} else if len(cached) == len(digests) {
++			embeddings := make([][]float32, len(digests))
++			for i, digest := range digests {
++				embeddings[i] = cached[digest]
++				RecordRouterDCSemanticChunkCache("l2_shared")
++			}
++			r.completeSemanticChunkBatch(batch, embeddings, nil, 0, false)
++			return nil
++		} else {
++			releaseLease = release
++		}
++	}
++	if releaseLease != nil {
++		defer func() {
++			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(batch.ctx), time.Second)
++			defer cancel()
++			if err := releaseLease(releaseCtx); err != nil {
++				RecordRouterDCSemanticChunkCache("l2_coordination_error")
++				logging.ComponentWarnEvent("selection", "router_dc_embedding_lease_release_failed", map[string]interface{}{
++					"error": err.Error(),
++				})
++			}
++		}()
+ 	}
+ 
+ 	embeddingStarted := time.Now()
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+index c9ce21d5..498b88b1 100644
+--- a/src/semantic-router/pkg/selection/router_dc_conversation_test.go
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -36,6 +36,15 @@ type routerDCTestSemanticCache struct {
+ 	setOnce   sync.Once
+ }
+ 
++type routerDCTestCoordinatedCache struct {
++	*routerDCTestSemanticCache
++	waitOrAcquire func(context.Context, [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, func(context.Context) error, error)
++}
++
++func (c *routerDCTestCoordinatedCache) WaitOrAcquire(ctx context.Context, digests [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, func(context.Context) error, error) {
++	return c.waitOrAcquire(ctx, digests)
++}
++
+ func (c *routerDCTestSemanticCache) GetMany(_ context.Context, digests [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, error) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+@@ -405,6 +414,56 @@ func TestRouterDCStoresComputedEmbeddingInL2(t *testing.T) {
+ 	cache.mu.Unlock()
+ }
+ 
++func TestRouterDCUsesEmbeddingProducedByAnotherReplica(t *testing.T) {
++	const chunk = "shared cold batch"
++	digest := sha256.Sum256([]byte(chunk))
++	cache := &routerDCTestCoordinatedCache{
++		routerDCTestSemanticCache: &routerDCTestSemanticCache{},
++		waitOrAcquire: func(context.Context, [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, func(context.Context) error, error) {
++			return map[[sha256.Size]byte][]float32{digest: {0.3, 0.7}}, nil, nil
++		},
++	}
++	selector := NewRouterDCSelector(nil)
++	selector.SetSemanticEmbeddingCache(cache)
++	var providerCalls atomic.Int32
++	setRouterDCTestEmbeddingProvider(t, selector, func(context.Context, string) ([]float32, error) {
++		providerCalls.Add(1)
++		return []float32{1, 0}, nil
++	})
++
++	embedding, err := selector.embedSemanticChunk(t.Context(), chunk)
++
++	require.NoError(t, err)
++	assert.Equal(t, []float32{0.3, 0.7}, embedding)
++	assert.Zero(t, providerCalls.Load())
++}
++
++func TestRouterDCReleasesEmbeddingLeaseAfterPublishingResult(t *testing.T) {
++	released := make(chan struct{})
++	cache := &routerDCTestCoordinatedCache{
++		routerDCTestSemanticCache: &routerDCTestSemanticCache{},
++		waitOrAcquire: func(context.Context, [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, func(context.Context) error, error) {
++			return nil, func(context.Context) error {
++				close(released)
++				return nil
++			}, nil
++		},
++	}
++	selector := NewRouterDCSelector(nil)
++	selector.SetSemanticEmbeddingCache(cache)
++	setRouterDCTestEmbeddingProvider(t, selector, func(context.Context, string) ([]float32, error) {
++		return []float32{1, 0}, nil
++	})
++
++	_, err := selector.embedSemanticChunk(t.Context(), "lease owner chunk")
++	require.NoError(t, err)
++	select {
++	case <-released:
++	case <-time.After(time.Second):
++		t.Fatal("embedding lease was not released")
++	}
++}
++
+ func TestRouterDCLeaderCancellationDoesNotCancelSharedEmbedding(t *testing.T) {
+ 	selector := NewRouterDCSelector(nil)
+ 	var calls atomic.Int32
+diff --git a/src/semantic-router/pkg/selection/router_dc_embedding_cache.go b/src/semantic-router/pkg/selection/router_dc_embedding_cache.go
+index 4a83737a..587ef347 100644
+--- a/src/semantic-router/pkg/selection/router_dc_embedding_cache.go
++++ b/src/semantic-router/pkg/selection/router_dc_embedding_cache.go
+@@ -1,12 +1,15 @@
+ package selection
+ 
+ import (
++	"bytes"
+ 	"context"
++	"crypto/rand"
+ 	"crypto/sha256"
+ 	"encoding/binary"
+ 	"encoding/hex"
+ 	"fmt"
+ 	"math"
++	"sort"
+ 	"strings"
+ 	"time"
+ 
+@@ -19,6 +22,24 @@ type SemanticEmbeddingCache interface {
+ 	SetMany(context.Context, map[[sha256.Size]byte][]float32) error
+ }
+ 
++type semanticEmbeddingBatchCoordinator interface {
++	WaitOrAcquire(context.Context, [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, func(context.Context) error, error)
++}
++
++const (
++	semanticEmbeddingLeaseTTL = 5 * time.Minute
++	semanticEmbeddingWaitMax  = 5 * time.Second
++	semanticEmbeddingPollMin  = 20 * time.Millisecond
++	semanticEmbeddingPollMax  = 250 * time.Millisecond
++)
++
++var releaseSemanticEmbeddingLease = redis.NewScript(`
++if redis.call('GET', KEYS[1]) == ARGV[1] then
++  return redis.call('DEL', KEYS[1])
++end
++return 0
++`)
++
+ type semanticEmbeddingCacheScopeKey struct{}
+ 
+ func withSemanticEmbeddingCacheScope(ctx context.Context, scope string) context.Context {
+@@ -90,6 +111,62 @@ func (c *redisSemanticEmbeddingCache) key(digest [sha256.Size]byte) string {
+ 	return c.keyPrefix + hex.EncodeToString(digest[:])
+ }
+ 
++func (c *redisSemanticEmbeddingCache) WaitOrAcquire(ctx context.Context, digests [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, func(context.Context) error, error) {
++	cached, err := c.GetMany(ctx, digests)
++	if err != nil || len(cached) == len(digests) {
++		return cached, nil, err
++	}
++	lockKey := c.batchLockKey(digests)
++	tokenBytes := make([]byte, 16)
++	if _, err := rand.Read(tokenBytes); err != nil {
++		return nil, nil, fmt.Errorf("create router_dc embedding lease token: %w", err)
++	}
++	token := hex.EncodeToString(tokenBytes)
++	acquired, err := c.client.SetNX(ctx, lockKey, token, semanticEmbeddingLeaseTTL).Result()
++	if err != nil {
++		return nil, nil, err
++	}
++	if acquired {
++		release := func(releaseCtx context.Context) error {
++			return releaseSemanticEmbeddingLease.Run(releaseCtx, c.client, []string{lockKey}, token).Err()
++		}
++		return cached, release, nil
++	}
++
++	waitTimer := time.NewTimer(semanticEmbeddingWaitMax)
++	defer waitTimer.Stop()
++	pollDelay := semanticEmbeddingPollMin
++	pollTimer := time.NewTimer(pollDelay)
++	defer pollTimer.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return nil, nil, ctx.Err()
++		case <-waitTimer.C:
++			return nil, nil, nil
++		case <-pollTimer.C:
++			cached, err = c.GetMany(ctx, digests)
++			if err != nil || len(cached) == len(digests) {
++				return cached, nil, err
++			}
++			pollDelay = min(pollDelay*2, semanticEmbeddingPollMax)
++			pollTimer.Reset(pollDelay)
++		}
++	}
++}
++
++func (c *redisSemanticEmbeddingCache) batchLockKey(digests [][sha256.Size]byte) string {
++	ordered := append([][sha256.Size]byte(nil), digests...)
++	sort.Slice(ordered, func(i, j int) bool {
++		return bytes.Compare(ordered[i][:], ordered[j][:]) < 0
++	})
++	hash := sha256.New()
++	for _, digest := range ordered {
++		hash.Write(digest[:])
++	}
++	return c.keyPrefix + "flight:" + hex.EncodeToString(hash.Sum(nil))
++}
++
+ func (c *redisSemanticEmbeddingCache) GetMany(ctx context.Context, digests [][sha256.Size]byte) (map[[sha256.Size]byte][]float32, error) {
+ 	if len(digests) == 0 {
+ 		return map[[sha256.Size]byte][]float32{}, nil

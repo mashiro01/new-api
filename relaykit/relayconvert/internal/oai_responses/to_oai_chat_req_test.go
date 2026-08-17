@@ -97,7 +97,7 @@ func TestResponsesRequestToChatCompletionsRequestMultimodalInput(t *testing.T) {
 				"content": []map[string]any{
 					{"type": "input_text", "text": "look"},
 					{"type": "input_image", "image_url": "https://example.test/a.png", "detail": "low"},
-					{"type": "input_file", "file_id": "file_1", "filename": "a.txt"},
+					{"type": "input_file", "file_id": "file_1", "filename": "a.txt", "file_data": "ZmFrZQ=="},
 					{"type": "input_audio", "input_audio": map[string]any{"data": "abc", "format": "wav"}},
 					{"type": "input_video", "video_url": map[string]any{"url": "https://example.test/v.mp4"}},
 				},
@@ -114,12 +114,41 @@ func TestResponsesRequestToChatCompletionsRequestMultimodalInput(t *testing.T) {
 	assert.Equal(t, "look", parts[0].Text)
 	assert.Equal(t, dto.ContentTypeImageURL, parts[1].Type)
 	assert.Equal(t, "https://example.test/a.png", parts[1].GetImageMedia().Url)
+	assert.Equal(t, "low", parts[1].GetImageMedia().Detail)
 	assert.Equal(t, dto.ContentTypeFile, parts[2].Type)
 	assert.Equal(t, "file_1", parts[2].GetFile().FileId)
+	assert.Equal(t, "a.txt", parts[2].GetFile().FileName)
+	assert.Equal(t, "ZmFrZQ==", parts[2].GetFile().FileData)
 	assert.Equal(t, dto.ContentTypeInputAudio, parts[3].Type)
 	assert.Equal(t, "wav", parts[3].GetInputAudio().Format)
 	assert.Equal(t, dto.ContentTypeVideoUrl, parts[4].Type)
 	assert.Equal(t, "https://example.test/v.mp4", parts[4].GetVideoUrl().Url)
+}
+
+func TestResponsesRequestToChatCompletionsRequestRejectsUnknownContentPart(t *testing.T) {
+	_, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+		Model: "gpt-test",
+		Input: mustRawMessage(t, []map[string]any{{
+			"role": "user",
+			"content": []map[string]any{{
+				"type": "input_archive",
+			}},
+		}}),
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "input_archive")
+}
+
+func TestResponsesRequestToChatCompletionsRequestRejectsMalformedContentPart(t *testing.T) {
+	_, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+		Model: "gpt-test",
+		Input: mustRawMessage(t, []map[string]any{{
+			"role":    "user",
+			"content": []any{"unexpected scalar"},
+		}}),
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "content part")
 }
 
 func TestResponsesRequestToChatCompletionsRequestAssistantTextAndFunctionCallCoexist(t *testing.T) {

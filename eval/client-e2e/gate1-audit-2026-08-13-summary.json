@@ -1,0 +1,21 @@
+{
+  "status": "pass",
+  "audited_requests": 15,
+  "passed_requests": 15,
+  "failed_requests": 0,
+  "checks": {
+    "admin_auto_route_present": {"passed": 15, "failed": 0},
+    "admin_usage_billing_path_present": {"passed": 15, "failed": 0},
+    "attempt_chain_present": {"passed": 15, "failed": 0},
+    "log_public_model": {"passed": 15, "failed": 0},
+    "log_quota_non_negative": {"passed": 15, "failed": 0},
+    "log_usage_non_negative": {"passed": 15, "failed": 0},
+    "request_id_unique": {"passed": 15, "failed": 0},
+    "result_status_pass": {"passed": 15, "failed": 0},
+    "runner_public_model": {"passed": 15, "failed": 0},
+    "runner_usage_non_negative": {"passed": 15, "failed": 0},
+    "retry_after_output_zero": {"passed": 15, "failed": 0},
+    "single_consume_log": {"passed": 15, "failed": 0}
+  },
+  "failures": []
+}

@@ -62,7 +62,9 @@ func OpenAIResponsesRequestToClaudeMessages(c context.Context, info convmeta.Met
 	if toolChoice != nil || RawJSONPresent(req.ParallelToolCalls) {
 		claudeRequest.ToolChoice = sharedclaude.MapOpenAIToolChoice(toolChoice, ParallelToolCalls(req.ParallelToolCalls))
 	}
-	applyResponsesReasoningToClaude(req, claudeRequest)
+	if err := applyResponsesReasoningToClaude(req, claudeRequest); err != nil {
+		return nil, err
+	}
 
 	systemMessages := make([]dto.ClaudeMediaMessage, 0)
 	if RawJSONPresent(req.Instructions) {
@@ -91,7 +93,7 @@ func OpenAIResponsesRequestToClaudeMessages(c context.Context, info convmeta.Met
 			claudeRequest.Messages = appendClaudeToolUse(claudeRequest.Messages, responsesFunctionCallItemToClaudeToolUse(item, "input"))
 		case ResponsesInputTypeFunctionCallOutput, ResponsesInputTypeCustomToolOutput:
 			claudeRequest.Messages = appendClaudeToolResult(claudeRequest.Messages, responsesFunctionOutputItemToClaudeToolResult(item))
-		default:
+		case "", "message":
 			role := responsesClaudeRole(item)
 			parts, err := responsesInputContentToClaudeMediaMessages(c, item["content"])
 			if err != nil {
@@ -101,18 +103,12 @@ func OpenAIResponsesRequestToClaudeMessages(c context.Context, info convmeta.Met
 				systemMessages = append(systemMessages, parts...)
 				continue
 			}
-			if len(parts) == 0 {
-				parts = []dto.ClaudeMediaMessage{
-					{
-						Type: "text",
-						Text: kitutil.GetPointer("..."),
-					},
-				}
-			}
 			claudeRequest.Messages = append(claudeRequest.Messages, dto.ClaudeMessage{
 				Role:    role,
 				Content: parts,
 			})
+		default:
+			return nil, fmt.Errorf("unsupported Responses input item type %q", itemType)
 		}
 	}
 
@@ -160,25 +156,21 @@ func responsesFunctionParametersToClaudeInputSchema(parameters any) map[string]i
 	}
 }
 
-func applyResponsesReasoningToClaude(req *dto.OpenAIResponsesRequest, claudeRequest *dto.ClaudeRequest) {
-	effort := ReasoningEffort(req)
-	switch effort {
-	case "low":
-		claudeRequest.Thinking = &dto.Thinking{
-			Type:         "enabled",
-			BudgetTokens: kitutil.GetPointer(1280),
-		}
-	case "medium":
-		claudeRequest.Thinking = &dto.Thinking{
-			Type:         "enabled",
-			BudgetTokens: kitutil.GetPointer(2048),
-		}
-	case "high":
-		claudeRequest.Thinking = &dto.Thinking{
-			Type:         "enabled",
-			BudgetTokens: kitutil.GetPointer(4096),
+func applyResponsesReasoningToClaude(req *dto.OpenAIResponsesRequest, claudeRequest *dto.ClaudeRequest) error {
+	if effort := ReasoningEffort(req); effort != "" {
+		if err := sharedclaude.ApplyReasoningControls(claudeRequest, effort); err != nil {
+			return err
 		}
 	}
+	if !RawJSONPresent(req.EnableThinking) {
+		return nil
+	}
+
+	var enabled bool
+	if err := kitutil.Unmarshal(req.EnableThinking, &enabled); err != nil {
+		return fmt.Errorf("decode enable_thinking: %w", err)
+	}
+	return sharedclaude.ApplyThinkingControl(claudeRequest, fmt.Sprintf("%t", enabled))
 }
 
 func responsesInputContentToClaudeMediaMessages(c context.Context, content any) ([]dto.ClaudeMediaMessage, error) {
@@ -199,28 +191,54 @@ func responsesInputContentToClaudeMediaMessages(c context.Context, content any) 
 					Text: kitutil.GetPointer(text),
 				})
 			}
-		case "input_image", "input_file", "input_audio", "input_video":
+		case "input_image":
 			source := ContentPartToFileSource(contentPart)
 			if source == nil {
-				continue
+				return nil, fmt.Errorf("Responses input_image source cannot be resolved")
 			}
 			base64Data, mimeType, err := relaymedia.ResolveBase64Data(c, source, "formatting Responses input for Claude")
 			if err != nil {
 				return nil, fmt.Errorf("get file data failed: %s", err.Error())
 			}
+			if strings.TrimSpace(base64Data) == "" || strings.TrimSpace(mimeType) == "" {
+				return nil, fmt.Errorf("Responses input_image resolver returned incomplete media data")
+			}
 			claudePart := dto.ClaudeMediaMessage{
+				Type: "image",
 				Source: &dto.ClaudeMessageSource{
 					Type:      "base64",
 					MediaType: mimeType,
 					Data:      base64Data,
 				},
 			}
-			if strings.HasPrefix(mimeType, "application/pdf") {
-				claudePart.Type = "document"
-			} else {
-				claudePart.Type = "image"
-			}
 			parts = append(parts, claudePart)
+		case "input_file":
+			source := ContentPartToFileSource(contentPart)
+			if source == nil {
+				return nil, fmt.Errorf("Responses input_file source cannot be resolved; file_id-only inputs are unsupported")
+			}
+			base64Data, mimeType, err := relaymedia.ResolveBase64Data(c, source, "formatting Responses input for Claude")
+			if err != nil {
+				return nil, fmt.Errorf("get file data failed: %s", err.Error())
+			}
+			if strings.TrimSpace(base64Data) == "" || strings.TrimSpace(mimeType) == "" {
+				return nil, fmt.Errorf("Responses input_file resolver returned incomplete media data")
+			}
+			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "application/pdf") {
+				return nil, fmt.Errorf("Responses input_file MIME type %q is not supported by Claude", mimeType)
+			}
+			parts = append(parts, dto.ClaudeMediaMessage{
+				Type: "document",
+				Source: &dto.ClaudeMessageSource{
+					Type:      "base64",
+					MediaType: mimeType,
+					Data:      base64Data,
+				},
+			})
+		case "input_audio", "input_video":
+			return nil, fmt.Errorf("Responses %s is not supported by Claude request conversion", partType)
+		default:
+			return nil, fmt.Errorf("unsupported Responses content part type %q", partType)
 		}
 	}
 	return parts, nil

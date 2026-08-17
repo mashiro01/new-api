@@ -1,0 +1,463 @@
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification.go b/src/semantic-router/pkg/extproc/req_filter_classification.go
+index a59d5b2..500b365 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification.go
+@@ -231,6 +231,14 @@ func (r *OpenAIRouter) buildSelectionContext(
+ 	latencyAwareTPOTPercentile, latencyAwareTTFTPercentile := r.getLatencyAwarePercentiles(algorithm)
+ 
+ 	sessionID, userID, conversationHistory := r.extractSessionContext(reqCtx)
++	if reqCtx != nil && len(reqCtx.OriginalRequestBody) > 0 {
++		// Routing runs before the SDK request parser populates
++		// ChatCompletionMessages. Use the immutable canonical body so semantic
++		// selectors receive the complete request (all roles, tool calls, tool
++		// results, and protocol-specific fields) instead of only the last user
++		// message. RouterDC performs bounded chunking without truncating it.
++		conversationHistory = []string{semanticRoutingView(reqCtx.OriginalRequestBody)}
++	}
+ 	var recipeName config.RecipeName
+ 	if reqCtx != nil {
+ 		recipeName = reqCtx.Routing.RecipeName()
+diff --git a/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go b/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
+index bfcfd07..bf6a616 100644
+--- a/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
++++ b/src/semantic-router/pkg/extproc/req_filter_classification_selection_test.go
+@@ -437,3 +437,33 @@ func TestBuildSelectionContextMarksPreviousResponseIDAsNonPortableContext(t *tes
+ 		t.Fatalf("expected provider-state phase for previous_response_id, got %q", got)
+ 	}
+ }
++
++func TestBuildSelectionContextUsesCompleteCanonicalRequestForSemanticRouting(t *testing.T) {
++	router := &OpenAIRouter{Config: &config.RouterConfig{}}
++	body := []byte(`{"model":"coding-auto","messages":[{"role":"system","content":"billing invariants"},{"role":"user","content":"audit settlement"},{"role":"assistant","content":"inspecting"},{"role":"user","content":"Continue."}],"tools":[{"type":"function","function":{"name":"run_tests"}}]}`)
++	reqCtx := &RequestContext{OriginalRequestBody: body}
++
++	selCtx := router.buildSelectionContext(
++		[]config.ModelRef{{Model: "model-a"}, {Model: "model-b"}},
++		"agentic",
++		"Continue.",
++		nil,
++		"",
++		nil,
++		reqCtx,
++	)
++
++	if len(selCtx.ConversationHistory) != 1 {
++		t.Fatalf("conversation history entries = %d, want 1", len(selCtx.ConversationHistory))
++	}
++	view := selCtx.ConversationHistory[0]
++	for _, want := range []string{
++		"messages.role: system", "messages.content: billing invariants",
++		"messages.role: user", "messages.content: Continue.",
++		"tools.function.name: run_tests",
++	} {
++		if !strings.Contains(view, want) {
++			t.Fatalf("semantic routing view does not contain %q: %q", want, view)
++		}
++	}
++}
+diff --git a/src/semantic-router/pkg/selection/router_dc.go b/src/semantic-router/pkg/selection/router_dc.go
+index 80eb8d7..66d1e54 100644
+--- a/src/semantic-router/pkg/selection/router_dc.go
++++ b/src/semantic-router/pkg/selection/router_dc.go
+@@ -18,15 +18,22 @@ package selection
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"fmt"
+ 	"math"
+ 	"strings"
+ 	"sync"
++	"unicode/utf8"
+ 
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/config"
+ 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/observability/logging"
+ )
+ 
++const (
++	routerDCSemanticChunkBytes = 24 * 1024
++	routerDCSemanticCacheSize  = 2048
++)
++
+ // RouterDCConfig configures the RouterDC dual-contrastive selector
+ // Based on arXiv:2409.19886 - Query-Based Router by Dual Contrastive Learning
+ type RouterDCConfig struct {
+@@ -89,6 +96,10 @@ type RouterDCSelector struct {
+ 
+ 	// Embedding provider function (injected dependency)
+ 	embeddingFunc func(text string) ([]float32, error)
++
++	semanticChunkMu         sync.RWMutex
++	semanticChunkEmbeddings map[[sha256.Size]byte][]float32
++	semanticChunkFIFO       [][sha256.Size]byte
+ }
+ 
+ // NewRouterDCSelector creates a new RouterDC-based selector
+@@ -97,9 +108,11 @@ func NewRouterDCSelector(cfg *RouterDCConfig) *RouterDCSelector {
+ 		cfg = DefaultRouterDCConfig()
+ 	}
+ 	return &RouterDCSelector{
+-		config:          cfg,
+-		modelEmbeddings: make(map[string][]float32),
+-		affinityMatrix:  make(map[string]map[string]float64),
++		config:                  cfg,
++		modelEmbeddings:         make(map[string][]float32),
++		affinityMatrix:          make(map[string]map[string]float64),
++		semanticChunkEmbeddings: make(map[[sha256.Size]byte][]float32),
++		semanticChunkFIFO:       make([][sha256.Size]byte, 0, routerDCSemanticCacheSize),
+ 	}
+ }
+ 
+@@ -111,6 +124,10 @@ func (r *RouterDCSelector) Method() SelectionMethod {
+ // SetEmbeddingFunc sets the function used to compute embeddings
+ func (r *RouterDCSelector) SetEmbeddingFunc(f func(text string) ([]float32, error)) {
+ 	r.embeddingFunc = f
++	r.semanticChunkMu.Lock()
++	clear(r.semanticChunkEmbeddings)
++	r.semanticChunkFIFO = r.semanticChunkFIFO[:0]
++	r.semanticChunkMu.Unlock()
+ }
+ 
+ // InitializeModelEmbeddings sets up model capability embeddings
+@@ -250,7 +267,9 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 		return nil, err
+ 	}
+ 
+-	// Get or compute query embedding
++	// Get or compute the full-conversation embedding. The embedding model has a
++	// bounded input window, so long conversations are embedded in deterministic
++	// chunks and pooled instead of silently routing on only the last user turn.
+ 	queryEmbedding := selCtx.QueryEmbedding
+ 	if queryEmbedding == nil {
+ 		if r.embeddingFunc == nil {
+@@ -258,7 +277,7 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 		}
+ 
+ 		var err error
+-		queryEmbedding, err = r.embeddingFunc(selCtx.Query)
++		queryEmbedding, err = r.embedSemanticConversation(selCtx.ConversationHistory, selCtx.Query)
+ 		if err != nil {
+ 			return r.defaultSelection(selCtx, fmt.Sprintf("embedding error: %v", err))
+ 		}
+@@ -328,6 +347,118 @@ func (r *RouterDCSelector) Select(ctx context.Context, selCtx *SelectionContext)
+ 	}, nil
+ }
+ 
++// embedSemanticConversation embeds every non-empty message in the routing view.
++// Chunk embeddings are byte-weighted and normalized so a 256k virtual context
++// remains fully represented without exceeding mmBERT's per-call context limit.
++func (r *RouterDCSelector) embedSemanticConversation(history []string, query string) ([]float32, error) {
++	var text strings.Builder
++	messages := make([]string, 0, len(history)+1)
++	messages = append(messages, history...)
++	messages = append(messages, query)
++	for _, message := range messages {
++		message = strings.TrimSpace(message)
++		if message == "" {
++			continue
++		}
++		if text.Len() > 0 {
++			text.WriteString("\n\n--- next message ---\n\n")
++		}
++		text.WriteString(message)
++	}
++
++	chunks := splitSemanticRoutingText(text.String(), routerDCSemanticChunkBytes)
++	if len(chunks) == 0 {
++		return r.embeddingFunc(query)
++	}
++
++	var pooled []float64
++	var totalWeight float64
++	for _, chunk := range chunks {
++		embedding, err := r.embedSemanticChunk(chunk)
++		if err != nil {
++			return nil, err
++		}
++		if len(pooled) == 0 {
++			pooled = make([]float64, len(embedding))
++		} else if len(embedding) != len(pooled) {
++			return nil, fmt.Errorf("embedding dimension changed from %d to %d", len(pooled), len(embedding))
++		}
++		weight := float64(len(chunk))
++		for i, value := range embedding {
++			pooled[i] += float64(value) * weight
++		}
++		totalWeight += weight
++	}
++
++	result := make([]float32, len(pooled))
++	var norm float64
++	for i, value := range pooled {
++		result[i] = float32(value / totalWeight)
++		norm += float64(result[i]) * float64(result[i])
++	}
++	if norm == 0 {
++		return result, nil
++	}
++	norm = math.Sqrt(norm)
++	for i := range result {
++		result[i] = float32(float64(result[i]) / norm)
++	}
++	return result, nil
++}
++
++// embedSemanticChunk reuses immutable embeddings for unchanged semantic-view
++// chunks. Agent requests append to a stable prefix, so this avoids re-encoding
++// every completed prefix chunk on each tool turn while preserving the complete
++// semantic view.
++func (r *RouterDCSelector) embedSemanticChunk(chunk string) ([]float32, error) {
++	digest := sha256.Sum256([]byte(chunk))
++	r.semanticChunkMu.RLock()
++	embedding, ok := r.semanticChunkEmbeddings[digest]
++	r.semanticChunkMu.RUnlock()
++	if ok {
++		return embedding, nil
++	}
++
++	embedding, err := r.embeddingFunc(chunk)
++	if err != nil {
++		return nil, err
++	}
++
++	r.semanticChunkMu.Lock()
++	if cached, exists := r.semanticChunkEmbeddings[digest]; exists {
++		r.semanticChunkMu.Unlock()
++		return cached, nil
++	}
++	if len(r.semanticChunkFIFO) == routerDCSemanticCacheSize {
++		delete(r.semanticChunkEmbeddings, r.semanticChunkFIFO[0])
++		copy(r.semanticChunkFIFO, r.semanticChunkFIFO[1:])
++		r.semanticChunkFIFO = r.semanticChunkFIFO[:len(r.semanticChunkFIFO)-1]
++	}
++	r.semanticChunkEmbeddings[digest] = embedding
++	r.semanticChunkFIFO = append(r.semanticChunkFIFO, digest)
++	r.semanticChunkMu.Unlock()
++	return embedding, nil
++}
++
++func splitSemanticRoutingText(text string, maxBytes int) []string {
++	if text == "" || maxBytes <= 0 {
++		return nil
++	}
++	chunks := make([]string, 0, len(text)/maxBytes+1)
++	for len(text) > maxBytes {
++		end := maxBytes
++		for end > 0 && !utf8.RuneStart(text[end]) {
++			end--
++		}
++		chunks = append(chunks, text[:end])
++		text = text[end:]
++	}
++	if text != "" {
++		chunks = append(chunks, text)
++	}
++	return chunks
++}
++
+ // UpdateFeedback updates model-query affinity based on feedback
+ func (r *RouterDCSelector) UpdateFeedback(ctx context.Context, feedback *Feedback) error {
+ 	if err := normalizeWinnerFeedback(feedback); err != nil {
+diff --git a/src/semantic-router/pkg/extproc/semantic_routing_view.go b/src/semantic-router/pkg/extproc/semantic_routing_view.go
+new file mode 100644
+index 0000000..2b36b77
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/semantic_routing_view.go
+@@ -0,0 +1,50 @@
++package extproc
++
++import (
++	"strings"
++
++	"github.com/tidwall/gjson"
++)
++
++// semanticRoutingView preserves every value in the canonical request while
++// removing JSON punctuation that has no routing meaning. Object keys and array
++// order remain visible, so roles, tool schemas, protocol controls, thinking,
++// effort, and cache fields all contribute to semantic selection.
++func semanticRoutingView(body []byte) string {
++	if len(body) == 0 || !gjson.ValidBytes(body) {
++		return string(body)
++	}
++	var view strings.Builder
++	appendSemanticJSON(&view, "", gjson.ParseBytes(body))
++	if view.Len() == 0 {
++		return string(body)
++	}
++	return view.String()
++}
++
++func appendSemanticJSON(view *strings.Builder, path string, value gjson.Result) {
++	if value.IsObject() {
++		value.ForEach(func(key, child gjson.Result) bool {
++			childPath := key.String()
++			if path != "" {
++				childPath = path + "." + childPath
++			}
++			appendSemanticJSON(view, childPath, child)
++			return true
++		})
++		return
++	}
++	if value.IsArray() {
++		value.ForEach(func(_, child gjson.Result) bool {
++			appendSemanticJSON(view, path, child)
++			return true
++		})
++		return
++	}
++	if path != "" {
++		view.WriteString(path)
++		view.WriteString(": ")
++	}
++	view.WriteString(value.String())
++	view.WriteByte('\n')
++}
+diff --git a/src/semantic-router/pkg/extproc/semantic_routing_view_test.go b/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
+new file mode 100644
+index 0000000..b8cfe99
+--- /dev/null
++++ b/src/semantic-router/pkg/extproc/semantic_routing_view_test.go
+@@ -0,0 +1,42 @@
++package extproc
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestSemanticRoutingViewPreservesProtocolControlsAndOrder(t *testing.T) {
++	body := []byte(`{"model":"coding-auto","messages":[{"role":"system","content":"规则"},{"role":"user","content":"rename tmp"},{"role":"assistant","tool_calls":[{"function":{"name":"edit","arguments":"{\"path\":\"main.go\"}"}}]},{"role":"tool","content":"done"},{"role":"user","content":"Continue."}],"tools":[{"function":{"name":"edit","parameters":{"type":"object"}}}],"reasoning":{"effort":"high"},"cache_control":{"type":"ephemeral"}}`)
++
++	view := semanticRoutingView(body)
++
++	wants := []string{
++		"messages.role: system",
++		"messages.content: 规则",
++		"messages.content: rename tmp",
++		"messages.tool_calls.function.name: edit",
++		"messages.content: done",
++		"messages.content: Continue.",
++		"tools.function.parameters.type: object",
++		"reasoning.effort: high",
++		"cache_control.type: ephemeral",
++	}
++	last := -1
++	for _, want := range wants {
++		index := strings.Index(view, want)
++		if index < 0 {
++			t.Fatalf("semanticRoutingView() missing %q: %q", want, view)
++		}
++		if index < last {
++			t.Fatalf("semanticRoutingView() changed value order at %q: %q", want, view)
++		}
++		last = index
++	}
++}
++
++func TestSemanticRoutingViewFallsBackToOriginalInvalidJSON(t *testing.T) {
++	body := []byte(`{"messages":`)
++	if got := semanticRoutingView(body); got != string(body) {
++		t.Fatalf("semanticRoutingView() = %q, want original invalid JSON", got)
++	}
++}
+diff --git a/src/semantic-router/pkg/selection/router_dc_conversation_test.go b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+new file mode 100644
+index 0000000..0fd381e
+--- /dev/null
++++ b/src/semantic-router/pkg/selection/router_dc_conversation_test.go
+@@ -0,0 +1,93 @@
++package selection
++
++import (
++	"strings"
++	"testing"
++	"unicode/utf8"
++)
++
++func TestRouterDCEmbedsFullConversation(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	var embedded []string
++	selector.SetEmbeddingFunc(func(text string) ([]float32, error) {
++		embedded = append(embedded, text)
++		return []float32{1, 0}, nil
++	})
++
++	_, err := selector.embedSemanticConversation(
++		[]string{"system contract", "decisive initial task", "assistant progress"},
++		"Continue.",
++	)
++	if err != nil {
++		t.Fatalf("embedSemanticConversation() error = %v", err)
++	}
++	joined := strings.Join(embedded, "")
++	for _, want := range []string{"system contract", "decisive initial task", "assistant progress", "Continue."} {
++		if !strings.Contains(joined, want) {
++			t.Fatalf("embedded text does not contain %q: %q", want, joined)
++		}
++	}
++}
++
++func TestRouterDCChunksWithoutDroppingUTF8(t *testing.T) {
++	text := strings.Repeat("路由", routerDCSemanticChunkBytes)
++	chunks := splitSemanticRoutingText(text, routerDCSemanticChunkBytes)
++	if got := strings.Join(chunks, ""); got != text {
++		t.Fatal("splitSemanticRoutingText() changed conversation content")
++	}
++	if len(chunks) < 2 {
++		t.Fatalf("splitSemanticRoutingText() chunks = %d, want at least 2", len(chunks))
++	}
++	for i, chunk := range chunks {
++		if !utf8.ValidString(chunk) {
++			t.Fatalf("chunk %d is invalid UTF-8", i)
++		}
++		if len(chunk) > routerDCSemanticChunkBytes {
++			t.Fatalf("chunk %d bytes = %d, want <= %d", i, len(chunk), routerDCSemanticChunkBytes)
++		}
++	}
++}
++
++func TestRouterDCPoolsEveryChunk(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	calls := 0
++	selector.SetEmbeddingFunc(func(string) ([]float32, error) {
++		calls++
++		if calls == 1 {
++			return []float32{1, 0}, nil
++		}
++		return []float32{0, 1}, nil
++	})
++
++	text := strings.Repeat("a", routerDCSemanticChunkBytes) + strings.Repeat("b", routerDCSemanticChunkBytes)
++	embedding, err := selector.embedSemanticConversation(nil, text)
++	if err != nil {
++		t.Fatalf("embedSemanticConversation() error = %v", err)
++	}
++	if calls != 2 {
++		t.Fatalf("embedding calls = %d, want 2", calls)
++	}
++	if embedding[0] == 0 || embedding[1] == 0 {
++		t.Fatalf("pooled embedding = %v, want contributions from both chunks", embedding)
++	}
++}
++
++func TestRouterDCReusesStablePrefixChunkEmbeddings(t *testing.T) {
++	selector := NewRouterDCSelector(nil)
++	calls := 0
++	selector.SetEmbeddingFunc(func(string) ([]float32, error) {
++		calls++
++		return []float32{1, 0}, nil
++	})
++	prefix := strings.Repeat("a", routerDCSemanticChunkBytes) + strings.Repeat("b", routerDCSemanticChunkBytes)
++
++	if _, err := selector.embedSemanticConversation(nil, prefix); err != nil {
++		t.Fatalf("first embedSemanticConversation() error = %v", err)
++	}
++	if _, err := selector.embedSemanticConversation(nil, prefix+"b"); err != nil {
++		t.Fatalf("second embedSemanticConversation() error = %v", err)
++	}
++	if calls != 3 {
++		t.Fatalf("embedding calls = %d, want 3 (two prefix chunks plus one appended chunk)", calls)
++	}
++}

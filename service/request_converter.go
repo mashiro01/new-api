@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -24,15 +25,274 @@ func init() {
 }
 
 func ConvertRequest(c *gin.Context, info *relaycommon.RelayInfo, target types.RelayFormat, request any) (*relayconvert.RequestResult, error) {
-	return relayconvert.ConvertRequest(c, info, target, request)
+	result, err := relayconvert.ConvertRequest(c, info, target, request)
+	if err != nil && info != nil && info.CanonicalState != nil {
+		// Canonical history is authoritative for a validated auto conversation.
+		// A direct converter may reject provider-private history (for example a
+		// Responses reasoning item) before the canonical projection gets a chance
+		// to remove that artifact. Retry with a target-shaped shell so the
+		// canonical Responses envelope remains the sole conversion path.
+		if shell := canonicalProjectionShell(target, request); shell != nil {
+			result = &relayconvert.RequestResult{Value: shell, To: target}
+			if projectionErr := applyAutoCanonicalProjection(c, info, result); projectionErr == nil {
+				info.RecordRequestConversionResult(result)
+				return result, nil
+			}
+		}
+	}
+	if err == nil {
+		if err = applyAutoCanonicalProjection(c, info, result); err != nil {
+			return nil, err
+		}
+		info.RecordRequestConversionResult(result)
+	}
+	return result, err
 }
 
 func ConvertRequestByID(c *gin.Context, info *relaycommon.RelayInfo, converter string, request any) (*relayconvert.RequestResult, error) {
-	return relayconvert.ConvertRequestByID(c, info, converter, request)
+	result, err := relayconvert.ConvertRequestByID(c, info, converter, request)
+	if err != nil && info != nil && info.CanonicalState != nil {
+		if shell := canonicalProjectionShell(targetFormatForConverter(converter), request); shell != nil {
+			result = &relayconvert.RequestResult{Value: shell}
+			if projectionErr := applyAutoCanonicalProjection(c, info, result); projectionErr == nil {
+				info.RecordRequestConversionResult(result)
+				return result, nil
+			}
+		}
+	}
+	if err == nil {
+		if err = applyAutoCanonicalProjection(c, info, result); err != nil {
+			return nil, err
+		}
+		info.RecordRequestConversionResult(result)
+	}
+	return result, err
 }
 
 func ConvertRequestVia(c *gin.Context, info *relaycommon.RelayInfo, request any, path ...types.RelayFormat) (*relayconvert.RequestResult, error) {
-	return relayconvert.ConvertRequestVia(c, info, request, path...)
+	result, err := relayconvert.ConvertRequestVia(c, info, request, path...)
+	if err != nil && info != nil && info.CanonicalState != nil && len(path) > 0 {
+		if shell := canonicalProjectionShell(path[len(path)-1], request); shell != nil {
+			result = &relayconvert.RequestResult{Value: shell}
+			if projectionErr := applyAutoCanonicalProjection(c, info, result); projectionErr == nil {
+				info.RecordRequestConversionResult(result)
+				return result, nil
+			}
+		}
+	}
+	if err == nil {
+		if err = applyAutoCanonicalProjection(c, info, result); err != nil {
+			return nil, err
+		}
+		info.RecordRequestConversionResult(result)
+	}
+	return result, err
+}
+
+func applyAutoCanonicalProjection(ctx context.Context, info *relaycommon.RelayInfo, result *relayconvert.RequestResult) error {
+	if info == nil || info.CanonicalState == nil || result == nil {
+		return nil
+	}
+	projectionState := info.CanonicalState
+	if info.CanonicalConversation != nil {
+		info.RefreshCurrentRequestAttemptChannelMeta()
+		branch, err := canonicalBranchForCurrentAttempt(info, result.Value)
+		if err != nil {
+			return err
+		}
+		projection, err := CanonicalProjectionState(*info.CanonicalState, branch)
+		if err != nil {
+			return fmt.Errorf("filter canonical provider branch: %w", err)
+		}
+		projectionState = &projection
+		info.CanonicalConversation.BranchProvider = branch.Provider
+		info.CanonicalConversation.BranchProtocol = branch.Protocol
+		info.CanonicalConversation.BranchProfile = branch.Profile
+		info.CanonicalConversation.AdapterRevision = branch.AdapterRevision
+	}
+	switch target := result.Value.(type) {
+	case dto.GeneralOpenAIRequest:
+		result.Value = &target
+		return applyAutoCanonicalProjection(ctx, info, result)
+	case dto.OpenAIResponsesRequest:
+		result.Value = &target
+		return applyAutoCanonicalProjection(ctx, info, result)
+	case dto.ClaudeRequest:
+		result.Value = &target
+		return applyAutoCanonicalProjection(ctx, info, result)
+	case *dto.GeneralOpenAIRequest:
+		projected, err := projectionState.ProjectOpenAIChatWithContext(ctx, info, target.Model)
+		if err != nil {
+			return fmt.Errorf("project canonical state to OpenAI Chat: %w", err)
+		}
+		target.Messages = projected.Messages
+		target.Tools = projected.Tools
+		if projected.ReasoningEffort != "" {
+			target.ReasoningEffort = projected.ReasoningEffort
+		}
+	case *dto.OpenAIResponsesRequest:
+		maxOutput := uint(0)
+		if target.MaxOutputTokens != nil {
+			maxOutput = *target.MaxOutputTokens
+		}
+		projected, err := projectionState.ProjectOpenAIResponses(target.Model, maxOutput)
+		if err != nil {
+			return fmt.Errorf("project canonical state to OpenAI Responses: %w", err)
+		}
+		target.Input = projected.Input
+		target.Instructions = projected.Instructions
+		target.Tools = projected.Tools
+		// Auto owns continuation state. Never forward a provider response or
+		// conversation handle after rendering the complete canonical history.
+		target.PreviousResponseID = ""
+		target.Conversation = nil
+		if projected.Reasoning != nil {
+			target.Reasoning = projected.Reasoning
+		}
+	case *dto.ClaudeRequest:
+		maxTokens := uint(0)
+		if target.MaxTokens != nil {
+			maxTokens = *target.MaxTokens
+		}
+		projected, err := projectionState.ProjectClaudeWithContext(ctx, info, target.Model, maxTokens)
+		if err != nil {
+			return fmt.Errorf("project canonical state to Anthropic Messages: %w", err)
+		}
+		target.System = projected.System
+		target.Messages = projected.Messages
+		target.Tools = projected.Tools
+		if projected.Thinking != nil {
+			target.Thinking = projected.Thinking
+		}
+		if len(projected.OutputConfig) > 0 {
+			target.OutputConfig = projected.OutputConfig
+		}
+	}
+	return nil
+}
+
+func canonicalBranchForCurrentAttempt(info *relaycommon.RelayInfo, target any) (CanonicalProviderBranch, error) {
+	attempt := info.CurrentRequestAttempt()
+	if attempt == nil || strings.TrimSpace(attempt.CandidateID) == "" || attempt.ChannelID <= 0 ||
+		strings.TrimSpace(attempt.PhysicalModel) == "" || attempt.ProfileID <= 0 || attempt.ProfileVersion <= 0 ||
+		strings.TrimSpace(attempt.PlannedTargetProtocol) == "" || strings.TrimSpace(attempt.ProviderFamily) == "" {
+		return CanonicalProviderBranch{}, fmt.Errorf("canonical projection requires an exact active candidate profile")
+	}
+	branch := CanonicalProviderBranch{Provider: strings.TrimSpace(attempt.ProviderFamily), AdapterRevision: CanonicalAdapterRevision}
+	switch target.(type) {
+	case dto.GeneralOpenAIRequest, *dto.GeneralOpenAIRequest:
+		branch.Protocol = "chat_completions"
+	case dto.OpenAIResponsesRequest, *dto.OpenAIResponsesRequest:
+		branch.Protocol = "responses"
+	case dto.ClaudeRequest, *dto.ClaudeRequest:
+		branch.Protocol = "messages"
+	default:
+		return CanonicalProviderBranch{}, fmt.Errorf("canonical projection target %T has no provider branch", target)
+	}
+	branch.Profile = fmt.Sprintf("%s:%d:%s:%d:%d:%s:%s",
+		attempt.CandidateID, attempt.ChannelID, attempt.PhysicalModel, attempt.ProfileID, attempt.ProfileVersion,
+		attempt.PlannedTargetProtocol, attempt.PlannedTargetDialect)
+	return branch, nil
+}
+
+func canonicalProjectionShell(target types.RelayFormat, request any) any {
+	model := requestModelName(request)
+	switch target {
+	case types.RelayFormatOpenAI:
+		shell := &dto.GeneralOpenAIRequest{Model: model}
+		if value, ok := request.(*dto.OpenAIResponsesRequest); ok && value != nil {
+			shell.MaxCompletionTokens = value.MaxOutputTokens
+			shell.Stream = value.Stream
+			shell.Temperature = value.Temperature
+			shell.TopP = value.TopP
+		} else if value, ok := request.(*dto.ClaudeRequest); ok && value != nil {
+			shell.MaxCompletionTokens = value.MaxTokens
+			shell.Stream = value.Stream
+			shell.Temperature = value.Temperature
+			shell.TopP = value.TopP
+		}
+		return shell
+	case types.RelayFormatOpenAIResponses:
+		shell := &dto.OpenAIResponsesRequest{Model: model}
+		if value, ok := request.(*dto.GeneralOpenAIRequest); ok && value != nil {
+			shell.MaxOutputTokens = value.MaxCompletionTokens
+			shell.Stream = value.Stream
+			shell.Temperature = value.Temperature
+			shell.TopP = value.TopP
+		} else if value, ok := request.(*dto.ClaudeRequest); ok && value != nil {
+			shell.MaxOutputTokens = value.MaxTokens
+			shell.Stream = value.Stream
+			shell.Temperature = value.Temperature
+			shell.TopP = value.TopP
+		}
+		return shell
+	case types.RelayFormatClaude:
+		shell := &dto.ClaudeRequest{Model: model}
+		switch value := request.(type) {
+		case *dto.OpenAIResponsesRequest:
+			if value != nil {
+				shell.MaxTokens = value.MaxOutputTokens
+				shell.Stream = value.Stream
+				shell.Temperature = value.Temperature
+				shell.TopP = value.TopP
+			}
+		case *dto.GeneralOpenAIRequest:
+			if value != nil {
+				shell.MaxTokens = value.MaxCompletionTokens
+				shell.Stream = value.Stream
+				shell.Temperature = value.Temperature
+				shell.TopP = value.TopP
+			}
+		}
+		return shell
+	default:
+		return nil
+	}
+}
+
+func requestModelName(request any) string {
+	switch value := request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if value != nil {
+			return value.Model
+		}
+	case dto.GeneralOpenAIRequest:
+		return value.Model
+	case *dto.OpenAIResponsesRequest:
+		if value != nil {
+			return value.Model
+		}
+	case dto.OpenAIResponsesRequest:
+		return value.Model
+	case *dto.ClaudeRequest:
+		if value != nil {
+			return value.Model
+		}
+	case dto.ClaudeRequest:
+		return value.Model
+	}
+	return ""
+}
+
+func targetFormatForConverter(converter string) types.RelayFormat {
+	switch strings.TrimSpace(converter) {
+	case relayconvert.ConverterClaudeMessagesToOpenAIChat, relayconvert.ConverterOpenAIResponsesToOpenAIChat:
+		return types.RelayFormatOpenAI
+	case relayconvert.ConverterOpenAIChatToClaudeMessages, "openai_responses_to_claude_messages":
+		return types.RelayFormatClaude
+	case relayconvert.ConverterOpenAIChatToOpenAIResponses:
+		return types.RelayFormatOpenAIResponses
+	default:
+		return ""
+	}
+}
+
+func ApplyAutoCanonicalProjection(info *relaycommon.RelayInfo, request any) (any, error) {
+	result := &relayconvert.RequestResult{Value: request}
+	if err := applyAutoCanonicalProjection(context.Background(), info, result); err != nil {
+		return nil, err
+	}
+	return result.Value, nil
 }
 
 func ClaudeToOpenAIRequest(claudeRequest dto.ClaudeRequest, info *relaycommon.RelayInfo) (*dto.GeneralOpenAIRequest, error) {

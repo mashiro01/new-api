@@ -1,0 +1,1 @@
+Run `go test ./...` once and report only whether it passed. Do not modify files.
