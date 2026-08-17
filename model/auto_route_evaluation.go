@@ -103,8 +103,18 @@ func CreateAutoRouteEvaluation(evaluation *AutoRouteEvaluation) error {
 		strings.TrimSpace(evaluation.VirtualModel) == "" || strings.TrimSpace(evaluation.GatewayOutcome) == "" {
 		return errors.New("invalid auto route evaluation")
 	}
+	var existing AutoRouteEvaluation
+	if err := DB.Where("request_id = ?", evaluation.RequestId).First(&existing).Error; err == nil {
+		if !autoRouteEvaluationMatches(existing, *evaluation) {
+			return ErrAutoRouteEvaluationConflict
+		}
+		*evaluation = existing
+		return nil
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := createAutoRouteEvaluation(tx, evaluation); err != nil {
+		if err := tx.Create(evaluation).Error; err != nil {
 			return err
 		}
 		if evaluation.RetryAfterOutput {
@@ -112,8 +122,21 @@ func CreateAutoRouteEvaluation(evaluation *AutoRouteEvaluation) error {
 		}
 		return nil
 	})
-	if err != nil || !common.AutoRouteAutoStopEnabled || evaluation.RetryAfterOutput {
+	if err != nil {
+		// A concurrent creator may win the unique request_id race. PostgreSQL
+		// aborts the failed transaction, so compare against the committed winner
+		// only after this transaction has rolled back.
+		if loadErr := DB.Where("request_id = ?", evaluation.RequestId).First(&existing).Error; loadErr == nil {
+			if !autoRouteEvaluationMatches(existing, *evaluation) {
+				return ErrAutoRouteEvaluationConflict
+			}
+			*evaluation = existing
+			return nil
+		}
 		return err
+	}
+	if !common.AutoRouteAutoStopEnabled || evaluation.RetryAfterOutput {
+		return nil
 	}
 	return evaluateAutoRouteWindowStopline(evaluation.VirtualModel, evaluation.RequestId)
 }
@@ -156,22 +179,6 @@ func evaluateAutoRouteWindowStopline(virtualModel, triggerRequestID string) erro
 		})
 	}
 	return nil
-}
-
-func createAutoRouteEvaluation(tx *gorm.DB, evaluation *AutoRouteEvaluation) error {
-	err := tx.Create(evaluation).Error
-	if err == nil {
-		return nil
-	}
-	var existing AutoRouteEvaluation
-	if loadErr := tx.Where("request_id = ?", evaluation.RequestId).First(&existing).Error; loadErr != nil {
-		return err
-	}
-	if autoRouteEvaluationMatches(existing, *evaluation) {
-		*evaluation = existing
-		return nil
-	}
-	return ErrAutoRouteEvaluationConflict
 }
 
 // GetAutoRouteEvaluations returns the immutable routing ledger for reporting.

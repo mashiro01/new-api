@@ -216,7 +216,7 @@ A3.1、A3.2、A3.3 可并行。
 
 - [x] Auto 渠道配置与消费日志持久化集成测试已运行 SQLite、MySQL 8.0、PostgreSQL 15；最低支持版本矩阵仍需 CI 扩展验证。
 - [x] BillingLedger dialect contract 已纳入 SQLite、MySQL 8.0、PostgreSQL 15 CI，覆盖 request-id 冲突、并发预扣、订阅选择、stale recovery 与终态幂等；三种数据库均已在本地临时容器/文件库实际运行通过。
-- [ ] SupplierAttempt、AutoCandidateHealth、AutoRouteEvaluation 已加入三数据库 integration contract；SQLite 已运行通过，MySQL/PostgreSQL job 结果待执行。
+- [x] SupplierAttempt、AutoCandidateHealth、AutoRouteEvaluation 已加入三数据库 integration contract，并在本地临时 SQLite、MySQL 8.0.42、PostgreSQL 15 实际运行通过；PostgreSQL 复测发现唯一键冲突后同事务查询会进入 aborted 状态，AutoRouteEvaluation 幂等创建已改为事务外读取并复测通过。
 - [x] 本地临时 MySQL 8.0、PostgreSQL 15、Redis 7 实际运行通过；MySQL 并发测试发现 1213 deadlock 后，已按数据库契约增加完整事务有限重试并复测通过。
 - [ ] 覆盖 Auto CRUD/迁移、配置持久化、启停、缓存失效和重启恢复。
 - [ ] 覆盖 consume/error log、Auto stats、limit/truncated 和 request ID 去重。（Auto stats 已改为 Evaluation 主账本与旧日志补洞合并，同 request ID 以 Evaluation 为准并有 10,000 条上限；error log outbox 与跨数据库完整矩阵仍待补）
