@@ -35,11 +35,9 @@ Semantic/EvalScope verifier 仍缺独立
 精确 sample ID 和 calibration 零重叠冻结，formal plan 为 55 runs。候选证据与 readiness gate
 已升为 v2：逐个公开 thinking/effort profile 校验同一候选的 fresh eligible profile、
 131072 output、262144 claimed-window capacity 和物理渠道可用性的交集，且精确绑定四个
-fixed candidates。DeepSeek disabled profile 与 1,000,000 claimed window 已通过，实测
-verified 为 1,000,003；enabled low/medium/high 均为 0 个 ready candidate，因此 gate 正确
-保持 BLOCKED，未执行 holdout generation。Claude 渠道仍禁用，未消耗 Claude 额度；下一步
-需要稳定的 reasoning+tools 候选覆盖这三个 profile，随后才生成 fresh reviews/routes 并运行
-formal EvalScope。
+fixed candidates。首轮证据中 DeepSeek disabled profile 与 1,000,000 claimed window 已通过，
+实测 verified 为 1,000,003；enabled low/medium/high 因 required tool probe 错配均为 0 个
+ready candidate，因此 gate 正确保持 BLOCKED，未执行 holdout generation。
 
 DeepSeek enabled-thinking profile 的阻塞已用官方 API 最小对照确认：相同 low-effort tool
 请求在 `tool_choice=required` 时稳定返回 `Thinking mode does not support this tool_choice`，
@@ -49,8 +47,12 @@ generic tools 与 forced choice 的能力边界不同。该边界现已用最小
 profile identity、认证 probe 和路由硬过滤：普通 tools profile 使用 `auto`，只有公开 contract
 承诺 required 时才运行 `required`/Claude `any` 探针；不支持者在 transport 前以
 `required_tool_choice_unsupported` 精确排除。provider probe revision 已提升，禁止复用旧认证
-结果。全仓 1,986 项与带 race 的 60 项 gateway process 合同通过；DeepSeek enabled profiles
-仍需用新二进制重新认证，旧 BLOCKED evidence 不自动改写为 ready。
+结果。全仓 1,986 项与带 race 的 60 项 gateway process 合同通过。新二进制随后完成真实
+channel test 10/10；8 个认证工作全部 eligible，0 deferred/failed/ineligible。v3 candidate
+evidence 已无 blocker，DeepSeek 对 disabled、enabled low/medium/high 四个公开 profile 均为
+ready，并继续满足 1,000,003-token claimed-window。Claude 渠道仍禁用且未消耗额度；正式
+EvalScope 现在只剩新冻结样本的 fresh reviews 和同请求 routes，候选 profile/capacity blocker
+已消除。
 
 单项验收按“组件先通过、组合最后执行”重新运行：真实 gateway 子进程的完整协议矩阵、
 service/routeplan/relay 的 815 项、relaykit 10 个转换包、client runner/audit/session/load 的
