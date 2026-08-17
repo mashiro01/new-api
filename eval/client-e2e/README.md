@@ -91,3 +91,17 @@ Finally run `audit/` against the isolated log database. The load report proves
 transport and public protocol behavior; the billing audit independently proves
 one consume log, non-negative usage/quota, attempt ordering, and supplier-cost
 observability. Neither report substitutes for the other.
+
+## Synthetic local ladder
+
+`scenarios-load.json` is the single-request workload used by the process-level
+1/4/8/16 concurrency gate. Each rung runs 64 requests through a real gateway
+process and local synthetic upstream, then applies `load-report` with a 100%
+success threshold. The fixture separately proves achieved concurrency with a
+barrier and checks every request against the supplier attempt, settled billing
+ledger, consume log, outbox, user balance and token balance.
+
+These measurements describe local gateway overhead and accounting behavior
+only. They are not provider latency, provider capacity, routing-quality,
+production-throughput or model-quality evidence. No latency release threshold
+is applied until a repeatable fixed-model baseline is frozen.

@@ -332,11 +332,13 @@ Gate 2 后，B1、B2、B3 并行。
 - [ ] 测长上下文、64 KiB 截断、超长工具结果、慢客户端、取消和长 SSE。
 - [ ] 定义容量 SLO、告警和自动回滚阈值。
 
-2026-08-17 本地并发预检已使用 4 个独立用户/token 同时发起 16 个虚拟模型请求并连续运行
-三次；每轮 16/16 HTTP 成功、supplier request ID 唯一、ledger 全部 settled，consume log 与
-durable outbox 守恒且可完整 drain。该测试发现并修复了 modernc SQLite DSN 沿用旧
-`_busy_timeout` 参数以及 billing transaction 的 SQLite writer 重试窗口不足；它只是正式
-1/4/8/16 阶梯、10-200 并发和长稳/soak 前的 deterministic smoke，不关闭上述 B1 门禁。
+2026-08-17 本地无付费 1/4/8/16 阶梯已复用 `client-e2e/runner` 与 `load-report`，每档
+64 个请求、4 个独立用户/token，全部 64/64 成功且 request ID 唯一。fixture barrier 另行证明
+实际并发达到各档目标；每个请求均核对唯一 succeeded supplier attempt、2 input + 2 output、
+settled ledger `actual_quota=4`、唯一 consume log、outbox drain，以及用户/token 双余额守恒。
+第二次复测的本地 p50/p95/p99 分别为 c1 6/7/7ms、c4 13/59/160ms、c8 19/125/208ms、
+c16 56/276/473ms。该证据仅代表 synthetic upstream 下的网关/SQLite/计费闭环；不代表真实
+供应商延迟、容量、模型质量或生产吞吐，且未覆盖 SSE、资源曲线与 soak，因此不关闭 B1。
 
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30

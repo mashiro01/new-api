@@ -25,3 +25,8 @@ cache-sensitive, protocol-conversion and failure.
 
 Production samples require separate privacy approval. Ordinary and aggregate
 logs must not contain prompt text.
+
+The synthetic local concurrency ladder is an accounting and transport contract,
+not an EvalScope quality arm. Its latency percentiles cannot be compared with
+real-provider runs, and its barrier batch is used only to prove achieved
+concurrency rather than as latency evidence.

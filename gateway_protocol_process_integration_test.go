@@ -42,6 +42,16 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 	build.Env = append(os.Environ(), "GOWORK=off")
 	output, err := build.CombinedOutput()
 	require.NoError(t, err, string(output))
+	runnerBinary := filepath.Join(testDir, "client-e2e-runner")
+	build = exec.CommandContext(t.Context(), "go", "build", "-o", runnerBinary, "./eval/client-e2e/runner")
+	build.Env = append(os.Environ(), "GOWORK=off")
+	output, err = build.CombinedOutput()
+	require.NoError(t, err, string(output))
+	loadReportBinary := filepath.Join(testDir, "client-e2e-load-report")
+	build = exec.CommandContext(t.Context(), "go", "build", "-o", loadReportBinary, "./eval/client-e2e/load-report")
+	build.Env = append(os.Environ(), "GOWORK=off")
+	output, err = build.CombinedOutput()
+	require.NoError(t, err, string(output))
 
 	redisServer, err := miniredis.Run()
 	require.NoError(t, err)
@@ -373,91 +383,152 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		})
 	})
 
-	t.Run("bounded multi-tenant concurrency", func(t *testing.T) {
+	t.Run("synthetic concurrency and accounting ladder", func(t *testing.T) {
 		upstream.SetFallbackMode("")
 		auditDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
 		require.NoError(t, err)
 		sqlAuditDB, err := auditDB.DB()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = sqlAuditDB.Close() })
-		var attemptBaseline int64
-		var ledgerBaseline int64
-		require.NoError(t, auditDB.Model(&model.SupplierRequestAttempt{}).Count(&attemptBaseline).Error)
-		require.NoError(t, auditDB.Model(&model.BillingLedger{}).Count(&ledgerBaseline).Error)
-
 		tokens := []string{
 			"sk-gatewaymatrixtoken",
 			"sk-gatewaytenant1token",
 			"sk-gatewaytenant2token",
 			"sk-gatewaytenant3token",
 		}
-		const requestCount = 16
-		start := make(chan struct{})
-		results := make(chan gatewayHTTPResult, requestCount)
-		var workers sync.WaitGroup
-		for index := 0; index < requestCount; index++ {
-			workers.Add(1)
-			go func(index int) {
-				defer workers.Done()
-				<-start
-				body := fmt.Sprintf(`{"model":"auto-fallback-public","messages":[{"role":"user","content":"tenant concurrency %d"}]}`, index)
-				results <- gatewayRequest(t.Context(), client, gatewayURL+"/v1/chat/completions", body, tokens[index%len(tokens)])
-			}(index)
-		}
-		close(start)
-		workers.Wait()
-		close(results)
+		const requestsPerRung = 64
+		for _, concurrency := range []int{1, 4, 8, 16} {
+			t.Run(fmt.Sprintf("c%d", concurrency), func(t *testing.T) {
+				upstream.SetLoadBarrier(concurrency)
+				start := make(chan struct{})
+				results := make(chan gatewayHTTPResult, concurrency)
+				var workers sync.WaitGroup
+				for index := 0; index < concurrency; index++ {
+					workers.Add(1)
+					go func(index int) {
+						defer workers.Done()
+						<-start
+						body := fmt.Sprintf(`{"model":"auto-fallback-public","messages":[{"role":"user","content":"barrier %d"}]}`, index)
+						results <- gatewayRequest(t.Context(), client, gatewayURL+"/v1/chat/completions", body, tokens[index%len(tokens)])
+					}(index)
+				}
+				close(start)
+				workers.Wait()
+				close(results)
+				for result := range results {
+					require.NoError(t, result.err)
+					require.Equal(t, http.StatusOK, result.status, result.body)
+				}
+				assert.Equal(t, concurrency, upstream.LoadMaxActive())
+				upstream.DisableLoadBarrier()
+				require.Eventually(t, func() bool {
+					var unfinished int64
+					err := auditDB.Model(&model.BillingLedger{}).
+						Where("status IN ?", []string{model.BillingLedgerStatusReserved, model.BillingLedgerStatusDispatched}).
+						Count(&unfinished).Error
+					return err == nil && unfinished == 0
+				}, 5*time.Second, 25*time.Millisecond)
 
-		for result := range results {
-			require.NoError(t, result.err)
-			require.Equal(t, http.StatusOK, result.status, result.body)
-			assert.Contains(t, result.body, "fallback success")
-			assert.Contains(t, result.body, `"model":"auto-fallback-public"`)
-			assert.NotContains(t, result.body, `"model":"fallback-model"`)
-		}
+				var beforeTokens []model.Token
+				require.NoError(t, auditDB.Where("key IN ?", []string{"gatewaymatrixtoken", "gatewaytenant1token", "gatewaytenant2token", "gatewaytenant3token"}).Find(&beforeTokens).Error)
+				require.Len(t, beforeTokens, 4)
+				beforeTokenQuota := make(map[int]int, 4)
+				beforeUserQuota := make(map[int]int, 4)
+				for _, token := range beforeTokens {
+					beforeTokenQuota[token.Id] = token.RemainQuota
+					var user model.User
+					require.NoError(t, auditDB.First(&user, token.UserId).Error)
+					beforeUserQuota[user.Id] = user.Quota
+				}
 
-		var attempts []model.SupplierRequestAttempt
-		var ledgers []model.BillingLedger
-		require.EventuallyWithT(t, func(collected *assert.CollectT) {
-			attempts = nil
-			ledgers = nil
-			assert.NoError(collected, auditDB.Order("id ASC").Offset(int(attemptBaseline)).Find(&attempts).Error)
-			assert.NoError(collected, auditDB.Order("id ASC").Offset(int(ledgerBaseline)).Find(&ledgers).Error)
-			assert.Len(collected, attempts, requestCount)
-			assert.Len(collected, ledgers, requestCount)
-			for _, attempt := range attempts {
-				assert.Equal(collected, model.SupplierAttemptStatusSucceeded, attempt.Status, attempt.RequestId)
-			}
-			for _, ledger := range ledgers {
-				assert.Equal(collected, model.BillingLedgerStatusSettled, ledger.Status, ledger.RequestId)
-			}
-		}, 10*time.Second, 25*time.Millisecond)
+				experimentID := fmt.Sprintf("synthetic-local-c%d", concurrency)
+				resultsPath := filepath.Join(testDir, experimentID+".jsonl")
+				reportPath := filepath.Join(testDir, experimentID+"-report.json")
+				run := exec.CommandContext(t.Context(), runnerBinary,
+					"-base-url", gatewayURL, "-model", "auto-fallback-public", "-experiment-id", experimentID,
+					"-scenarios", "eval/client-e2e/scenarios-load.json", "-candidate-config-hash", "synthetic-fixture-v1",
+					"-router-image", "synthetic-fixture-v1", "-router-config-hash", "synthetic-fixture-v1",
+					"-router-threshold", "deterministic", "-concurrency", fmt.Sprint(concurrency),
+					"-repetitions", fmt.Sprint(requestsPerRung), "-out", resultsPath,
+				)
+				run.Env = append(os.Environ(), "NEW_API_E2E_TOKENS="+strings.Join(tokens, ","))
+				output, err := run.CombinedOutput()
+				require.NoError(t, err, string(output))
+				report := exec.CommandContext(t.Context(), loadReportBinary,
+					"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
+					"-min-virtual-users", fmt.Sprint(concurrency), "-min-token-slots", fmt.Sprint(min(concurrency, len(tokens))),
+				)
+				output, err = report.CombinedOutput()
+				require.NoError(t, err, string(output))
+				reportBytes, err := os.ReadFile(reportPath)
+				require.NoError(t, err)
+				t.Logf("synthetic local c%d report: %s", concurrency, strings.TrimSpace(string(reportBytes)))
 
-		requestIDs := make(map[string]struct{}, requestCount)
-		for _, attempt := range attempts {
-			assert.Equal(t, 1005, attempt.ChannelId)
-			assert.True(t, attempt.WasDispatched)
-			requestIDs[attempt.RequestId] = struct{}{}
-		}
-		assert.Len(t, requestIDs, requestCount)
-		requestIDList := make([]string, 0, len(requestIDs))
-		for requestID := range requestIDs {
-			requestIDList = append(requestIDList, requestID)
-		}
-		var consumeLogs int64
-		var pendingOutbox int64
-		require.NoError(t, auditDB.Table("logs").Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDList).Count(&consumeLogs).Error)
-		require.NoError(t, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDList, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
-		assert.EqualValues(t, requestCount, consumeLogs+pendingOutbox)
+				var evaluations []model.AutoRouteEvaluation
+				require.Eventually(t, func() bool {
+					evaluations = nil
+					return auditDB.Where("experiment_id = ?", experimentID).Find(&evaluations).Error == nil && len(evaluations) == requestsPerRung
+				}, 10*time.Second, 25*time.Millisecond)
+				requestIDs := make([]string, 0, requestsPerRung)
+				for _, evaluation := range evaluations {
+					requestIDs = append(requestIDs, evaluation.RequestId)
+				}
+				var attempts []model.SupplierRequestAttempt
+				var ledgers []model.BillingLedger
+				require.EventuallyWithT(t, func(collected *assert.CollectT) {
+					attempts = nil
+					ledgers = nil
+					assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&attempts).Error)
+					assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&ledgers).Error)
+					assert.Len(collected, attempts, requestsPerRung)
+					assert.Len(collected, ledgers, requestsPerRung)
+					for _, ledger := range ledgers {
+						assert.Equal(collected, model.BillingLedgerStatusSettled, ledger.Status, ledger.RequestId)
+					}
+				}, 10*time.Second, 25*time.Millisecond)
+				for _, attempt := range attempts {
+					assert.Equal(t, 1005, attempt.ChannelId)
+					assert.Equal(t, model.SupplierAttemptStatusSucceeded, attempt.Status)
+					assert.True(t, attempt.WasDispatched)
+					assert.EqualValues(t, 2, attempt.PromptTokens)
+					assert.EqualValues(t, 2, attempt.CompletionTokens)
+				}
+				expectedByUser := make(map[int]int64, 4)
+				expectedByToken := make(map[int]int64, 4)
+				for _, ledger := range ledgers {
+					assert.EqualValues(t, 4, ledger.ActualQuota)
+					expectedByUser[ledger.UserId] += ledger.ActualQuota
+					expectedByToken[ledger.TokenId] += ledger.ActualQuota
+				}
 
-		_, err = model.DeliverBillingLogOutbox(requestCount)
-		require.NoError(t, err)
-		require.EventuallyWithT(t, func(collected *assert.CollectT) {
-			assert.NoError(collected, auditDB.Table("logs").Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDList).Count(&consumeLogs).Error)
-			assert.NoError(collected, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDList, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
-			assert.EqualValues(collected, requestCount, consumeLogs)
-			assert.Zero(collected, pendingOutbox)
-		}, 5*time.Second, 25*time.Millisecond)
+				_, err = model.DeliverBillingLogOutbox(requestsPerRung)
+				require.NoError(t, err)
+				var consumeLogs []model.Log
+				require.Eventually(t, func() bool {
+					consumeLogs = nil
+					return auditDB.Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDs).Find(&consumeLogs).Error == nil && len(consumeLogs) == requestsPerRung
+				}, 5*time.Second, 25*time.Millisecond)
+				for _, log := range consumeLogs {
+					assert.Equal(t, 4, log.Quota)
+					assert.Equal(t, 2, log.PromptTokens)
+					assert.Equal(t, 2, log.CompletionTokens)
+				}
+				var pendingOutbox int64
+				require.NoError(t, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDs, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
+				assert.Zero(t, pendingOutbox)
+
+				for tokenID, beforeQuota := range beforeTokenQuota {
+					var token model.Token
+					require.NoError(t, auditDB.First(&token, tokenID).Error)
+					assert.EqualValues(t, expectedByToken[tokenID], int64(beforeQuota-token.RemainQuota))
+				}
+				for userID, beforeQuota := range beforeUserQuota {
+					var user model.User
+					require.NoError(t, auditDB.First(&user, userID).Error)
+					assert.EqualValues(t, expectedByUser[userID], int64(beforeQuota-user.Quota))
+				}
+			})
+		}
 	})
 
 	t.Run("explicit auto canonical and virtual cache", func(t *testing.T) {
@@ -568,6 +639,10 @@ type gatewayMatrixUpstream struct {
 	requests      []gatewayUpstreamRequest
 	fallbackMode  string
 	compactMode   string
+	loadTarget    int
+	loadActive    int
+	loadMaxActive int
+	loadRelease   chan struct{}
 	cancelReached chan struct{}
 	afterReached  chan struct{}
 	afterRelease  chan struct{}
@@ -585,6 +660,52 @@ func (u *gatewayMatrixUpstream) SetFallbackMode(mode string) {
 		u.afterRelease = make(chan struct{})
 	}
 	u.mu.Unlock()
+}
+
+func (u *gatewayMatrixUpstream) SetLoadBarrier(target int) {
+	u.mu.Lock()
+	u.loadTarget = target
+	u.loadActive = 0
+	u.loadMaxActive = 0
+	u.loadRelease = make(chan struct{})
+	u.mu.Unlock()
+}
+
+func (u *gatewayMatrixUpstream) DisableLoadBarrier() {
+	u.mu.Lock()
+	u.loadTarget = 0
+	u.loadRelease = nil
+	u.mu.Unlock()
+}
+
+func (u *gatewayMatrixUpstream) LoadMaxActive() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.loadMaxActive
+}
+
+func (u *gatewayMatrixUpstream) waitAtLoadBarrier(ctx context.Context) func() {
+	u.mu.Lock()
+	if u.loadTarget == 0 {
+		u.mu.Unlock()
+		return func() {}
+	}
+	u.loadActive++
+	u.loadMaxActive = max(u.loadMaxActive, u.loadActive)
+	release := u.loadRelease
+	if u.loadActive == u.loadTarget {
+		close(release)
+	}
+	u.mu.Unlock()
+	select {
+	case <-release:
+	case <-ctx.Done():
+	}
+	return func() {
+		u.mu.Lock()
+		u.loadActive--
+		u.mu.Unlock()
+	}
 }
 
 func (u *gatewayMatrixUpstream) ReleaseAfterOutput() {
@@ -620,6 +741,8 @@ func (u *gatewayMatrixUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request
 	}
 
 	if r.URL.Path == "/v1/chat/completions" && auth == "Bearer fallback-primary-key" {
+		leaveBarrier := u.waitAtLoadBarrier(r.Context())
+		defer leaveBarrier()
 		switch fallbackMode {
 		case "429":
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -814,7 +937,7 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 		require.NoError(t, channel.AddAbilities(db))
 	}
 
-	capabilities := model.JSONValue(`{"context_window_tokens":200000,"max_output_tokens":32000,"protocols":["openai-chat","openai-responses","anthropic-messages"],"tools":true,"parallel_tools":true,"structured_output":true,"streaming":true,"cache_read":true,"cache_write_5m":true,"cache_write_1h":true}`)
+	capabilities := model.JSONValue(`{"context_window_tokens":262144,"max_output_tokens":131072,"protocols":["openai-chat","openai-responses","anthropic-messages"],"tools":true,"parallel_tools":true,"structured_output":true,"streaming":true,"cache_read":true,"cache_write_5m":true,"cache_write_1h":true}`)
 	models := []model.Model{
 		{ModelName: "claude-fixed", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "gpt-fixed-chat", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
@@ -837,7 +960,7 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 
 	autoCandidate := dto.AutoChannelCandidate{ID: "primary", ChannelID: 1004, Model: "auto-physical", TargetProtocol: dto.AutoTargetResponses, ZeroDataRetention: true}
 	contract := &dto.AutoVirtualModelContract{
-		IngressProtocols: []string{dto.AutoTargetResponses}, ContextWindowTokens: 200_000, MaxOutputTokens: 32_000,
+		IngressProtocols: []string{dto.AutoTargetResponses}, ContextWindowTokens: 262_144, MaxOutputTokens: 131_072,
 		ThinkingModes: []string{dto.AutoThinkingModeDisabled}, DefaultThinkingMode: dto.AutoThinkingModeDisabled,
 		SupportsTools: true, SupportsParallelTools: true, SupportsStructured: true, SupportsStreaming: true,
 		SupportsCacheRead: true, SupportsCacheWrite5m: true, SupportsCacheWrite1h: true,
@@ -849,7 +972,7 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	seedGatewayAutoEvidence(t, db, autoCandidate)
 
 	fallbackContract := &dto.AutoVirtualModelContract{
-		IngressProtocols: []string{dto.AutoTargetOpenAIChat}, ContextWindowTokens: 200_000, MaxOutputTokens: 32_000,
+		IngressProtocols: []string{dto.AutoTargetOpenAIChat}, ContextWindowTokens: 262_144, MaxOutputTokens: 131_072,
 		ThinkingModes: []string{dto.AutoThinkingModeDisabled}, DefaultThinkingMode: dto.AutoThinkingModeDisabled,
 		SupportsTools: true, SupportsParallelTools: true, SupportsStructured: true, SupportsStreaming: true,
 		SupportsCacheRead: true, SupportsCacheWrite5m: true, SupportsCacheWrite1h: true,
