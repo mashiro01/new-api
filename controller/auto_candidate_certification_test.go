@@ -145,6 +145,42 @@ func TestEnsureAutoCandidateContextCapacityBoundsProviderUsageCalibration(t *tes
 	assert.Nil(t, evidence)
 }
 
+func TestEnsureAutoCandidateContextCapacityCalibratesFinalClaimWithoutTolerance(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		inputTokens := 99_982
+		if requests.Add(1) > 1 {
+			inputTokens = 99_984
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-claim","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"probe-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":1,"total_tokens":%d}}`, inputTokens, inputTokens+1)
+	}))
+	t.Cleanup(upstream.Close)
+	fixture := setupAutoCandidateCertificationFixture(t, "auto_candidate_capacity_exact_claim", &upstream.URL)
+	profile, err := service.ResolveAutoCandidateProfileSpec(
+		fixture.physical, fixture.configured, fixture.requirements, fixture.capabilities, autoCandidateProbeSuiteRevision,
+	)
+	require.NoError(t, err)
+	capacitySpec, err := service.ResolveAutoCandidateContextCapacitySpec(profile, 100_000, autoCandidateContextProbeRevision)
+	require.NoError(t, err)
+	_, err = service.PublishAutoCandidateContextCapacity(t.Context(), "existing-lower-bound", capacitySpec, capacitySpec,
+		service.AutoCandidateContextCapacityObservation{
+			UsageSource: dto.BillingUsageSourceOAIChat, ProbeTargetTokens: 65_536, RequestedOutputTokens: 16,
+			InputTokens: 65_520, OutputTokens: 1, TotalTokens: 65_521,
+		}, 10, 200)
+	require.NoError(t, err)
+
+	evidence, err := ensureAutoCandidateContextCapacity(
+		t.Context(), fixture.autoChannel.Id, fixture.physical, fixture.configured, fixture.capabilities,
+		fixture.requirements, 100_000, 1, "exact-claim", 100, 200, profile,
+	)
+
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, requests.Load())
+	assert.Equal(t, int64(100_000), evidence.VerifiedContextTokens)
+	assert.Equal(t, model.AutoCandidateContextVerificationClaimedWindow, evidence.VerificationLevel)
+}
+
 func TestEnsureAutoCandidateContextCapacityStopsAndPublishesBestRung(t *testing.T) {
 	var calibrationResponses atomic.Int32
 	tests := []struct {

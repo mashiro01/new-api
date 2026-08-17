@@ -50,6 +50,18 @@ func TestAutoCandidateCertificationPhaseExpandsThinkingProfiles(t *testing.T) {
 	assert.Equal(t, "low", work[2].requirements.ResolvedEffort)
 }
 
+func TestAutoCandidateCertificationTargetsCompletePhysicalClaim(t *testing.T) {
+	capabilities := model.JSONValue(`{"context_window_tokens":200000,"max_output_tokens":10000,"protocols":["openai-chat"]}`)
+	setupAutoCandidateCertificationPhaseDB(t, "auto_candidate_phase_complete_claim", &capabilities)
+	createAutoCandidateCertificationPair(t, 10, 100, "reasoning-model", "candidate-a", nil)
+
+	work, err := enumerateAutoCandidateCertificationWork(t.Context())
+
+	require.NoError(t, err)
+	require.Len(t, work, 1)
+	assert.Equal(t, int64(200_000), work[0].certificationContextTokens)
+}
+
 func TestAutoCandidateCertificationPhaseSharesContextLadderAcrossEffortProfiles(t *testing.T) {
 	capabilities := model.JSONValue(`{"context_window_tokens":100000,"max_output_tokens":10000,"protocols":["openai-chat"],"thinking_modes":["enabled","disabled"],"effort_levels":["low","high"],"reasoning":true}`)
 	db := setupAutoCandidateCertificationPhaseDB(t, "auto_candidate_phase_shared_context", nil)
@@ -167,6 +179,32 @@ func TestAutoCandidateCertificationPhaseSkipsFreshAndExecutesStale(t *testing.T)
 	var totalRows int64
 	require.NoError(t, db.Model(&model.AutoCandidateCertification{}).Count(&totalRows).Error)
 	assert.Equal(t, int64(4), totalRows)
+}
+
+func TestAutoCandidateCertificationPhaseAdvancesIncompleteCapacityDespiteFreshProfile(t *testing.T) {
+	db := setupAutoCandidateCertificationPhaseDB(t, "auto_candidate_phase_incomplete_capacity", nil)
+	createAutoCandidateCertificationPair(t, 10, 100, "gpt-4o-mini", "candidate-a", nil)
+
+	first, err := runAutoCandidateCertificationPhase(t.Context(), 1, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, first.Eligible)
+	var initial model.AutoCandidateContextCapacity
+	require.NoError(t, db.First(&initial).Error)
+	require.NoError(t, db.Model(&model.AutoCandidateContextCapacity{}).Where("id = ?", initial.Id).Updates(map[string]any{
+		"probe_target_tokens":     32_768,
+		"verified_context_tokens": 32_768,
+		"verification_level":      model.AutoCandidateContextVerificationLowerBound,
+	}).Error)
+
+	advanced, err := runAutoCandidateCertificationPhase(t.Context(), 1, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, advanced.Attempted)
+	assert.Equal(t, 1, advanced.Eligible)
+	var latest model.AutoCandidateContextCapacity
+	require.NoError(t, db.Order("id DESC").First(&latest).Error)
+	assert.Equal(t, model.AutoCandidateContextVerificationClaimedWindow, latest.VerificationLevel)
+	assert.GreaterOrEqual(t, latest.VerifiedContextTokens, latest.ClaimedContextTokens)
 }
 
 func TestAutoCandidateCertificationPhaseSkipsUnavailablePhysicalChannel(t *testing.T) {

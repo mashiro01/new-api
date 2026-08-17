@@ -38,13 +38,13 @@ type autoCandidateCertificationSummary struct {
 }
 
 type autoCandidateCertificationWork struct {
-	autoChannelID         int
-	requiredContextTokens int64
-	candidate             dto.AutoChannelCandidate
-	physical              *model.Channel
-	capabilities          *model.ResolvedModelCapabilities
-	requirements          routeplan.Requirements
-	spec                  service.AutoCandidateProfileSpec
+	autoChannelID              int
+	certificationContextTokens int64
+	candidate                  dto.AutoChannelCandidate
+	physical                   *model.Channel
+	capabilities               *model.ResolvedModelCapabilities
+	requirements               routeplan.Requirements
+	spec                       service.AutoCandidateProfileSpec
 }
 
 type autoCandidateCertificationResult struct {
@@ -85,16 +85,36 @@ func runAutoCandidateCertificationPhase(
 		}
 		end := min(start+autoCandidateCertificationResolverBatchSize, len(work))
 		specs := make([]service.AutoCandidateProfileSpec, end-start)
+		capacitySpecs := make([]service.AutoCandidateContextCapacitySpec, end-start)
 		for index := start; index < end; index++ {
 			specs[index-start] = work[index].spec
+			capacitySpec, specErr := service.ResolveAutoCandidateContextCapacitySpec(
+				work[index].spec,
+				work[index].capabilities.Capabilities.ContextWindowTokens,
+				autoCandidateContextProbeRevision,
+			)
+			if specErr != nil {
+				return summary, fmt.Errorf("resolve auto candidate capacity spec: %w", specErr)
+			}
+			capacitySpecs[index-start] = capacitySpec
 		}
 		resolutions, resolveErr := service.ResolveAutoCandidateProfileCertifications(ctx, specs, now)
 		if resolveErr != nil {
 			return summary, fmt.Errorf("resolve auto candidate certification batch: %w", resolveErr)
 		}
+		capacityResolutions, resolveErr := service.ResolveAutoCandidateContextCapacities(ctx, capacitySpecs, now)
+		if resolveErr != nil {
+			return summary, fmt.Errorf("resolve auto candidate capacity batch: %w", resolveErr)
+		}
 		for index, resolution := range resolutions {
 			item := work[start+index]
-			if isFreshExactAutoCandidateCertification(resolution.Evidence, item.spec, now) {
+			capacity := capacityResolutions[index]
+			capacityEvidence := capacity.Evidence
+			capacityFresh := capacity.Reason == "" && capacityEvidence != nil &&
+				capacityEvidence.VerificationLevel == model.AutoCandidateContextVerificationClaimedWindow &&
+				capacityEvidence.ClaimedContextTokens == capacitySpecs[index].ClaimedContextTokens &&
+				capacityEvidence.VerifiedContextTokens >= capacitySpecs[index].ClaimedContextTokens
+			if isFreshExactAutoCandidateCertification(resolution.Evidence, item.spec, now) && capacityFresh {
 				summary.Fresh++
 				continue
 			}
@@ -139,7 +159,7 @@ func runAutoCandidateCertificationPhase(
 			probeID := "auto-cert-" + hex.EncodeToString(digest[:16])
 			evidence, certifyErr := certifyAutoCandidateProfile(
 				ctx, item.autoChannelID, item.physical, item.candidate, item.capabilities,
-				item.requirements, item.requiredContextTokens, testUserID, probeID, checkedAt,
+				item.requirements, item.certificationContextTokens, testUserID, probeID, checkedAt,
 				checkedAt+int64(autoCandidateCertificationTTL/time.Second),
 			)
 			results <- autoCandidateCertificationResult{evidence: evidence, err: certifyErr}
@@ -234,10 +254,11 @@ func enumerateAutoCandidateCertificationWork(ctx context.Context) ([]autoCandida
 				if err != nil {
 					return nil, fmt.Errorf("resolve auto channel %d candidate %q profile: %w", channel.Id, candidate.ID, err)
 				}
+				// claimed_window evidence must cover the authoritative physical capability claim.
 				work = append(work, autoCandidateCertificationWork{
-					autoChannelID: channel.Id, requiredContextTokens: min(
-						settings.Auto.Contract.ContextWindowTokens, capabilities.Capabilities.ContextWindowTokens,
-					), candidate: candidate, physical: physical,
+					autoChannelID:              channel.Id,
+					certificationContextTokens: capabilities.Capabilities.ContextWindowTokens,
+					candidate:                  candidate, physical: physical,
 					capabilities: capabilities, requirements: requirements, spec: spec,
 				})
 			}

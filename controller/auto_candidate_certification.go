@@ -163,9 +163,14 @@ func ensureAutoCandidateContextCapacity(
 				if observationErr != nil {
 					return nil, observationErr
 				}
-				if _, observationErr = observed.VerifiedContextTokens(); observationErr == nil {
+				verified, verifiedErr := observed.VerifiedContextTokens()
+				observationErr = verifiedErr
+				if observationErr == nil && (verified >= target || target < claimedContextTokens) {
 					observation = &observed
 					break
+				}
+				if observationErr == nil {
+					observationErr = errors.New("auto candidate context capacity probe did not cover the complete claimed window")
 				}
 				if calibrationAttempt == 2 {
 					break
