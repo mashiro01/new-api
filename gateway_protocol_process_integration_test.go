@@ -919,6 +919,47 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		assert.NotContains(t, requests[len(requests)-1].Body, "provider-auto-response-1")
 	})
 
+	t.Run("virtual contract preserves large protocol envelopes", func(t *testing.T) {
+		longInput := strings.Repeat("large-context-segment ", 3_200) + "large-context-tail"
+		for _, test := range []struct {
+			name        string
+			path        string
+			requestBody string
+			outputField string
+		}{
+			{
+				name:        "anthropic messages",
+				path:        "/v1/messages",
+				requestBody: fmt.Sprintf(`{"model":"auto-public","max_tokens":32000,"messages":[{"role":"user","content":%q}]}`, longInput),
+				outputField: `"max_tokens":32000`,
+			},
+			{
+				name:        "openai chat",
+				path:        "/v1/chat/completions",
+				requestBody: fmt.Sprintf(`{"model":"auto-public","max_tokens":131072,"messages":[{"role":"user","content":%q}]}`, longInput),
+				outputField: `"max_tokens":131072`,
+			},
+			{
+				name:        "openai responses",
+				path:        "/v1/responses",
+				requestBody: fmt.Sprintf(`{"model":"auto-public","max_output_tokens":131072,"input":%q}`, longInput),
+				outputField: `"max_output_tokens":131072`,
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				before := len(upstream.Requests())
+				body, status := gatewayJSON(t, client, gatewayURL+test.path, test.requestBody, "")
+				require.Equal(t, http.StatusOK, status, body)
+				requests := upstream.Requests()
+				require.Greater(t, len(requests), before)
+				projected := requests[len(requests)-1].Body
+				assert.Contains(t, projected, "large-context-tail")
+				assert.Contains(t, projected, test.outputField)
+				assert.NotContains(t, projected, `"max_tokens":8192`)
+			})
+		}
+	})
+
 	t.Run("responses compact canonical safety", func(t *testing.T) {
 		upstream.SetCompactMode("portable")
 
@@ -1095,10 +1136,45 @@ func (u *gatewayMatrixUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request
 	u.mu.Unlock()
 
 	if selectionOnly {
+		allowed := strings.Split(r.Header.Get("X-New-API-Auto-Allowed-Models"), ",")
+		candidates := make([]map[string]any, 0, len(allowed))
+		allowedCandidates := make(map[string]struct{}, len(allowed))
+		for _, candidate := range allowed {
+			candidate = strings.TrimSpace(candidate)
+			if candidate != "" {
+				candidates = append(candidates, map[string]any{"model": candidate, "score": float64(len(allowed) - len(candidates) - 1)})
+				allowedCandidates[candidate] = struct{}{}
+			}
+		}
+		if len(candidates) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		selected := r.Header.Get("X-New-API-Auto-Preferred-Model")
+		if _, fallbackFixture := allowedCandidates["secondary"]; fallbackFixture {
+			selected = "primary"
+			for index := range candidates {
+				if candidates[index]["model"] == selected {
+					candidates[0], candidates[index] = candidates[index], candidates[0]
+					break
+				}
+			}
+		}
+		if _, ok := allowedCandidates[selected]; !ok {
+			selected = candidates[0]["model"].(string)
+		}
+		for index := range candidates {
+			candidates[index]["score"] = float64(len(candidates) - index - 1)
+		}
+		response, err := common.Marshal(map[string]any{"version": "v1", "selected_model": selected, "candidates": candidates})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Vsr-Selection-Only", "v1")
-		w.Header().Set("X-Vsr-Selected-Model", "primary")
-		_, _ = io.WriteString(w, `{"version":"v1","selected_model":"primary","candidates":[{"model":"primary","score":1},{"model":"secondary","score":0}]}`)
+		w.Header().Set("X-Vsr-Selected-Model", selected)
+		_, _ = w.Write(response)
 		return
 	}
 
@@ -1327,17 +1403,23 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	require.NoError(t, db.Create(&models).Error)
 
 	autoCandidate := dto.AutoChannelCandidate{ID: "primary", ChannelID: 1004, Model: "auto-physical", TargetProtocol: dto.AutoTargetResponses, ZeroDataRetention: true}
+	autoClaudeCandidate := dto.AutoChannelCandidate{ID: "claude", ChannelID: 1001, Model: "claude-fixed", TargetProtocol: dto.AutoTargetClaude, ZeroDataRetention: true}
 	contract := &dto.AutoVirtualModelContract{
-		IngressProtocols: []string{dto.AutoTargetResponses}, ContextWindowTokens: 262_144, MaxOutputTokens: 131_072,
+		IngressProtocols: []string{dto.AutoTargetOpenAIChat, dto.AutoTargetResponses, dto.AutoTargetClaude}, ContextWindowTokens: 262_144, MaxOutputTokens: 131_072,
 		ThinkingModes: []string{dto.AutoThinkingModeDisabled}, DefaultThinkingMode: dto.AutoThinkingModeDisabled,
 		SupportsTools: true, SupportsParallelTools: true, SupportsStructured: true, SupportsStreaming: true,
 		SupportsCacheRead: true, SupportsCacheWrite5m: true, SupportsCacheWrite1h: true,
 	}
 	auto := model.Channel{Id: 1007, Type: constant.ChannelTypeAuto, Status: common.ChannelStatusEnabled, Name: "auto-public", Models: "auto-public", Group: "default"}
-	auto.SetOtherSettings(dto.ChannelOtherSettings{Auto: &dto.AutoChannelConfig{DefaultCandidate: "primary", Contract: contract, Candidates: []dto.AutoChannelCandidate{autoCandidate}}})
+	auto.SetOtherSettings(dto.ChannelOtherSettings{Auto: &dto.AutoChannelConfig{
+		DefaultCandidate: "primary", Contract: contract,
+		Candidates: []dto.AutoChannelCandidate{autoCandidate, autoClaudeCandidate},
+		Router:     &dto.AutoRouterTarget{ChannelID: 1008, Model: "fallback-router", TargetProtocol: dto.AutoTargetOpenAIChat},
+	}})
 	require.NoError(t, db.Create(&auto).Error)
 	require.NoError(t, auto.AddAbilities(db))
 	seedGatewayAutoEvidence(t, db, autoCandidate)
+	seedGatewayAutoEvidence(t, db, autoClaudeCandidate)
 
 	fallbackContract := &dto.AutoVirtualModelContract{
 		IngressProtocols: []string{dto.AutoTargetOpenAIChat}, ContextWindowTokens: 262_144, MaxOutputTokens: 131_072,
