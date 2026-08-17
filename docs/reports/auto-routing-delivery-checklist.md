@@ -40,7 +40,7 @@ Semantic/EvalScope verifier 仍缺独立
 - [x] 非流式、SSE、函数工具、并行工具、工具结果续传。
 - [x] Claude 缓存 usage 跨协议转换和对外模型身份隐藏。
 - [x] 管理员路由、转换和 Shadow 审计。
-- [x] 根模块 1,876 项及全仓 race、relaykit 独立 test/vet/build 与 focused race、client-e2e 37 项、EvalScope 36 项及前端生产构建通过。
+- [x] 根模块 1,960 项及全仓 race、relaykit 独立 test/vet/build 与 focused race、client-e2e 37 项、EvalScope 36 项及前端生产构建通过。
 - [x] Holdout v1：接受率 93.3%，接受结果匹配率 100%，p95 117 ms。
 - [ ] Semantic Router 接管生产选择。当前明确不允许。
 
@@ -372,6 +372,12 @@ p50/p95/p99 为 46/340/1104ms，SSE 总耗时为 59/527/1183ms、首包为 31/33
 40→57→40、TCP 13→29→13，DB `InUse=0` 且 wait 不增长，Redis timeout 不增长。该结果仍是
 本地 SQLite/miniredis/synthetic upstream 稳定性证据，不替代生产节点拓扑 soak、真实供应商
 容量或质量证据。
+
+最终本地回归再次通过：根模块 `go test ./... -count=1` 覆盖 99 个包共 1,960 项，
+`go test -race -tags=integration . -run '^TestGatewayProtocolMatrixWithExplicitAutoProcess$' -count=1`
+覆盖 40 项 gateway process 合同，`relaykit` 在 `GOWORK=off` 下独立构建通过。EvalScope
+36 项离线测试、`newapi-auto` smoke 规划和 45-run verifier preparation 均通过；preparation
+按设计以退出码 3 保持 BLOCKED，`generation_invoked=false`，未消耗供应商额度。
 
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30
