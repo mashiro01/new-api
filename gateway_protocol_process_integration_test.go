@@ -396,136 +396,151 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 			"sk-gatewaytenant2token",
 			"sk-gatewaytenant3token",
 		}
-		const requestsPerRung = 64
-		for _, concurrency := range []int{1, 4, 8, 16} {
-			t.Run(fmt.Sprintf("c%d", concurrency), func(t *testing.T) {
-				upstream.SetLoadBarrier(concurrency)
-				start := make(chan struct{})
-				results := make(chan gatewayHTTPResult, concurrency)
-				var workers sync.WaitGroup
-				for index := 0; index < concurrency; index++ {
-					workers.Add(1)
-					go func(index int) {
-						defer workers.Done()
-						<-start
-						body := fmt.Sprintf(`{"model":"auto-fallback-public","messages":[{"role":"user","content":"barrier %d"}]}`, index)
-						results <- gatewayRequest(t.Context(), client, gatewayURL+"/v1/chat/completions", body, tokens[index%len(tokens)])
-					}(index)
-				}
-				close(start)
-				workers.Wait()
-				close(results)
-				for result := range results {
-					require.NoError(t, result.err)
-					require.Equal(t, http.StatusOK, result.status, result.body)
-				}
-				assert.Equal(t, concurrency, upstream.LoadMaxActive())
-				upstream.DisableLoadBarrier()
-				require.Eventually(t, func() bool {
-					var unfinished int64
-					err := auditDB.Model(&model.BillingLedger{}).
-						Where("status IN ?", []string{model.BillingLedgerStatusReserved, model.BillingLedgerStatusDispatched}).
-						Count(&unfinished).Error
-					return err == nil && unfinished == 0
-				}, 5*time.Second, 25*time.Millisecond)
+		workloads := []struct {
+			name         string
+			scenarioPath string
+			stream       bool
+		}{
+			{name: "non-stream", scenarioPath: "eval/client-e2e/scenarios-load.json"},
+			{name: "sse", scenarioPath: "eval/client-e2e/scenarios-load-stream.json", stream: true},
+		}
+		for _, workload := range workloads {
+			t.Run(workload.name, func(t *testing.T) {
+				const requestsPerRung = 64
+				for _, concurrency := range []int{1, 4, 8, 16} {
+					t.Run(fmt.Sprintf("c%d", concurrency), func(t *testing.T) {
+						upstream.SetLoadBarrier(concurrency)
+						start := make(chan struct{})
+						results := make(chan gatewayHTTPResult, concurrency)
+						var workers sync.WaitGroup
+						for index := 0; index < concurrency; index++ {
+							workers.Add(1)
+							go func(index int) {
+								defer workers.Done()
+								<-start
+								body := fmt.Sprintf(`{"model":"auto-fallback-public","messages":[{"role":"user","content":"barrier %d"}]}`, index)
+								if workload.stream {
+									body = fmt.Sprintf(`{"model":"auto-fallback-public","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"barrier %d"}]}`, index)
+								}
+								results <- gatewayRequest(t.Context(), client, gatewayURL+"/v1/chat/completions", body, tokens[index%len(tokens)])
+							}(index)
+						}
+						close(start)
+						workers.Wait()
+						close(results)
+						for result := range results {
+							require.NoError(t, result.err)
+							require.Equal(t, http.StatusOK, result.status, result.body)
+						}
+						assert.Equal(t, concurrency, upstream.LoadMaxActive())
+						upstream.DisableLoadBarrier()
+						require.Eventually(t, func() bool {
+							var unfinished int64
+							err := auditDB.Model(&model.BillingLedger{}).
+								Where("status IN ?", []string{model.BillingLedgerStatusReserved, model.BillingLedgerStatusDispatched}).
+								Count(&unfinished).Error
+							return err == nil && unfinished == 0
+						}, 5*time.Second, 25*time.Millisecond)
 
-				var beforeTokens []model.Token
-				require.NoError(t, auditDB.Where("key IN ?", []string{"gatewaymatrixtoken", "gatewaytenant1token", "gatewaytenant2token", "gatewaytenant3token"}).Find(&beforeTokens).Error)
-				require.Len(t, beforeTokens, 4)
-				beforeTokenQuota := make(map[int]int, 4)
-				beforeUserQuota := make(map[int]int, 4)
-				for _, token := range beforeTokens {
-					beforeTokenQuota[token.Id] = token.RemainQuota
-					var user model.User
-					require.NoError(t, auditDB.First(&user, token.UserId).Error)
-					beforeUserQuota[user.Id] = user.Quota
-				}
+						var beforeTokens []model.Token
+						require.NoError(t, auditDB.Where("key IN ?", []string{"gatewaymatrixtoken", "gatewaytenant1token", "gatewaytenant2token", "gatewaytenant3token"}).Find(&beforeTokens).Error)
+						require.Len(t, beforeTokens, 4)
+						beforeTokenQuota := make(map[int]int, 4)
+						beforeUserQuota := make(map[int]int, 4)
+						for _, token := range beforeTokens {
+							beforeTokenQuota[token.Id] = token.RemainQuota
+							var user model.User
+							require.NoError(t, auditDB.First(&user, token.UserId).Error)
+							beforeUserQuota[user.Id] = user.Quota
+						}
 
-				experimentID := fmt.Sprintf("synthetic-local-c%d", concurrency)
-				resultsPath := filepath.Join(testDir, experimentID+".jsonl")
-				reportPath := filepath.Join(testDir, experimentID+"-report.json")
-				run := exec.CommandContext(t.Context(), runnerBinary,
-					"-base-url", gatewayURL, "-model", "auto-fallback-public", "-experiment-id", experimentID,
-					"-scenarios", "eval/client-e2e/scenarios-load.json", "-candidate-config-hash", "synthetic-fixture-v1",
-					"-router-image", "synthetic-fixture-v1", "-router-config-hash", "synthetic-fixture-v1",
-					"-router-threshold", "deterministic", "-concurrency", fmt.Sprint(concurrency),
-					"-repetitions", fmt.Sprint(requestsPerRung), "-out", resultsPath,
-				)
-				run.Env = append(os.Environ(), "NEW_API_E2E_TOKENS="+strings.Join(tokens, ","))
-				output, err := run.CombinedOutput()
-				require.NoError(t, err, string(output))
-				report := exec.CommandContext(t.Context(), loadReportBinary,
-					"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
-					"-min-virtual-users", fmt.Sprint(concurrency), "-min-token-slots", fmt.Sprint(min(concurrency, len(tokens))),
-				)
-				output, err = report.CombinedOutput()
-				require.NoError(t, err, string(output))
-				reportBytes, err := os.ReadFile(reportPath)
-				require.NoError(t, err)
-				t.Logf("synthetic local c%d report: %s", concurrency, strings.TrimSpace(string(reportBytes)))
+						experimentID := fmt.Sprintf("synthetic-local-%s-c%d", workload.name, concurrency)
+						resultsPath := filepath.Join(testDir, experimentID+".jsonl")
+						reportPath := filepath.Join(testDir, experimentID+"-report.json")
+						run := exec.CommandContext(t.Context(), runnerBinary,
+							"-base-url", gatewayURL, "-model", "auto-fallback-public", "-experiment-id", experimentID,
+							"-scenarios", workload.scenarioPath, "-candidate-config-hash", "synthetic-fixture-v1",
+							"-router-image", "synthetic-fixture-v1", "-router-config-hash", "synthetic-fixture-v1",
+							"-router-threshold", "deterministic", "-concurrency", fmt.Sprint(concurrency),
+							"-repetitions", fmt.Sprint(requestsPerRung), "-out", resultsPath,
+						)
+						run.Env = append(os.Environ(), "NEW_API_E2E_TOKENS="+strings.Join(tokens, ","))
+						output, err := run.CombinedOutput()
+						require.NoError(t, err, string(output))
+						report := exec.CommandContext(t.Context(), loadReportBinary,
+							"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
+							"-min-virtual-users", fmt.Sprint(concurrency), "-min-token-slots", fmt.Sprint(min(concurrency, len(tokens))),
+						)
+						output, err = report.CombinedOutput()
+						require.NoError(t, err, string(output))
+						reportBytes, err := os.ReadFile(reportPath)
+						require.NoError(t, err)
+						t.Logf("synthetic local %s c%d report: %s", workload.name, concurrency, strings.TrimSpace(string(reportBytes)))
 
-				var evaluations []model.AutoRouteEvaluation
-				require.Eventually(t, func() bool {
-					evaluations = nil
-					return auditDB.Where("experiment_id = ?", experimentID).Find(&evaluations).Error == nil && len(evaluations) == requestsPerRung
-				}, 10*time.Second, 25*time.Millisecond)
-				requestIDs := make([]string, 0, requestsPerRung)
-				for _, evaluation := range evaluations {
-					requestIDs = append(requestIDs, evaluation.RequestId)
-				}
-				var attempts []model.SupplierRequestAttempt
-				var ledgers []model.BillingLedger
-				require.EventuallyWithT(t, func(collected *assert.CollectT) {
-					attempts = nil
-					ledgers = nil
-					assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&attempts).Error)
-					assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&ledgers).Error)
-					assert.Len(collected, attempts, requestsPerRung)
-					assert.Len(collected, ledgers, requestsPerRung)
-					for _, ledger := range ledgers {
-						assert.Equal(collected, model.BillingLedgerStatusSettled, ledger.Status, ledger.RequestId)
-					}
-				}, 10*time.Second, 25*time.Millisecond)
-				for _, attempt := range attempts {
-					assert.Equal(t, 1005, attempt.ChannelId)
-					assert.Equal(t, model.SupplierAttemptStatusSucceeded, attempt.Status)
-					assert.True(t, attempt.WasDispatched)
-					assert.EqualValues(t, 2, attempt.PromptTokens)
-					assert.EqualValues(t, 2, attempt.CompletionTokens)
-				}
-				expectedByUser := make(map[int]int64, 4)
-				expectedByToken := make(map[int]int64, 4)
-				for _, ledger := range ledgers {
-					assert.EqualValues(t, 4, ledger.ActualQuota)
-					expectedByUser[ledger.UserId] += ledger.ActualQuota
-					expectedByToken[ledger.TokenId] += ledger.ActualQuota
-				}
+						var evaluations []model.AutoRouteEvaluation
+						require.Eventually(t, func() bool {
+							evaluations = nil
+							return auditDB.Where("experiment_id = ?", experimentID).Find(&evaluations).Error == nil && len(evaluations) == requestsPerRung
+						}, 10*time.Second, 25*time.Millisecond)
+						requestIDs := make([]string, 0, requestsPerRung)
+						for _, evaluation := range evaluations {
+							requestIDs = append(requestIDs, evaluation.RequestId)
+						}
+						var attempts []model.SupplierRequestAttempt
+						var ledgers []model.BillingLedger
+						require.EventuallyWithT(t, func(collected *assert.CollectT) {
+							attempts = nil
+							ledgers = nil
+							assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&attempts).Error)
+							assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&ledgers).Error)
+							assert.Len(collected, attempts, requestsPerRung)
+							assert.Len(collected, ledgers, requestsPerRung)
+							for _, ledger := range ledgers {
+								assert.Equal(collected, model.BillingLedgerStatusSettled, ledger.Status, ledger.RequestId)
+							}
+						}, 10*time.Second, 25*time.Millisecond)
+						for _, attempt := range attempts {
+							assert.Equal(t, 1005, attempt.ChannelId)
+							assert.Equal(t, model.SupplierAttemptStatusSucceeded, attempt.Status)
+							assert.True(t, attempt.WasDispatched)
+							assert.EqualValues(t, 2, attempt.PromptTokens)
+							assert.EqualValues(t, 2, attempt.CompletionTokens)
+						}
+						expectedByUser := make(map[int]int64, 4)
+						expectedByToken := make(map[int]int64, 4)
+						for _, ledger := range ledgers {
+							assert.EqualValues(t, 4, ledger.ActualQuota)
+							expectedByUser[ledger.UserId] += ledger.ActualQuota
+							expectedByToken[ledger.TokenId] += ledger.ActualQuota
+						}
 
-				_, err = model.DeliverBillingLogOutbox(requestsPerRung)
-				require.NoError(t, err)
-				var consumeLogs []model.Log
-				require.Eventually(t, func() bool {
-					consumeLogs = nil
-					return auditDB.Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDs).Find(&consumeLogs).Error == nil && len(consumeLogs) == requestsPerRung
-				}, 5*time.Second, 25*time.Millisecond)
-				for _, log := range consumeLogs {
-					assert.Equal(t, 4, log.Quota)
-					assert.Equal(t, 2, log.PromptTokens)
-					assert.Equal(t, 2, log.CompletionTokens)
-				}
-				var pendingOutbox int64
-				require.NoError(t, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDs, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
-				assert.Zero(t, pendingOutbox)
+						_, err = model.DeliverBillingLogOutbox(requestsPerRung)
+						require.NoError(t, err)
+						var consumeLogs []model.Log
+						require.Eventually(t, func() bool {
+							consumeLogs = nil
+							return auditDB.Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDs).Find(&consumeLogs).Error == nil && len(consumeLogs) == requestsPerRung
+						}, 5*time.Second, 25*time.Millisecond)
+						for _, log := range consumeLogs {
+							assert.Equal(t, 4, log.Quota)
+							assert.Equal(t, 2, log.PromptTokens)
+							assert.Equal(t, 2, log.CompletionTokens)
+						}
+						var pendingOutbox int64
+						require.NoError(t, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDs, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
+						assert.Zero(t, pendingOutbox)
 
-				for tokenID, beforeQuota := range beforeTokenQuota {
-					var token model.Token
-					require.NoError(t, auditDB.First(&token, tokenID).Error)
-					assert.EqualValues(t, expectedByToken[tokenID], int64(beforeQuota-token.RemainQuota))
-				}
-				for userID, beforeQuota := range beforeUserQuota {
-					var user model.User
-					require.NoError(t, auditDB.First(&user, userID).Error)
-					assert.EqualValues(t, expectedByUser[userID], int64(beforeQuota-user.Quota))
+						for tokenID, beforeQuota := range beforeTokenQuota {
+							var token model.Token
+							require.NoError(t, auditDB.First(&token, tokenID).Error)
+							assert.EqualValues(t, expectedByToken[tokenID], int64(beforeQuota-token.RemainQuota))
+						}
+						for userID, beforeQuota := range beforeUserQuota {
+							var user model.User
+							require.NoError(t, auditDB.First(&user, userID).Error)
+							assert.EqualValues(t, expectedByUser[userID], int64(beforeQuota-user.Quota))
+						}
+					})
 				}
 			})
 		}
@@ -1247,6 +1262,8 @@ func chatStreamResponse() string {
 		`data: {"id":"provider-chat-stream","object":"chat.completion.chunk","model":"gpt-fixed-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"chat stream"},"finish_reason":null}]}`,
 		"",
 		`data: {"id":"provider-chat-stream","object":"chat.completion.chunk","model":"gpt-fixed-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+		`data: {"id":"provider-chat-stream","object":"chat.completion.chunk","model":"gpt-fixed-chat","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}`,
 		"",
 		"data: [DONE]",
 		"",

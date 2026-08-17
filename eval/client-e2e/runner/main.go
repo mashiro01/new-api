@@ -482,6 +482,9 @@ func runScenarioContext(ctx context.Context, client *http.Client, baseURL string
 	if malformed {
 		entry.Failures = append(entry.Failures, "malformed_response_event")
 	}
+	if item.Stream && !hasStreamTerminal(item.Protocol, entry.EventTypes) {
+		entry.Failures = append(entry.Failures, "missing_stream_terminal")
+	}
 	if len(entry.PublicModels) == 0 {
 		entry.Failures = append(entry.Failures, "missing_public_model")
 	}
@@ -610,7 +613,11 @@ func responseDocuments(data []byte, stream bool) ([]any, []string, bool) {
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
+		if payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			eventSet["[DONE]"] = struct{}{}
 			continue
 		}
 		var document any
@@ -624,6 +631,26 @@ func responseDocuments(data []byte, stream bool) ([]any, []string, bool) {
 		malformed = true
 	}
 	return documents, sortedKeys(eventSet), malformed
+}
+
+func hasStreamTerminal(protocol string, events []string) bool {
+	for _, event := range events {
+		switch protocol {
+		case "openai-chat":
+			if event == "[DONE]" {
+				return true
+			}
+		case "anthropic-messages":
+			if event == "message_stop" {
+				return true
+			}
+		case "openai-responses":
+			if event == "response.completed" || event == "response.done" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func collectEvidence(value any, models map[string]struct{}, tools map[string]struct{}, usage map[string]int) {

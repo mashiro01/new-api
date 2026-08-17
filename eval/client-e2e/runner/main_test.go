@@ -246,6 +246,39 @@ func TestResponseDocumentsParsesResponsesSSE(t *testing.T) {
 	require.Len(t, documents, 2)
 }
 
+func TestResponseDocumentsRetainsOpenAIChatTerminal(t *testing.T) {
+	t.Parallel()
+	raw := strings.Join([]string{
+		`data: {"model":"newapi-auto","choices":[{"delta":{"content":"OK"}}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	documents, events, malformed := responseDocuments([]byte(raw), true)
+
+	assert.False(t, malformed)
+	assert.Equal(t, []string{"[DONE]"}, events)
+	require.Len(t, documents, 1)
+	assert.True(t, hasStreamTerminal("openai-chat", events))
+}
+
+func TestRunScenarioRejectsStreamWithoutTerminalEvent(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: staticResponseTransport{
+		status: http.StatusOK,
+		body:   `data: {"model":"newapi-auto","choices":[{"delta":{"content":"partial"}}]}` + "\n\n",
+	}}
+
+	got := runScenario(client, "https://gateway.example", "token", "experiment", "newapi-auto", scenario{
+		ID: "truncated-stream", Protocol: "openai-chat", Path: "/v1/chat/completions", Stream: true,
+		Body: map[string]any{"stream": true, "messages": []any{map[string]any{"role": "user", "content": "OK"}}},
+	})
+
+	assert.Equal(t, "fail", got.Status)
+	assert.Contains(t, got.Failures, "missing_stream_terminal")
+}
+
 func TestCollectEvidenceDeduplicatesTools(t *testing.T) {
 	t.Parallel()
 	models := map[string]struct{}{}

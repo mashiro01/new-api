@@ -94,12 +94,14 @@ observability. Neither report substitutes for the other.
 
 ## Synthetic local ladder
 
-`scenarios-load.json` is the single-request workload used by the process-level
-1/4/8/16 concurrency gate. Each rung runs 64 requests through a real gateway
-process and local synthetic upstream, then applies `load-report` with a 100%
-success threshold. The fixture separately proves achieved concurrency with a
-barrier and checks every request against the supplier attempt, settled billing
-ledger, consume log, outbox, user balance and token balance.
+`scenarios-load.json` and `scenarios-load-stream.json` are the independent
+non-stream and SSE workloads used by the process-level 1/4/8/16 concurrency
+gate. Each workload/rung runs 64 requests through a real gateway process and
+local synthetic upstream, then applies `load-report` with a 100% success
+threshold. The fixture separately proves achieved concurrency with a barrier
+and checks every request against the supplier attempt, settled billing ledger,
+consume log, outbox, user balance and token balance. SSE also requires the
+protocol terminal marker and authoritative usage before it can pass.
 
 These measurements describe local gateway overhead and accounting behavior
 only. They are not provider latency, provider capacity, routing-quality,

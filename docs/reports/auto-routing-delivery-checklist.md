@@ -337,8 +337,15 @@ Gate 2 后，B1、B2、B3 并行。
 实际并发达到各档目标；每个请求均核对唯一 succeeded supplier attempt、2 input + 2 output、
 settled ledger `actual_quota=4`、唯一 consume log、outbox drain，以及用户/token 双余额守恒。
 第二次复测的本地 p50/p95/p99 分别为 c1 6/7/7ms、c4 13/59/160ms、c8 19/125/208ms、
-c16 56/276/473ms。该证据仅代表 synthetic upstream 下的网关/SQLite/计费闭环；不代表真实
-供应商延迟、容量、模型质量或生产吞吐，且未覆盖 SSE、资源曲线与 soak，因此不关闭 B1。
+c16 56/276/473ms。该非流式证据仅代表 synthetic upstream 下的网关/SQLite/计费闭环；
+不代表真实供应商延迟、容量、模型质量或生产吞吐，且未覆盖资源曲线与 soak，因此不关闭 B1。
+
+同日补齐独立 SSE 1/4/8/16 阶梯，每档同样 64/64 成功并通过全部逐请求计费守恒；runner
+现按协议强制终态，OpenAI Chat 缺 `[DONE]`、Anthropic 缺 `message_stop`、Responses 缺
+`response.completed/response.done` 均失败。SSE 第二次 p50/p95/p99 分别为 c1 7/8/9ms、
+c4 14/88/166ms、c8 47/145/168ms、c16 92/312/589ms；TTFT 分别为 c1 3/4/5ms、
+c4 8/62/152ms、c8 25/135/162ms、c16 56/278/585ms。吞吐、CPU/内存/FD/连接池与 soak
+仍未形成门禁，因此 B1 保持未完成。
 
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30
