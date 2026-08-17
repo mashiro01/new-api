@@ -66,6 +66,8 @@ class ReadinessGateTest(unittest.TestCase):
             "status": "ready",
             "datasets": [{
                 "benchmark_id": "bench",
+                "execution_binding": "local_dataset",
+                "execution_args": {},
                 "dataset": "bench",
                 "config": "default",
                 "split": "test",

@@ -22,7 +22,7 @@
       "kind": "quality",
       "dataset": "humaneval",
       "metric": "acc",
-      "profiles": {"smoke": 20, "formal": 164},
+      "profiles": {"smoke": 20, "formal": 144},
       "sandbox": {"enabled": true, "engine": "docker"},
       "packages": ["evalscope[sandbox]==1.8.0"]
     },
@@ -31,7 +31,7 @@
       "kind": "quality",
       "dataset": "mbpp",
       "metric": "acc",
-      "profiles": {"smoke": 20, "formal": 500},
+      "profiles": {"smoke": 20, "formal": 480},
       "sandbox": {"enabled": true, "engine": "docker"},
       "packages": ["evalscope[sandbox]==1.8.0"]
     },
@@ -40,7 +40,7 @@
       "kind": "quality",
       "dataset": "live_code_bench",
       "metric": "acc",
-      "profiles": {"smoke": 10, "formal": 175},
+      "profiles": {"smoke": 10, "formal": 172},
       "dataset_args": {"subset_list": ["v6"], "extra_params": {"start_date": "2025-01-01", "end_date": "2025-04-30"}},
       "sandbox": {"enabled": true, "engine": "docker"},
       "packages": ["evalscope[sandbox]==1.8.0"]

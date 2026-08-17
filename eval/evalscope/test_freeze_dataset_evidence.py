@@ -42,6 +42,7 @@ class FreezeDatasetEvidenceTest(unittest.TestCase):
 
             self.assertTrue(evidence["ready"])
             record = evidence["datasets"][0]
+            self.assertEqual("local_dataset", record["execution_binding"])
             self.assertEqual(["a", "b", "c"], record["ordered_sample_ids"])
             self.assertEqual(["b", "c"], record["verifier_sample_ids"])
             self.assertEqual([], record["calibration_overlap"])

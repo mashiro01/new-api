@@ -132,13 +132,21 @@ def build_eval_command(
     if limit:
         command.extend(("--limit", str(limit)))
     dataset_args = dict(benchmark.get("dataset_args") or {})
-    if dataset_record:
+    if dataset_record and dataset_record.get("execution_binding") == "local_dataset":
         dataset_args.update({
             "dataset_id": dataset_record["evalscope_dataset_id"],
             "subset_list": [dataset_record["evalscope_subset"]],
         })
     if dataset_args:
         command.extend(("--dataset-args", stable_json({benchmark["dataset"]: dataset_args})))
+    if dataset_record and dataset_record.get("execution_binding") == "harbor_dataset":
+        command.extend(("--auto-harbor-dataset-ref", dataset_record["upstream_revision"]))
+    if dataset_record and dataset_record.get("execution_binding") == "bfcl_package":
+        verifier = dataset_record.get("evalscope_source") or {}
+        command.extend((
+            "--auto-bfcl-verifier-source", str(verifier.get("path") or ""),
+            "--auto-bfcl-verifier-sha256", str(verifier.get("sha256") or ""),
+        ))
     if benchmark.get("sandbox"):
         command.extend(("--sandbox", stable_json(benchmark["sandbox"])))
     if suite["defaults"].get("collect_perf"):

@@ -165,6 +165,8 @@ def freeze(spec: dict[str, Any], dataset_root: Path) -> dict[str, Any]:
         )
         frozen.append({
             "benchmark_id": benchmark_id,
+            "execution_binding": str(dataset.get("execution_binding") or "local_dataset"),
+            "execution_args": dataset.get("execution_args") or {},
             "dataset": str(dataset.get("dataset") or "").strip(),
             "config": str(dataset.get("config") or "").strip(),
             "split": str(dataset.get("split") or "").strip(),

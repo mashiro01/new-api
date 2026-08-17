@@ -16,9 +16,11 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["benchmark_id", "dataset", "config", "split", "upstream_uri", "upstream_revision", "upstream_revision_immutable", "format", "source", "upstream_format", "upstream_source", "logical_content_sha256", "evalscope_dataset_id", "evalscope_subset", "evalscope_source", "verifier_content_sha256", "sample_id_field", "sample_count", "ordered_sample_ids", "ordered_sample_ids_sha256", "verifier_sample_ids", "verifier_sample_ids_sha256", "calibration_sample_ids", "calibration_overlap", "eligible", "blockers"],
+        "required": ["benchmark_id", "execution_binding", "execution_args", "dataset", "config", "split", "upstream_uri", "upstream_revision", "upstream_revision_immutable", "format", "source", "upstream_format", "upstream_source", "logical_content_sha256", "evalscope_dataset_id", "evalscope_subset", "evalscope_source", "verifier_content_sha256", "sample_id_field", "sample_count", "ordered_sample_ids", "ordered_sample_ids_sha256", "verifier_sample_ids", "verifier_sample_ids_sha256", "calibration_sample_ids", "calibration_overlap", "eligible", "blockers"],
         "properties": {
           "benchmark_id": {"type": "string", "minLength": 1},
+          "execution_binding": {"enum": ["local_dataset", "bfcl_package", "harbor_dataset"]},
+          "execution_args": {"type": "object"},
           "dataset": {"type": "string"},
           "config": {"type": "string"},
           "split": {"type": "string"},

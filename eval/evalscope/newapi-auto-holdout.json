@@ -9,7 +9,7 @@
   "public_model": "newapi-auto",
   "suite": {
     "path": "eval/evalscope/newapi-auto-suite.json",
-    "sha256": "466af0b821f3e7d6c303b2e2ec30cb6c07b248b008772c9dd4325ec193d78cc6"
+    "sha256": "8619c05b9bdbf008b183b8c61d2607ea03da7a386761c2c7c2593484cc4f5da6"
   },
   "task_structure_source": {
     "path": "eval/evalscope/suite.json",

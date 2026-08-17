@@ -103,6 +103,7 @@ class RunnerTest(unittest.TestCase):
     def test_dataset_evidence_binds_scoring_command_to_frozen_local_rows(self):
         record = {
             "benchmark_id": "humaneval",
+            "execution_binding": "local_dataset",
             "evalscope_dataset_id": "/tmp/frozen/humaneval",
             "evalscope_subset": "default",
             "verifier_sample_ids_sha256": "a" * 64,
@@ -123,6 +124,52 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual("/tmp/frozen/humaneval", dataset_args["humaneval"]["dataset_id"])
         self.assertEqual(["default"], dataset_args["humaneval"]["subset_list"])
         self.assertEqual("a" * 64, plan[0]["dataset_sample_ids_sha256"])
+
+    def test_native_dataset_evidence_pins_harbor_ref_without_overriding_adapter_args(self):
+        benchmark = next(
+            item for item in self.suite["benchmarks"] if item["id"] == "terminal_bench_2_1"
+        )
+        record = {
+            "execution_binding": "harbor_dataset",
+            "upstream_revision": "sha256:" + "b" * 64,
+            "verifier_sample_ids_sha256": "c" * 64,
+        }
+
+        command = runner.build_eval_command(
+            self.suite, self.suite["arms"][-1], benchmark, "smoke",
+            "https://auto.invalid/v1/chat/completions", Path("/tmp/eval"), record,
+        )
+
+        self.assertEqual(
+            record["upstream_revision"],
+            command[command.index("--auto-harbor-dataset-ref") + 1],
+        )
+        dataset_args = json.loads(command[command.index("--dataset-args") + 1])
+        self.assertNotIn("dataset_id", dataset_args["terminal_bench_v2_1"])
+
+    def test_native_bfcl_evidence_pins_exact_verifier_rows(self):
+        benchmark = next(
+            item for item in self.suite["benchmarks"] if item["id"] == "bfcl_v4"
+        )
+        record = {
+            "execution_binding": "bfcl_package",
+            "evalscope_source": {"path": "/tmp/bfcl.jsonl", "sha256": "d" * 64},
+            "verifier_sample_ids_sha256": "e" * 64,
+        }
+
+        command = runner.build_eval_command(
+            self.suite, self.suite["arms"][-1], benchmark, "smoke",
+            "https://auto.invalid/v1/chat/completions", Path("/tmp/eval"), record,
+        )
+
+        self.assertEqual(
+            "/tmp/bfcl.jsonl",
+            command[command.index("--auto-bfcl-verifier-source") + 1],
+        )
+        self.assertEqual(
+            "d" * 64,
+            command[command.index("--auto-bfcl-verifier-sha256") + 1],
+        )
 
     def test_plan_applies_same_benchmark_to_every_arm_without_secret(self):
         plan = runner.build_plan(

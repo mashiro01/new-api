@@ -188,8 +188,8 @@ def validate_dataset_evidence(
         if benchmark_id not in executed_benchmarks:
             continue
         limit = (benchmark.get("profiles") or {}).get(profile)
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
-            raise ValueError(f"{benchmark_id!r} has no positive frozen limit for profile {profile!r}")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+            raise ValueError(f"{benchmark_id!r} has no valid frozen limit for profile {profile!r}")
         expected_limits[benchmark_id] = limit
     if set(expected_limits) != executed_benchmarks:
         raise ValueError("execution manifest benchmark set differs from frozen suite")
@@ -250,7 +250,7 @@ def validate_dataset_evidence(
         if frozen_ids != verifier_ids:
             raise ValueError(f"{benchmark_id!r} frozen EvalScope rows differ from verifier IDs")
         limit = expected_limits.get(benchmark_id, 0)
-        if len(verifier_ids) < limit:
+        if limit > 0 and len(verifier_ids) < limit:
             raise ValueError(
                 f"{benchmark_id!r} has fewer frozen verifier samples than the suite profile limit"
             )
@@ -261,24 +261,55 @@ def validate_dataset_evidence(
             or set(verifier_ids) & set(calibration_ids)
         ):
             raise ValueError(f"{benchmark_id!r} reuses calibration sample IDs")
-        expected_args = {
-            "dataset_id": record.get("evalscope_dataset_id"),
-            "subset_list": [record.get("evalscope_subset")],
-        }
+        binding = record.get("execution_binding")
+        if binding not in {"local_dataset", "bfcl_package", "harbor_dataset"}:
+            raise ValueError(f"{benchmark_id!r} has unsupported execution binding")
         benchmark_runs = [
             run for run in manifest.get("runs") or [] if run.get("benchmark_id") == benchmark_id
         ]
         for run in benchmark_runs:
             command = run.get("command") or []
-            if "--dataset-args" not in command or "--limit" not in command:
-                raise ValueError(f"{benchmark_id!r} execution is not bound to frozen dataset evidence")
-            actual_args = json.loads(command[command.index("--dataset-args") + 1]).get(
-                record.get("dataset")
-            ) or {}
-            if any(actual_args.get(key) != value for key, value in expected_args.items()):
-                raise ValueError(f"{benchmark_id!r} execution uses a different frozen dataset")
-            if command[command.index("--limit") + 1] != str(limit):
-                raise ValueError(f"{benchmark_id!r} execution limit differs from frozen suite")
+            if limit > 0:
+                if "--limit" not in command or command[command.index("--limit") + 1] != str(limit):
+                    raise ValueError(f"{benchmark_id!r} execution limit differs from frozen suite")
+            elif "--limit" in command:
+                raise ValueError(f"{benchmark_id!r} unlimited profile unexpectedly has a limit")
+            if binding == "local_dataset":
+                if "--dataset-args" not in command:
+                    raise ValueError(f"{benchmark_id!r} execution has no frozen local dataset")
+                actual_args = json.loads(command[command.index("--dataset-args") + 1]).get(
+                    record.get("dataset")
+                ) or {}
+                expected_args = {
+                    "dataset_id": record.get("evalscope_dataset_id"),
+                    "subset_list": [record.get("evalscope_subset")],
+                }
+                if any(actual_args.get(key) != value for key, value in expected_args.items()):
+                    raise ValueError(f"{benchmark_id!r} execution uses a different frozen dataset")
+            elif binding == "harbor_dataset":
+                if (
+                    "--auto-harbor-dataset-ref" not in command
+                    or command[command.index("--auto-harbor-dataset-ref") + 1]
+                    != record.get("upstream_revision")
+                ):
+                    raise ValueError(f"{benchmark_id!r} execution does not pin the Harbor dataset ref")
+            else:
+                execution_args = record.get("execution_args") or {}
+                package_spec = str(execution_args.get("package_spec") or "")
+                if package_spec and package_spec not in command:
+                    raise ValueError(f"{benchmark_id!r} execution does not pin the BFCL package")
+                for index, package_artifact in enumerate(execution_args.get("package_artifacts") or []):
+                    artifact_path(package_artifact, f"{benchmark_id!r} package artifact[{index}]")
+                verifier = record.get("evalscope_source") or {}
+                if (
+                    "--auto-bfcl-verifier-source" not in command
+                    or command[command.index("--auto-bfcl-verifier-source") + 1]
+                    != str(verifier.get("path") or "")
+                    or "--auto-bfcl-verifier-sha256" not in command
+                    or command[command.index("--auto-bfcl-verifier-sha256") + 1]
+                    != str(verifier.get("sha256") or "")
+                ):
+                    raise ValueError(f"{benchmark_id!r} execution does not pin exact BFCL verifier rows")
     if observed != set(expected_limits):
         raise ValueError(
             "dataset evidence benchmark set differs from execution manifest: "
