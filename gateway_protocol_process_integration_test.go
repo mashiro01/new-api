@@ -919,6 +919,128 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		assert.NotContains(t, requests[len(requests)-1].Body, "provider-auto-response-1")
 	})
 
+	t.Run("explicit auto thinking profiles across ingress protocols", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			path           string
+			requestBody    string
+			expectedEffort string
+			upstreamAuth   string
+			upstreamPath   string
+		}{
+			{
+				name: "anthropic disabled", path: "/v1/messages",
+				requestBody:  `{"model":"auto-public","max_tokens":2048,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"profile projection"}]}`,
+				upstreamAuth: "claude-upstream-key", upstreamPath: "/v1/messages",
+			},
+			{
+				name: "anthropic low", path: "/v1/messages", expectedEffort: "low",
+				requestBody:  `{"model":"auto-public","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"profile projection"}]}`,
+				upstreamAuth: "claude-upstream-key", upstreamPath: "/v1/messages",
+			},
+			{
+				name: "anthropic high", path: "/v1/messages", expectedEffort: "high",
+				requestBody:  `{"model":"auto-public","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"profile projection"}]}`,
+				upstreamAuth: "claude-upstream-key", upstreamPath: "/v1/messages",
+			},
+			{
+				name: "chat disabled", path: "/v1/chat/completions",
+				requestBody:  `{"model":"auto-public","reasoning_effort":"none","messages":[{"role":"user","content":"profile projection"}]}`,
+				upstreamAuth: "Bearer auto-upstream-key", upstreamPath: "/v1/chat/completions",
+			},
+			{
+				name: "chat low", path: "/v1/chat/completions", expectedEffort: "low",
+				requestBody:  `{"model":"auto-public","reasoning_effort":"low","messages":[{"role":"user","content":"profile projection"}]}`,
+				upstreamAuth: "Bearer auto-upstream-key", upstreamPath: "/v1/chat/completions",
+			},
+			{
+				name: "chat high", path: "/v1/chat/completions", expectedEffort: "high",
+				requestBody:  `{"model":"auto-public","reasoning_effort":"high","messages":[{"role":"user","content":"profile projection"}]}`,
+				upstreamAuth: "Bearer auto-upstream-key", upstreamPath: "/v1/chat/completions",
+			},
+			{
+				name: "responses disabled", path: "/v1/responses",
+				requestBody:  `{"model":"auto-public","reasoning":{"effort":"none"},"input":"profile projection"}`,
+				upstreamAuth: "Bearer auto-upstream-key", upstreamPath: "/v1/responses",
+			},
+			{
+				name: "responses low", path: "/v1/responses", expectedEffort: "low",
+				requestBody:  `{"model":"auto-public","reasoning":{"effort":"low"},"input":"profile projection"}`,
+				upstreamAuth: "Bearer auto-upstream-key", upstreamPath: "/v1/responses",
+			},
+			{
+				name: "responses high", path: "/v1/responses", expectedEffort: "high",
+				requestBody:  `{"model":"auto-public","reasoning":{"effort":"high"},"input":"profile projection"}`,
+				upstreamAuth: "Bearer auto-upstream-key", upstreamPath: "/v1/responses",
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				before := len(gatewayRequestsWithAuth(upstream.Requests(), test.upstreamAuth))
+				body, status := gatewayJSON(t, client, gatewayURL+test.path, test.requestBody, "")
+				require.Equal(t, http.StatusOK, status, body)
+				assert.Contains(t, body, "auto-public")
+				assert.NotContains(t, body, "auto-physical")
+				assert.NotContains(t, body, "claude-fixed")
+				physicalRequests := gatewayRequestsWithAuth(upstream.Requests(), test.upstreamAuth)
+				require.Len(t, physicalRequests, before+1)
+				projected := physicalRequests[len(physicalRequests)-1]
+				assert.Equal(t, test.upstreamPath, projected.Path)
+				switch test.upstreamPath {
+				case "/v1/messages":
+					assert.Contains(t, projected.Body, `"model":"claude-fixed"`)
+					if test.expectedEffort == "" {
+						assert.Contains(t, projected.Body, `"thinking":{"type":"disabled"}`)
+						assert.NotContains(t, projected.Body, `"output_config"`)
+					} else {
+						assert.Contains(t, projected.Body, `"thinking":{"type":"adaptive"`)
+						assert.Contains(t, projected.Body, `"output_config":{"effort":"`+test.expectedEffort+`"}`)
+					}
+				case "/v1/chat/completions":
+					assert.Contains(t, projected.Body, `"model":"auto-physical"`)
+					effort := test.expectedEffort
+					if effort == "" {
+						effort = "none"
+					}
+					assert.Contains(t, projected.Body, `"reasoning_effort":"`+effort+`"`)
+				case "/v1/responses":
+					assert.Contains(t, projected.Body, `"model":"auto-physical"`)
+					if test.expectedEffort == "" {
+						assert.Contains(t, projected.Body, `"reasoning":{}`)
+					} else {
+						assert.Contains(t, projected.Body, `"reasoning":{"effort":"`+test.expectedEffort+`"}`)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("parallel tool calls continue through gateway process", func(t *testing.T) {
+		before := len(gatewayRequestsWithAuth(upstream.Requests(), "Bearer auto-upstream-key"))
+		firstBody, firstStatus := gatewayJSON(t, client, gatewayURL+"/v1/chat/completions", `{"model":"auto-public","parallel_tool_calls":true,"tools":[{"type":"function","function":{"name":"lookup_alpha","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"lookup_beta","parameters":{"type":"object","properties":{}}}}],"messages":[{"role":"user","content":"parallel lookup"}]}`, "")
+		require.Equal(t, http.StatusOK, firstStatus, firstBody)
+		assert.Contains(t, firstBody, `"model":"auto-public"`)
+		assert.Contains(t, firstBody, `"id":"parallel-call-1"`)
+		assert.Contains(t, firstBody, `"id":"parallel-call-2"`)
+		assert.Contains(t, firstBody, `"finish_reason":"tool_calls"`)
+
+		secondBody, secondStatus := gatewayJSON(t, client, gatewayURL+"/v1/chat/completions", `{"model":"auto-public","messages":[{"role":"user","content":"parallel lookup"},{"role":"assistant","tool_calls":[{"id":"parallel-call-1","type":"function","function":{"name":"lookup_alpha","arguments":"{}"}},{"id":"parallel-call-2","type":"function","function":{"name":"lookup_beta","arguments":"{}"}}]},{"role":"tool","tool_call_id":"parallel-call-1","content":"alpha done"},{"role":"tool","tool_call_id":"parallel-call-2","content":"beta done"}]}`, "")
+		require.Equal(t, http.StatusOK, secondStatus, secondBody)
+		assert.Contains(t, secondBody, `"model":"auto-public"`)
+		assert.Contains(t, secondBody, "parallel tool result")
+
+		physicalRequests := gatewayRequestsWithAuth(upstream.Requests(), "Bearer auto-upstream-key")
+		require.Len(t, physicalRequests, before+2)
+		assert.Equal(t, "/v1/chat/completions", physicalRequests[before].Path)
+		assert.Contains(t, physicalRequests[before].Body, `"parallel_tool_calls":true`)
+		continuation := physicalRequests[before+1].Body
+		assert.Contains(t, continuation, `"role":"tool"`)
+		assert.Contains(t, continuation, `"tool_call_id":"parallel-call-1"`)
+		assert.Contains(t, continuation, `"tool_call_id":"parallel-call-2"`)
+		assert.Contains(t, continuation, "alpha done")
+		assert.Contains(t, continuation, "beta done")
+	})
+
 	t.Run("virtual contract preserves large protocol envelopes", func(t *testing.T) {
 		longInput := strings.Repeat("large-context-segment ", 3_200) + "large-context-tail"
 		for _, test := range []struct {
@@ -1137,6 +1259,9 @@ func (u *gatewayMatrixUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request
 	bodyBytes, _ := io.ReadAll(r.Body)
 	body := string(bodyBytes)
 	auth := r.Header.Get("Authorization")
+	if auth == "" {
+		auth = r.Header.Get("x-api-key")
+	}
 	selectionOnly := r.Header.Get("X-New-API-Auto-Selection-Only") == "v1"
 	u.mu.Lock()
 	u.requests = append(u.requests, gatewayUpstreamRequest{Path: r.URL.Path, Body: body, Auth: auth, SelectionOnly: selectionOnly})
@@ -1387,7 +1512,7 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 		require.NoError(t, channel.AddAbilities(db))
 	}
 
-	capabilities := model.JSONValue(`{"context_window_tokens":262144,"max_output_tokens":131072,"protocols":["openai-chat","openai-responses","anthropic-messages"],"tools":true,"parallel_tools":true,"structured_output":true,"streaming":true,"cache_read":true,"cache_write_5m":true,"cache_write_1h":true}`)
+	capabilities := model.JSONValue(`{"context_window_tokens":262144,"max_output_tokens":131072,"protocols":["openai-chat","openai-responses","anthropic-messages"],"thinking_modes":["disabled","enabled"],"effort_levels":["low","high"],"tools":true,"parallel_tools":true,"structured_output":true,"reasoning":true,"streaming":true,"cache_read":true,"cache_write_5m":true,"cache_write_1h":true}`)
 	models := []model.Model{
 		{ModelName: "claude-fixed", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "gpt-fixed-chat", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
@@ -1415,7 +1540,8 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	autoClaudeCandidate := dto.AutoChannelCandidate{ID: "claude", ChannelID: 1001, Model: "claude-fixed", TargetProtocol: dto.AutoTargetClaude, ZeroDataRetention: true}
 	contract := &dto.AutoVirtualModelContract{
 		IngressProtocols: []string{dto.AutoTargetOpenAIChat, dto.AutoTargetResponses, dto.AutoTargetClaude}, ContextWindowTokens: 262_144, MaxOutputTokens: 131_072,
-		ThinkingModes: []string{dto.AutoThinkingModeDisabled}, DefaultThinkingMode: dto.AutoThinkingModeDisabled,
+		ThinkingModes: []string{dto.AutoThinkingModeDisabled, dto.AutoThinkingModeEnabled}, EffortLevels: []string{"low", "high"},
+		DefaultThinkingMode: dto.AutoThinkingModeDisabled, DefaultEffort: "high",
 		SupportsTools: true, SupportsParallelTools: true, SupportsStructured: true, SupportsStreaming: true,
 		SupportsCacheRead: true, SupportsCacheWrite5m: true, SupportsCacheWrite1h: true,
 	}
@@ -1933,8 +2059,14 @@ func chatTextResponse(body string) string {
 	if strings.Contains(body, `"model":"fallback-model"`) {
 		return `{"id":"provider-fallback-success","object":"chat.completion","model":"fallback-model","choices":[{"index":0,"message":{"role":"assistant","content":"fallback success"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}`
 	}
+	if strings.Contains(body, `"tool_call_id":"parallel-call-1"`) && strings.Contains(body, `"tool_call_id":"parallel-call-2"`) {
+		return `{"id":"provider-chat-parallel-2","object":"chat.completion","model":"auto-physical","choices":[{"index":0,"message":{"role":"assistant","content":"parallel tool result"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
+	}
 	if strings.Contains(body, `"role":"tool"`) {
 		return `{"id":"provider-chat-tool-2","object":"chat.completion","model":"gpt-fixed-chat","choices":[{"index":0,"message":{"role":"assistant","content":"chat tool result"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":3,"total_tokens":6}}`
+	}
+	if strings.Contains(body, "parallel lookup") && strings.Contains(body, `"tools"`) {
+		return `{"id":"provider-chat-parallel-1","object":"chat.completion","model":"auto-physical","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"parallel-call-1","type":"function","function":{"name":"lookup_alpha","arguments":"{}"}},{"id":"parallel-call-2","type":"function","function":{"name":"lookup_beta","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
 	}
 	if strings.Contains(body, `"tools"`) {
 		return `{"id":"provider-chat-tool-1","object":"chat.completion","model":"gpt-fixed-chat","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"tool-call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`
@@ -1956,8 +2088,14 @@ func chatStreamResponse() string {
 }
 
 func responsesTextResponse(body string) string {
+	if strings.Contains(body, `"call_id":"parallel-call-1"`) && strings.Contains(body, `"call_id":"parallel-call-2"`) {
+		return `{"id":"provider-responses-parallel-2","object":"response","status":"completed","model":"auto-physical","output":[{"type":"message","id":"msg-parallel-2","role":"assistant","content":[{"type":"output_text","text":"parallel tool result"}]}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}`
+	}
 	if strings.Contains(body, "function_call_output") {
 		return `{"id":"provider-responses-tool-2","object":"response","status":"completed","model":"gpt-fixed-responses","output":[{"type":"message","id":"msg-tool-2","role":"assistant","content":[{"type":"output_text","text":"responses tool result"}]}],"usage":{"input_tokens":3,"output_tokens":3,"total_tokens":6}}`
+	}
+	if strings.Contains(body, "parallel lookup") && strings.Contains(body, `"tools"`) {
+		return `{"id":"provider-responses-parallel-1","object":"response","status":"completed","model":"auto-physical","output":[{"type":"function_call","id":"fc-parallel-1","call_id":"parallel-call-1","name":"lookup_alpha","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc-parallel-2","call_id":"parallel-call-2","name":"lookup_beta","arguments":"{}","status":"completed"}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`
 	}
 	if strings.Contains(body, `"tools"`) {
 		return `{"id":"provider-responses-tool-1","object":"response","status":"completed","model":"gpt-fixed-responses","output":[{"type":"function_call","id":"fc-1","call_id":"tool-call-1","name":"lookup","arguments":"{}","status":"completed"}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`
