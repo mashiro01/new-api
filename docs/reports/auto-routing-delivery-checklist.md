@@ -326,8 +326,8 @@ Gate 2 后，B1、B2、B3 并行。
 
 ### B1. 性能与韧性
 
-- [ ] 非流式/SSE 阶梯压测，记录 TTFT、p50/p95/p99、吞吐和错误率。
-- [ ] 记录 CPU、内存、FD、连接池，并比较 Router off/正常/超时。
+- [x] 非流式/SSE 阶梯压测，记录 TTFT、p50/p95/p99、吞吐和错误率。
+- [x] 记录 CPU、内存、FD、连接池，并比较 Router off/正常/超时。
 - [x] 增加 Router circuit breaker、bulkhead、独立连接池和并发上限。
 - [ ] 测长上下文、64 KiB 截断、超长工具结果、慢客户端、取消和长 SSE。
 - [ ] 定义容量 SLO、告警和自动回滚阈值。
@@ -352,8 +352,17 @@ CPU peak、RSS baseline/peak/post、FD/TCP baseline/peak/post；停压并完成�
 FD/TCP 必须回落到基线加本档连接池上限以内。八档均通过，短跑吞吐为 86.84–134.02 req/s，
 最高档 SSE 的 FD 为 46/64/47、TCP 为 20/37/21。Linux 使用 gopsutil 原生计数；当前 macOS
 因旧版 gopsutil 未实现 NumFDs/Connections，使用限定 child PID 的 `lsof` 估算并显式标记。
-CPU/RSS 尚无冻结阈值，数据库/Redis pool stats、Router off/normal/timeout 对照和 soak 仍缺，
-因此资源项不勾选。
+CPU/RSS 尚无冻结阈值，因此仍只作描述性数据。
+
+同一管理端点现以显式白名单输出主库、独立日志库、共享 Redis 和虚拟缓存 Redis 的连接池
+快照，不暴露 DSN 或凭据。八档负载均在 baseline/peak/post 采样这些指标，并硬性要求主库
+`WaitCount`/`WaitDuration` 不增长、停压后 `InUse=0`、虚拟缓存 Redis `Timeouts` 不增长；本地
+SQLite + miniredis 矩阵全部通过。Router 对照另以相同 Chat 请求各运行 8 次：合法的 off
+基线是单候选 `deterministic-v1`（多候选无 Router 会被配置校验拒绝），normal 是双候选
+`vllm-semantic-router` accepted，timeout 是 Router 返回 504 后网关 503
+`auto_router_unavailable` 且 supplier attempt 为 0。三组均为 8/8 合同通过、request ID 唯一、
+连接与数据库池恢复。该对照证明控制流和 fail-closed 合同，不证明真实 Router 延迟或选择质量；
+长上下文资源曲线、容量 SLO/告警和 soak 仍缺，因此 B1 整体未完成。
 
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30

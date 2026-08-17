@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,15 +85,23 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		headerTimeoutServer.CloseClientConnections()
 		headerTimeoutServer.Close()
 	})
+	var routerTimeoutRequests atomic.Int64
+	routerTimeoutServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		routerTimeoutRequests.Add(1)
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = io.WriteString(w, `{"error":{"message":"router selection timed out"}}`)
+	}))
+	t.Cleanup(routerTimeoutServer.Close)
 	resetListener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go serveGatewayResetConnections(resetListener)
 	t.Cleanup(func() { _ = resetListener.Close() })
 	faultEndpoints := gatewayFaultEndpoints{
-		refused: "http://127.0.0.1:" + reserveGatewayTestPort(t),
-		tls:     tlsServer.URL,
-		reset:   "http://" + resetListener.Addr().String(),
-		timeout: headerTimeoutServer.URL,
+		refused:       "http://127.0.0.1:" + reserveGatewayTestPort(t),
+		tls:           tlsServer.URL,
+		reset:         "http://" + resetListener.Addr().String(),
+		timeout:       headerTimeoutServer.URL,
+		routerTimeout: routerTimeoutServer.URL,
 	}
 
 	dbPath := filepath.Join(testDir, "gateway.db")
@@ -471,7 +480,10 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 							return readGatewayDependencyPoolStats(ctx, client, gatewayURL, "gateway-performance-root-token")
 						}
 						output, resources, err := runGatewayCommandWithResourceSampling(t.Context(), gateway.Process.Pid, run, poolSampler)
-						require.NoError(t, err, string(output))
+						if err != nil {
+							results, _ := os.ReadFile(resultsPath)
+							require.NoError(t, err, string(output)+"\n"+string(results))
+						}
 						report := exec.CommandContext(t.Context(), loadReportBinary,
 							"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
 							"-min-virtual-users", fmt.Sprint(concurrency), "-min-token-slots", fmt.Sprint(min(concurrency, len(tokens))),
@@ -579,6 +591,146 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 							resources.PoolBaseline.VirtualCacheRedis.Timeouts, recoveredPools.VirtualCacheRedis.Timeouts)
 					})
 				}
+			})
+		}
+	})
+
+	t.Run("router mode comparison", func(t *testing.T) {
+		upstream.SetFallbackMode("")
+		auditDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+		require.NoError(t, err)
+		sqlAuditDB, err := auditDB.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlAuditDB.Close() })
+		const repetitions = 8
+		for _, mode := range []struct {
+			name              string
+			model             string
+			scenarios         string
+			candidateHash     string
+			routerImage       string
+			routerConfigHash  string
+			routerThreshold   string
+			planner           string
+			routerStatus      string
+			gatewayOutcome    string
+			actualCandidate   string
+			errorCode         string
+			httpStatus        int
+			attemptCount      int
+			selectionRequests int
+			candidateRequests int
+			timeoutRequests   int64
+		}{
+			{
+				name: "off", model: "auto-router-off-public", scenarios: "eval/client-e2e/scenarios-load.json",
+				candidateHash: "synthetic-single-primary-v1",
+				routerImage:   "disabled", routerConfigHash: "none", routerThreshold: "disabled",
+				planner: "deterministic-v1", gatewayOutcome: "succeeded", actualCandidate: "primary", attemptCount: 1, candidateRequests: repetitions,
+			},
+			{
+				name: "normal", model: "auto-fallback-public", scenarios: "eval/client-e2e/scenarios-load.json",
+				candidateHash: "synthetic-fallback-candidates-v1",
+				routerImage:   "synthetic-fixture-v1", routerConfigHash: "synthetic-fixture-v1", routerThreshold: "deterministic",
+				planner: "vllm-semantic-router", routerStatus: "accepted", gatewayOutcome: "succeeded", actualCandidate: "primary", attemptCount: 1,
+				selectionRequests: repetitions, candidateRequests: repetitions,
+			},
+			{
+				name: "timeout", model: "auto-router-timeout-public", scenarios: "eval/client-e2e/scenarios-load-expected-error.json",
+				candidateHash: "synthetic-fallback-candidates-v1",
+				routerImage:   "synthetic-timeout-v1", routerConfigHash: "synthetic-timeout-v1", routerThreshold: "upstream-504",
+				planner: "vllm-semantic-router", gatewayOutcome: "failed", errorCode: "auto_router_unavailable", httpStatus: http.StatusServiceUnavailable,
+				timeoutRequests: repetitions,
+			},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				warmResult := gatewayRequest(t.Context(), client, gatewayURL+"/v1/chat/completions",
+					fmt.Sprintf(`{"model":%q,"max_tokens":32,"messages":[{"role":"user","content":"Reply with the single word OK."}]}`, mode.model), "sk-gatewaymatrixtoken")
+				require.NoError(t, warmResult.err)
+				wantWarmStatus := http.StatusOK
+				if mode.httpStatus != 0 {
+					wantWarmStatus = mode.httpStatus
+				}
+				require.Equal(t, wantWarmStatus, warmResult.status, warmResult.body)
+				experimentID := "synthetic-router-" + mode.name
+				resultsPath := filepath.Join(testDir, experimentID+".jsonl")
+				reportPath := filepath.Join(testDir, experimentID+"-report.json")
+				before := upstream.Requests()
+				selectionBaseline := len(gatewayFallbackSelectionRequests(before))
+				candidateBaseline := len(gatewayFallbackCandidateRequests(before))
+				timeoutBaseline := routerTimeoutRequests.Load()
+				run := exec.CommandContext(t.Context(), runnerBinary,
+					"-base-url", gatewayURL, "-model", mode.model, "-experiment-id", experimentID,
+					"-scenarios", mode.scenarios, "-candidate-config-hash", mode.candidateHash,
+					"-router-image", mode.routerImage, "-router-config-hash", mode.routerConfigHash,
+					"-router-threshold", mode.routerThreshold, "-concurrency", "1",
+					"-repetitions", fmt.Sprint(repetitions), "-out", resultsPath,
+				)
+				run.Env = append(os.Environ(), "NEW_API_E2E_TOKEN=sk-gatewaymatrixtoken")
+				poolSampler := func(ctx context.Context) (gatewayDependencyPoolSnapshot, error) {
+					return readGatewayDependencyPoolStats(ctx, client, gatewayURL, "gateway-performance-root-token")
+				}
+				output, resources, err := runGatewayCommandWithResourceSampling(t.Context(), gateway.Process.Pid, run, poolSampler)
+				if err != nil {
+					results, _ := os.ReadFile(resultsPath)
+					require.NoError(t, err, string(output)+"\n"+string(results))
+				}
+				report := exec.CommandContext(t.Context(), loadReportBinary,
+					"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
+					"-min-virtual-users", "1", "-min-token-slots", "1",
+				)
+				output, err = report.CombinedOutput()
+				require.NoError(t, err, string(output))
+				reportBytes, err := os.ReadFile(reportPath)
+				require.NoError(t, err)
+				t.Logf("router mode %s report: %s", mode.name, strings.TrimSpace(string(reportBytes)))
+
+				after := upstream.Requests()
+				assert.Equal(t, mode.selectionRequests, len(gatewayFallbackSelectionRequests(after))-selectionBaseline)
+				assert.Equal(t, mode.candidateRequests, len(gatewayFallbackCandidateRequests(after))-candidateBaseline)
+				assert.Equal(t, mode.timeoutRequests, routerTimeoutRequests.Load()-timeoutBaseline)
+
+				var evaluations []model.AutoRouteEvaluation
+				require.Eventually(t, func() bool {
+					evaluations = nil
+					return auditDB.Where("experiment_id = ?", experimentID).Find(&evaluations).Error == nil && len(evaluations) == repetitions
+				}, 10*time.Second, 25*time.Millisecond)
+				for _, evaluation := range evaluations {
+					assert.Equal(t, mode.model, evaluation.VirtualModel)
+					assert.Equal(t, mode.planner, evaluation.PlannerVersion)
+					assert.Equal(t, mode.routerStatus, evaluation.RouterStatus)
+					assert.Equal(t, mode.gatewayOutcome, evaluation.GatewayOutcome)
+					assert.Equal(t, mode.actualCandidate, evaluation.ActualCandidate)
+					assert.Equal(t, mode.errorCode, evaluation.ErrorCode)
+					assert.Equal(t, mode.httpStatus, evaluation.HttpStatus)
+					assert.Equal(t, mode.attemptCount, evaluation.AttemptCount)
+				}
+
+				var recovered gatewayProcessResourceSnapshot
+				var recoveredPools gatewayDependencyPoolSnapshot
+				require.Eventually(t, func() bool {
+					var sampleErr error
+					recovered, sampleErr = readGatewayProcessResources(gateway.Process.Pid)
+					if sampleErr != nil {
+						return false
+					}
+					recoveredPools, sampleErr = poolSampler(t.Context())
+					return sampleErr == nil && recovered.FDs <= resources.Baseline.FDs+1 &&
+						recovered.TCPConnections <= resources.Baseline.TCPConnections+1
+				}, 5*time.Second, 25*time.Millisecond)
+				require.NotNil(t, resources.PoolBaseline.Database)
+				require.NotNil(t, recoveredPools.Database)
+				assert.Zero(t, recoveredPools.Database.InUse)
+				assert.Equal(t, resources.PoolBaseline.Database.WaitCount, recoveredPools.Database.WaitCount)
+				require.NotNil(t, resources.PoolBaseline.VirtualCacheRedis)
+				require.NotNil(t, recoveredPools.VirtualCacheRedis)
+				assert.Equal(t, resources.PoolBaseline.VirtualCacheRedis.Timeouts, recoveredPools.VirtualCacheRedis.Timeouts)
+				t.Logf("router mode %s resources: elapsed=%s throughput=%.2f req/s cpu_peak=%.2f%% rss=%d/%d/%d fd=%d/%d/%d tcp=%d/%d/%d db_in_use=%d/%d/%d",
+					mode.name, resources.Elapsed, float64(repetitions)/resources.Elapsed.Seconds(), resources.Peak.CPUPercent,
+					resources.Baseline.RSSBytes, resources.Peak.RSSBytes, recovered.RSSBytes,
+					resources.Baseline.FDs, resources.Peak.FDs, recovered.FDs,
+					resources.Baseline.TCPConnections, resources.Peak.TCPConnections, recovered.TCPConnections,
+					resources.PoolBaseline.Database.InUse, resources.PoolPeak.Database.InUse, recoveredPools.Database.InUse)
 			})
 		}
 	})
@@ -920,10 +1072,11 @@ func gatewayRequestsWithAuth(requests []gatewayUpstreamRequest, auth string) []g
 }
 
 type gatewayFaultEndpoints struct {
-	refused string
-	tls     string
-	reset   string
-	timeout string
+	refused       string
+	tls           string
+	reset         string
+	timeout       string
+	routerTimeout string
 }
 
 func serveGatewayResetConnections(listener net.Listener) {
@@ -984,6 +1137,7 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 		{Id: 1011, Type: constant.ChannelTypeOpenAI, Key: "tls-primary-key", Status: common.ChannelStatusEnabled, Name: "tls-primary", BaseURL: &faultEndpoints.tls, Models: "tls-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
 		{Id: 1012, Type: constant.ChannelTypeOpenAI, Key: "reset-primary-key", Status: common.ChannelStatusEnabled, Name: "reset-primary", BaseURL: &faultEndpoints.reset, Models: "reset-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
 		{Id: 1013, Type: constant.ChannelTypeOpenAI, Key: "timeout-primary-key", Status: common.ChannelStatusEnabled, Name: "timeout-primary", BaseURL: &faultEndpoints.timeout, Models: "timeout-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
+		{Id: 1014, Type: constant.ChannelTypeOpenAI, Key: "router-timeout-key", Status: common.ChannelStatusEnabled, Name: "router-timeout", BaseURL: &faultEndpoints.routerTimeout, Models: "router-timeout-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
 	}
 	require.NoError(t, db.Create(&channels).Error)
 	for _, channel := range channels {
@@ -998,12 +1152,15 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 		{ModelName: "auto-physical", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "auto-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "auto-fallback-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "auto-router-off-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "auto-router-timeout-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "fallback-router", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "fallback-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "refused-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "tls-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "reset-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "timeout-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "router-timeout-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "auto-refused-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "auto-tls-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "auto-reset-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
@@ -1042,6 +1199,20 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	seedGatewayAutoEvidence(t, db, fallbackPrimary)
 	seedGatewayAutoEvidence(t, db, fallbackSecondary)
 
+	routerOffAuto := model.Channel{Id: 1030, Type: constant.ChannelTypeAuto, Status: common.ChannelStatusEnabled, Name: "auto-router-off-public", Models: "auto-router-off-public", Group: "default"}
+	routerOffAuto.SetOtherSettings(dto.ChannelOtherSettings{Auto: &dto.AutoChannelConfig{
+		DefaultCandidate: "primary", Contract: fallbackContract, Candidates: []dto.AutoChannelCandidate{fallbackPrimary},
+	}})
+	require.NoError(t, db.Create(&routerOffAuto).Error)
+	require.NoError(t, routerOffAuto.AddAbilities(db))
+	routerTimeoutAuto := model.Channel{Id: 1031, Type: constant.ChannelTypeAuto, Status: common.ChannelStatusEnabled, Name: "auto-router-timeout-public", Models: "auto-router-timeout-public", Group: "default"}
+	routerTimeoutAuto.SetOtherSettings(dto.ChannelOtherSettings{Auto: &dto.AutoChannelConfig{
+		DefaultCandidate: "primary", Contract: fallbackContract, Candidates: []dto.AutoChannelCandidate{fallbackPrimary, fallbackSecondary},
+		Router: &dto.AutoRouterTarget{ChannelID: 1014, Model: "router-timeout-model", TargetProtocol: dto.AutoTargetOpenAIChat},
+	}})
+	require.NoError(t, db.Create(&routerTimeoutAuto).Error)
+	require.NoError(t, routerTimeoutAuto.AddAbilities(db))
+
 	transportFaults := []struct {
 		channelID     int
 		physicalModel string
@@ -1067,8 +1238,8 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoi
 	require.NoError(t, db.Create(&[]model.Option{
 		{Key: "RetryTimes", Value: "1"},
 		{Key: "performance_setting.monitor_enabled", Value: "false"},
-		{Key: "ModelRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"fallback-router":1,"fallback-model":1,"refused-fault-model":1,"tls-fault-model":1,"reset-fault-model":1,"timeout-fault-model":1,"auto-refused-public":1,"auto-tls-public":1,"auto-reset-public":1,"auto-timeout-public":1}`},
-		{Key: "CompletionRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"fallback-router":1,"fallback-model":1,"refused-fault-model":1,"tls-fault-model":1,"reset-fault-model":1,"timeout-fault-model":1,"auto-refused-public":1,"auto-tls-public":1,"auto-reset-public":1,"auto-timeout-public":1}`},
+		{Key: "ModelRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"auto-router-off-public":1,"auto-router-timeout-public":1,"fallback-router":1,"fallback-model":1,"refused-fault-model":1,"tls-fault-model":1,"reset-fault-model":1,"timeout-fault-model":1,"router-timeout-model":1,"auto-refused-public":1,"auto-tls-public":1,"auto-reset-public":1,"auto-timeout-public":1}`},
+		{Key: "CompletionRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"auto-router-off-public":1,"auto-router-timeout-public":1,"fallback-router":1,"fallback-model":1,"refused-fault-model":1,"tls-fault-model":1,"reset-fault-model":1,"timeout-fault-model":1,"router-timeout-model":1,"auto-refused-public":1,"auto-tls-public":1,"auto-reset-public":1,"auto-timeout-public":1}`},
 	}).Error)
 }
 

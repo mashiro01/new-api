@@ -30,3 +30,10 @@ The synthetic local concurrency ladder is an accounting and transport contract,
 not an EvalScope quality arm. Its latency percentiles cannot be compared with
 real-provider runs, and its barrier batch is used only to prove achieved
 concurrency rather than as latency evidence.
+
+Router-mode fixture labels describe actual seeded behavior, not runner switches:
+off is a single-candidate deterministic Auto channel, normal is a two-candidate
+semantic Router channel, and timeout is a two-candidate channel whose Router
+returns HTTP 504. An expected 503 error may be a passing protocol contract while
+the corresponding evaluation remains a failed gateway outcome with zero supplier
+attempts.

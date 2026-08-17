@@ -1,0 +1,13 @@
+[
+  {
+    "id": "synthetic-chat-accounting",
+    "scenario_class": "core",
+    "protocol": "openai-chat",
+    "path": "/v1/chat/completions",
+    "expect_error": true,
+    "body": {
+      "max_tokens": 32,
+      "messages": [{"role": "user", "content": "Reply with the single word OK."}]
+    }
+  }
+]

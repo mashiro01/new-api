@@ -115,3 +115,12 @@ the rung's bounded connection allowance. Linux uses native process counters;
 macOS uses a process-scoped `lsof` estimate when the bundled gopsutil version
 does not implement those counters. CPU and RSS remain descriptive until a
 repeatable baseline is frozen.
+
+The same sampler reads the root-authenticated performance endpoint for main and
+log database pools, shared Redis, and virtual-cache Redis. The local gate rejects
+new database waits, non-zero post-load database use, and new virtual-cache Redis
+timeouts. It also runs explicit Router-off, normal, and upstream-504 arms. Off is
+the supported single-candidate deterministic baseline because multi-candidate
+Auto configurations require a Router. The expected-error scenario validates the
+timeout arm's 503 `auto_router_unavailable` envelope; it is not a provider or
+semantic-quality result.
