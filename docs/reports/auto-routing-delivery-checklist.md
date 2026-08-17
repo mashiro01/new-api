@@ -27,7 +27,8 @@ Semantic Router 相对确定性基线确实有收益。
 2026-08-17 验收快照：虚拟模型代码底座已基本闭环，但发布验收尚未完成。Gate 0A
 安全环境仍为 BLOCKED；Gate 1 本地 HTTP gateway process 矩阵已连续三次通过；A1 仅证明
 三个真实客户端的基础/长会话子集，工具、compact、100 轮与真实断线矩阵仍缺；A3 仍缺
-真实供应商账单守恒和部分三数据库/故障证据；正式 Semantic/EvalScope verifier 仍缺独立
+真实供应商账单守恒和部分三数据库证据，A3.1 本地确定性故障矩阵已闭环；正式
+Semantic/EvalScope verifier 仍缺独立
 冻结样本、fresh reviews/routes，以及所有固定候选的 profile 与 claimed-window 证据。
 
 ## 当前基线
@@ -85,7 +86,7 @@ Semantic Router 相对确定性基线确实有收益。
 - [x] 公开成功响应、SSE 和验证错误中只能出现 coding-auto。
 - [x] 按 request ID 对齐 15 条管理员日志、Auto 审计、usage 和非负费用；供应商账单 exact reconciliation 仍属于 A3.2。
 - [x] 将现有一次性 curl 请求固化成 runner。
-- [x] 本地显式 gateway process 矩阵连续运行三次无非预期差异；覆盖三协议 text/stream、三种 tool continuation、首包前后 fallback、取消、canonical virtual cache 与 Responses compact。该证据使用 fake upstream，不替代真实供应商矩阵。
+- [x] 本地显式 gateway process 矩阵连续运行三次无非预期差异；覆盖三协议 text/stream、三种 tool continuation、首包前后 fallback、取消、canonical virtual cache、Responses compact，以及 429/502/空/畸形响应、连接拒绝、TLS、TCP reset 和首响应头 timeout。该证据使用 fake upstream，不替代真实供应商矩阵。
 
 ## 并行批次 A
 
@@ -189,7 +190,7 @@ A3.1、A3.2、A3.3 可并行。
 
 #### A3.1 重试与故障注入（BLOCKER）
 
-- [ ] 注入连接前超时、拒绝、TLS/reset、429、5xx、空/畸形响应。（429、502、空响应的确定性测试已通过；其余待补）
+- [x] 注入首响应前 timeout、连接拒绝、TLS/reset、429、5xx、空/畸形响应；全部通过真实本机 gateway process → primary fault → secondary success 链，并从 supplier attempt ledger 验证一条 failed、一条 succeeded。纯 `DialContext` deadline 与拒绝/TLS/reset 在当前产品路径统一映射为 `do_request_failed`，没有独立重试分支，因此不增加只替换底层错误字符串的重复测试。
 - [x] 注入 SSE 首事件前/后断流、畸形事件和客户端取消；取消在输出前后均不得继续消费候选。
 - [x] 首个客户端可见字节前允许重试；任何输出后绝不换候选。
 - [x] 代码级保护：任何客户端可见输出后 `shouldRetry` 必须为 false，并在 attempt 审计标记 `output_started`；15 条真实 Gate 1 日志的 `retry_after_output_zero` 全部通过。
@@ -200,7 +201,7 @@ A3.1、A3.2、A3.3 可并行。
 - [x] 全候选耗尽统一返回虚拟模型 503；最多尝试候选数量与 Auto 三次硬上限的较小值，最后一个物理供应商的 429/5xx 不直接泄漏为虚拟模型最终状态。请求错误、内部错误、客户端取消和已输出响应不被错误改写。
 - [x] conversion-ineligible 只跳当前候选且 transport call 为 0；route-scoped 转换失败映射为 `no_compatible_channel`，request/internal scope 不参与跨候选重试。
 - [x] 管理统计已增加 gateway samples/success、fallback success、failure after output 与 retry_after_output；无 Semantic 配置的确定性 Auto 也进入效果账本。
-- [x] fake-upstream gateway process matrix 已完成 18 个场景 × 3 次，并通过对应 race 检查；进程/测试状态清理已纳入门禁。该证据限定为本地 deterministic/fake-upstream，不代表真实供应商质量、发票或生产拓扑。
+- [x] fake-upstream gateway process matrix 已完成 25 个场景 × 3 次，并通过对应 race 检查；进程/测试状态清理已纳入门禁。该证据限定为本地 deterministic/fake-upstream，不代表真实供应商质量、发票或生产拓扑。
 
 #### A3.2 计费对账（BLOCKER）
 

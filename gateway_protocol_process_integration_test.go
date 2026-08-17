@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +56,32 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		_ = upstreamServer.Shutdown(context.Background())
 	})
 	baseURL := "http://" + listener.Addr().String()
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeGatewayJSON(w, chatTextResponse(`{"model":"tls-fault-model"}`))
+	}))
+	t.Cleanup(tlsServer.Close)
+	headerTimeoutRelease := make(chan struct{})
+	headerTimeoutServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-headerTimeoutRelease:
+		}
+	}))
+	t.Cleanup(func() {
+		close(headerTimeoutRelease)
+		headerTimeoutServer.CloseClientConnections()
+		headerTimeoutServer.Close()
+	})
+	resetListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go serveGatewayResetConnections(resetListener)
+	t.Cleanup(func() { _ = resetListener.Close() })
+	faultEndpoints := gatewayFaultEndpoints{
+		refused: "http://127.0.0.1:" + reserveGatewayTestPort(t),
+		tls:     tlsServer.URL,
+		reset:   "http://" + resetListener.Addr().String(),
+		timeout: headerTimeoutServer.URL,
+	}
 
 	dbPath := filepath.Join(testDir, "gateway.db")
 	port := reserveGatewayTestPort(t)
@@ -72,6 +99,7 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 			"CRYPTO_SECRET=gateway-protocol-process-crypto-secret",
 			"BILLING_LEDGER_ENABLED=true",
 			"AUTO_SUPPLIER_ATTEMPT_LEDGER_ENABLED=true",
+			"RELAY_RESPONSE_HEADER_TIMEOUT=1",
 			"BATCH_UPDATE_ENABLED=false",
 			"MEMORY_CACHE_ENABLED=false",
 			"NODE_TYPE=master",
@@ -91,7 +119,7 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 
 	first := startGateway()
 	stopGateway(first)
-	seedGatewayMatrixDatabase(t, dbPath, baseURL)
+	seedGatewayMatrixDatabase(t, dbPath, baseURL, faultEndpoints)
 
 	gateway := startGateway()
 	defer stopGateway(gateway)
@@ -161,24 +189,93 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 	})
 
 	t.Run("fallback boundaries", func(t *testing.T) {
-		t.Run("transport failure before output uses secondary", func(t *testing.T) {
-			upstream.SetFallbackMode("before")
-			baseline := len(gatewayFallbackCandidateRequests(upstream.Requests()))
-			body, status := gatewayJSON(t, client, gatewayURL+"/v1/chat/completions", `{"model":"auto-fallback-public","messages":[{"role":"user","content":"retry me"}]}`, "")
-			assert.Equal(t, http.StatusOK, status)
-			assert.Contains(t, body, "fallback success")
-			assert.Contains(t, body, `"model":"auto-fallback-public"`)
-			assert.NotContains(t, body, `"model":"fallback-model"`)
-			requests := upstream.Requests()
-			selectionRequests := gatewayFallbackSelectionRequests(requests)
-			require.Len(t, selectionRequests, 1)
-			assert.Equal(t, "Bearer fallback-router-key", selectionRequests[0].Auth)
-			assert.Contains(t, selectionRequests[0].Body, `"model":"fallback-router"`)
-			candidateRequests := gatewayFallbackCandidateRequests(requests)
-			require.Len(t, candidateRequests, baseline+2)
-			assert.Equal(t, "Bearer fallback-primary-key", candidateRequests[baseline].Auth)
-			assert.Equal(t, "Bearer fallback-secondary-key", candidateRequests[baseline+1].Auth)
-		})
+		for _, test := range []struct {
+			name string
+			mode string
+		}{
+			{name: "429 before output uses secondary", mode: "429"},
+			{name: "502 before output uses secondary", mode: "502"},
+			{name: "empty response before output uses secondary", mode: "empty-200"},
+			{name: "malformed response before output uses secondary", mode: "malformed-json-200"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				upstream.SetFallbackMode(test.mode)
+				before := upstream.Requests()
+				candidateBaseline := len(gatewayFallbackCandidateRequests(before))
+				selectionBaseline := len(gatewayFallbackSelectionRequests(before))
+
+				body, status := gatewayJSON(t, client, gatewayURL+"/v1/chat/completions", `{"model":"auto-fallback-public","messages":[{"role":"user","content":"retry me"}]}`, "")
+
+				require.Equal(t, http.StatusOK, status, body)
+				assert.Contains(t, body, "fallback success")
+				assert.Contains(t, body, `"model":"auto-fallback-public"`)
+				assert.NotContains(t, body, `"model":"fallback-model"`)
+				requests := upstream.Requests()
+				selectionRequests := gatewayFallbackSelectionRequests(requests)
+				require.Len(t, selectionRequests, selectionBaseline+1)
+				assert.Equal(t, "Bearer fallback-router-key", selectionRequests[selectionBaseline].Auth)
+				assert.Contains(t, selectionRequests[selectionBaseline].Body, `"model":"fallback-router"`)
+				candidateRequests := gatewayFallbackCandidateRequests(requests)
+				require.Len(t, candidateRequests, candidateBaseline+2)
+				assert.Equal(t, "Bearer fallback-primary-key", candidateRequests[candidateBaseline].Auth)
+				assert.Equal(t, "Bearer fallback-secondary-key", candidateRequests[candidateBaseline+1].Auth)
+			})
+		}
+
+		for _, test := range []struct {
+			name             string
+			virtualModel     string
+			primaryChannelID int
+			stream           bool
+			wantBody         string
+		}{
+			{name: "connection refused uses secondary", virtualModel: "auto-refused-public", primaryChannelID: 1010, wantBody: "fallback success"},
+			{name: "TLS verification failure uses secondary", virtualModel: "auto-tls-public", primaryChannelID: 1011, wantBody: "fallback success"},
+			{name: "TCP reset uses secondary", virtualModel: "auto-reset-public", primaryChannelID: 1012, wantBody: "fallback success"},
+			{name: "response header timeout before output uses secondary", virtualModel: "auto-timeout-public", primaryChannelID: 1013, stream: true, wantBody: "chat stream"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				auditDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+				require.NoError(t, err)
+				sqlAuditDB, err := auditDB.DB()
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = sqlAuditDB.Close() })
+				var attemptBaseline int64
+				require.NoError(t, auditDB.Model(&model.SupplierRequestAttempt{}).Count(&attemptBaseline).Error)
+				before := upstream.Requests()
+				selectionBaseline := len(gatewayFallbackSelectionRequests(before))
+				secondaryBaseline := len(gatewayRequestsWithAuth(before, "Bearer fallback-secondary-key"))
+
+				requestBody := fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"retry transport"}]}`, test.virtualModel, test.stream)
+				body, status := gatewayJSON(t, client, gatewayURL+"/v1/chat/completions", requestBody, "")
+
+				require.Equal(t, http.StatusOK, status, body)
+				assert.Contains(t, body, test.wantBody)
+				assert.Contains(t, body, fmt.Sprintf(`"model":%q`, test.virtualModel))
+				assert.NotContains(t, body, `"model":"fallback-model"`)
+				requests := upstream.Requests()
+				selectionRequests := gatewayFallbackSelectionRequests(requests)
+				require.Len(t, selectionRequests, selectionBaseline+1)
+				secondaryRequests := gatewayRequestsWithAuth(requests, "Bearer fallback-secondary-key")
+				require.Len(t, secondaryRequests, secondaryBaseline+1)
+
+				var attempts []model.SupplierRequestAttempt
+				require.Eventually(t, func() bool {
+					attempts = nil
+					queryErr := auditDB.Order("id ASC").Offset(int(attemptBaseline)).Find(&attempts).Error
+					return queryErr == nil && len(attempts) == 2 &&
+						attempts[0].Status == model.SupplierAttemptStatusFailed &&
+						attempts[1].Status == model.SupplierAttemptStatusSucceeded
+				}, 5*time.Second, 25*time.Millisecond)
+				require.Len(t, attempts, 2)
+				assert.Equal(t, test.primaryChannelID, attempts[0].ChannelId)
+				assert.Equal(t, model.SupplierAttemptStatusFailed, attempts[0].Status)
+				assert.True(t, attempts[0].WasDispatched)
+				assert.NotEmpty(t, attempts[0].ErrorCode)
+				assert.Equal(t, 1006, attempts[1].ChannelId)
+				assert.Equal(t, model.SupplierAttemptStatusSucceeded, attempts[1].Status)
+			})
+		}
 
 		t.Run("stream failure after output does not use secondary", func(t *testing.T) {
 			upstream.SetFallbackMode("after")
@@ -435,9 +532,19 @@ func (u *gatewayMatrixUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request
 
 	if r.URL.Path == "/v1/chat/completions" && auth == "Bearer fallback-primary-key" {
 		switch fallbackMode {
-		case "before":
+		case "429":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"primary rate limited"}}`)
+			return
+		case "502":
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = io.WriteString(w, `{"error":{"message":"primary unavailable"}}`)
+			return
+		case "empty-200":
+			return
+		case "malformed-json-200":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":`)
 			return
 		case "after":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -538,7 +645,37 @@ func gatewayFallbackSelectionRequests(requests []gatewayUpstreamRequest) []gatew
 	return filtered
 }
 
-func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string) {
+func gatewayRequestsWithAuth(requests []gatewayUpstreamRequest, auth string) []gatewayUpstreamRequest {
+	filtered := make([]gatewayUpstreamRequest, 0, len(requests))
+	for _, request := range requests {
+		if request.Auth == auth {
+			filtered = append(filtered, request)
+		}
+	}
+	return filtered
+}
+
+type gatewayFaultEndpoints struct {
+	refused string
+	tls     string
+	reset   string
+	timeout string
+}
+
+func serveGatewayResetConnections(listener net.Listener) {
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		if tcpConnection, ok := connection.(*net.TCPConn); ok {
+			_ = tcpConnection.SetLinger(0)
+		}
+		_ = connection.Close()
+	}
+}
+
+func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string, faultEndpoints gatewayFaultEndpoints) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
 	require.NoError(t, err)
@@ -568,6 +705,10 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string) {
 		{Id: 1005, Type: constant.ChannelTypeOpenAI, Key: "fallback-primary-key", Status: common.ChannelStatusEnabled, Name: "fallback-primary", BaseURL: &baseURL, Models: "fallback-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
 		{Id: 1006, Type: constant.ChannelTypeOpenAI, Key: "fallback-secondary-key", Status: common.ChannelStatusEnabled, Name: "fallback-secondary", BaseURL: &baseURL, Models: "fallback-model", Group: "default", Priority: &priorityLow, Weight: &weight},
 		{Id: 1008, Type: constant.ChannelTypeOpenAI, Key: "fallback-router-key", Status: common.ChannelStatusEnabled, Name: "fallback-router", BaseURL: &baseURL, Models: "fallback-router", Group: "default", Priority: &priorityHigh, Weight: &weight},
+		{Id: 1010, Type: constant.ChannelTypeOpenAI, Key: "refused-primary-key", Status: common.ChannelStatusEnabled, Name: "refused-primary", BaseURL: &faultEndpoints.refused, Models: "refused-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
+		{Id: 1011, Type: constant.ChannelTypeOpenAI, Key: "tls-primary-key", Status: common.ChannelStatusEnabled, Name: "tls-primary", BaseURL: &faultEndpoints.tls, Models: "tls-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
+		{Id: 1012, Type: constant.ChannelTypeOpenAI, Key: "reset-primary-key", Status: common.ChannelStatusEnabled, Name: "reset-primary", BaseURL: &faultEndpoints.reset, Models: "reset-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
+		{Id: 1013, Type: constant.ChannelTypeOpenAI, Key: "timeout-primary-key", Status: common.ChannelStatusEnabled, Name: "timeout-primary", BaseURL: &faultEndpoints.timeout, Models: "timeout-fault-model", Group: "default", Priority: &priorityHigh, Weight: &weight},
 	}
 	require.NoError(t, db.Create(&channels).Error)
 	for _, channel := range channels {
@@ -584,6 +725,14 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string) {
 		{ModelName: "auto-fallback-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "fallback-router", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 		{ModelName: "fallback-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "refused-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "tls-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "reset-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "timeout-fault-model", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "auto-refused-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "auto-tls-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "auto-reset-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
+		{ModelName: "auto-timeout-public", NameRule: model.NameRuleExact, Capabilities: capabilities, Status: 1},
 	}
 	require.NoError(t, db.Create(&models).Error)
 
@@ -617,11 +766,34 @@ func seedGatewayMatrixDatabase(t *testing.T, dbPath, baseURL string) {
 	require.NoError(t, fallbackAuto.AddAbilities(db))
 	seedGatewayAutoEvidence(t, db, fallbackPrimary)
 	seedGatewayAutoEvidence(t, db, fallbackSecondary)
+
+	transportFaults := []struct {
+		channelID     int
+		physicalModel string
+		virtualID     int
+		virtualModel  string
+	}{
+		{channelID: 1010, physicalModel: "refused-fault-model", virtualID: 1020, virtualModel: "auto-refused-public"},
+		{channelID: 1011, physicalModel: "tls-fault-model", virtualID: 1021, virtualModel: "auto-tls-public"},
+		{channelID: 1012, physicalModel: "reset-fault-model", virtualID: 1022, virtualModel: "auto-reset-public"},
+		{channelID: 1013, physicalModel: "timeout-fault-model", virtualID: 1023, virtualModel: "auto-timeout-public"},
+	}
+	for _, fault := range transportFaults {
+		primary := dto.AutoChannelCandidate{ID: "primary", ChannelID: fault.channelID, Model: fault.physicalModel, TargetProtocol: dto.AutoTargetOpenAIChat, ZeroDataRetention: true}
+		faultAuto := model.Channel{Id: fault.virtualID, Type: constant.ChannelTypeAuto, Status: common.ChannelStatusEnabled, Name: fault.virtualModel, Models: fault.virtualModel, Group: "default"}
+		faultAuto.SetOtherSettings(dto.ChannelOtherSettings{Auto: &dto.AutoChannelConfig{
+			DefaultCandidate: "primary", Contract: fallbackContract, Candidates: []dto.AutoChannelCandidate{primary, fallbackSecondary},
+			Router: &dto.AutoRouterTarget{ChannelID: 1008, Model: "fallback-router", TargetProtocol: dto.AutoTargetOpenAIChat},
+		}})
+		require.NoError(t, db.Create(&faultAuto).Error)
+		require.NoError(t, faultAuto.AddAbilities(db))
+		seedGatewayAutoEvidence(t, db, primary)
+	}
 	require.NoError(t, db.Create(&[]model.Option{
 		{Key: "RetryTimes", Value: "1"},
 		{Key: "performance_setting.monitor_enabled", Value: "false"},
-		{Key: "ModelRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"fallback-router":1,"fallback-model":1}`},
-		{Key: "CompletionRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"fallback-router":1,"fallback-model":1}`},
+		{Key: "ModelRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"fallback-router":1,"fallback-model":1,"refused-fault-model":1,"tls-fault-model":1,"reset-fault-model":1,"timeout-fault-model":1,"auto-refused-public":1,"auto-tls-public":1,"auto-reset-public":1,"auto-timeout-public":1}`},
+		{Key: "CompletionRatio", Value: `{"claude-fixed":1,"gpt-fixed-chat":1,"gpt-fixed-responses":1,"auto-public":1,"auto-physical":1,"auto-fallback-public":1,"fallback-router":1,"fallback-model":1,"refused-fault-model":1,"tls-fault-model":1,"reset-fault-model":1,"timeout-fault-model":1,"auto-refused-public":1,"auto-tls-public":1,"auto-reset-public":1,"auto-timeout-public":1}`},
 	}).Error)
 }
 
