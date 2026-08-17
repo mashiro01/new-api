@@ -49,12 +49,21 @@ DeepSeek enabled-thinking profile 的阻塞已用官方 API 最小对照确认�
 requirements 和路由硬过滤中使用同一粒度。粒度完成前 DeepSeek enabled profile 保持
 ineligible，或由完整支持该语义的稳定候选覆盖。
 
-单项验收按“组件先通过、组合最后执行”重新运行：真实 gateway 子进程的 45 项协议矩阵、
+单项验收按“组件先通过、组合最后执行”重新运行：真实 gateway 子进程的完整协议矩阵、
 service/routeplan/relay 的 815 项、relaykit 10 个转换包、client runner/audit/session/load 的
 75 项和三个 fake CLI wrapper 均通过；EvalScope 64 项通过。billing dispatched 后 SIGKILL/
 restart 的 fail-closed 测试最初被宿主 99.6% 磁盘保护和含连字符的旧 token fixture 提前
 拦截，夹具隔离这两个非业务变量并增加非 200 错误体诊断后连续两次通过。上述仍是本地
 单项证据，不替代真实 provider、真实 Redis failover 或最终多客户端组合矩阵。
+
+最新进程矩阵进一步覆盖 Anthropic Messages、OpenAI Chat、OpenAI Responses 三种入口发布
+canonical snapshot 后，用公开虚拟 response ID 通过 Responses 续接；无状态上游逐项验证
+`原 user -> 原 assistant -> 新 user delta` 顺序，且未收到物理 response handle 或虚拟 ID。
+该批同时修复 Chat 非流式与 SSE 仍发布物理 response ID 的不一致，并通过 handler 到 Redis
+的成功流式 commit、同 parent 两个并发 child 恰好一胜一冲突、真实 Redis stop/start 与
+client rebuild 后 canonical state 和 virtual-cache entitlement 同时恢复的合同测试。完整
+gateway process 矩阵、`service/controller/relay/...` 和根模块构建复测通过；该证据仍不替代
+目标 Redis Sentinel/Cluster failover 或真实供应商组合测试。
 
 ## 当前基线
 

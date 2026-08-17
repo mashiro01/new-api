@@ -127,6 +127,73 @@ func TestCanonicalConversationCASRejectsConcurrentContinuation(t *testing.T) {
 	assert.Equal(t, "resp-left", head.ResponseID)
 }
 
+func TestCanonicalConversationCASAllowsExactlyOneConcurrentContinuation(t *testing.T) {
+	canonicalConversationTestStore(t)
+	ctx := context.Background()
+	scope := CanonicalConversationScope{Tenant: "tenant-concurrent", VirtualModel: "coding-auto"}
+	branch := CanonicalProviderBranch{Provider: "openai", Protocol: "responses", Profile: "profile-a", AdapterRevision: "adapter-v1"}
+	base := canonicalConversationTestState(t, "question", "answer")
+	root := CanonicalConversationSnapshot{
+		Scope: scope, ConversationID: "conv-concurrent", ResponseID: "resp-root", CanonicalRevision: base.Revision,
+		State: base, ProducingBranch: branch, CreatedAt: 1,
+	}
+	require.NoError(t, CommitCanonicalConversation(ctx, root, ""))
+
+	leftState := canonicalConversationAppendTurn(t, base, "left")
+	rightState := canonicalConversationAppendTurn(t, base, "right")
+	candidates := []CanonicalConversationSnapshot{
+		{
+			Scope: scope, ConversationID: root.ConversationID, ResponseID: "resp-left", ParentResponseID: root.ResponseID,
+			ParentRevision: base.Revision, CanonicalRevision: leftState.Revision, State: leftState,
+			ProducingBranch: branch, CreatedAt: 2,
+		},
+		{
+			Scope: scope, ConversationID: root.ConversationID, ResponseID: "resp-right", ParentResponseID: root.ResponseID,
+			ParentRevision: base.Revision, CanonicalRevision: rightState.Revision, State: rightState,
+			ProducingBranch: branch, CreatedAt: 2,
+		},
+	}
+	type commitResult struct {
+		snapshot CanonicalConversationSnapshot
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan commitResult, len(candidates))
+	for _, candidate := range candidates {
+		go func(snapshot CanonicalConversationSnapshot) {
+			<-start
+			results <- commitResult{
+				snapshot: snapshot,
+				err:      CommitCanonicalConversation(ctx, snapshot, base.Revision),
+			}
+		}(candidate)
+	}
+	close(start)
+
+	var winner, loser CanonicalConversationSnapshot
+	successes := 0
+	conflicts := 0
+	for range candidates {
+		result := <-results
+		if result.err == nil {
+			successes++
+			winner = result.snapshot
+			continue
+		}
+		assert.ErrorIs(t, result.err, ErrCanonicalConversationConflict)
+		conflicts++
+		loser = result.snapshot
+	}
+	require.Equal(t, 1, successes)
+	require.Equal(t, 1, conflicts)
+
+	head, err := ResolveCanonicalConversation(ctx, scope, CanonicalConversationReference{ConversationID: root.ConversationID})
+	require.NoError(t, err)
+	assert.Equal(t, winner, *head)
+	_, err = ResolveCanonicalConversation(ctx, scope, CanonicalConversationReference{ResponseID: loser.ResponseID})
+	assert.ErrorIs(t, err, ErrCanonicalConversationNotFound)
+}
+
 func TestCanonicalConversationCASIncludesParentResponseWhenRevisionIsUnchanged(t *testing.T) {
 	canonicalConversationTestStore(t)
 	ctx := context.Background()

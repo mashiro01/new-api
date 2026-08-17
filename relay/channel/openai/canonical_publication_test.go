@@ -11,6 +11,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -145,6 +147,25 @@ func TestOpenaiHandlerDoesNotPublishBodyWhenCanonicalCommitFails(t *testing.T) {
 	assert.Empty(t, recorder.Body.String())
 }
 
+func TestOpenaiHandlerPublishesCanonicalConversationResponseID(t *testing.T) {
+	recorder, ctx := canonicalPublicationContext(t, "/v1/chat/completions")
+	info := &relaycommon.RelayInfo{
+		RelayFormat:           types.RelayFormatOpenAI,
+		CanonicalConversation: &relaycommon.CanonicalConversationMeta{ResponseID: "virtual-response-1"},
+		OriginModelName:       "coding-auto",
+		ChannelMeta:           &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+	}
+	response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+		`{"id":"provider-response-1","model":"gpt-test","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+	))}
+
+	_, apiErr := OpenaiHandler(ctx, info, response)
+
+	require.Nil(t, apiErr)
+	assert.Contains(t, recorder.Body.String(), `"id":"virtual-response-1"`)
+	assert.NotContains(t, recorder.Body.String(), "provider-response-1")
+}
+
 func TestOpenaiHandlerCommitsAssistantRefusalAsCanonicalRefusal(t *testing.T) {
 	recorder, ctx := canonicalPublicationContext(t, "/v1/chat/completions")
 	state := canonical.New()
@@ -242,6 +263,84 @@ func TestOaiResponsesStreamHandlerPublishesCanonicalConversationResponseID(t *te
 
 	require.Nil(t, apiErr)
 	assert.Equal(t, 2, strings.Count(recorder.Body.String(), `"id":"virtual-response-1"`))
+	assert.NotContains(t, recorder.Body.String(), "provider-response-1")
+}
+
+func TestOaiResponsesStreamHandlerPersistsCanonicalConversation(t *testing.T) {
+	withStreamingTimeout(t)
+	redisServer := miniredis.RunT(t)
+	t.Setenv("VIRTUAL_CACHE_REDIS_CONN_STRING", "redis://"+redisServer.Addr()+"/0")
+	require.NoError(t, service.InitVirtualCache())
+
+	recorder, ctx := canonicalPublicationContext(t, "/v1/responses")
+	state := canonical.New()
+	state.Turns = []canonical.Turn{{
+		Role: "user", Parts: []canonical.Part{{Kind: canonical.PartText, Role: "user", Text: "question"}},
+	}}
+	require.NoError(t, state.Finalize())
+	parentRevision := state.Revision
+	execution := canonical.NewExecution("virtual-response-1", parentRevision)
+	require.NoError(t, execution.Advance(canonical.StatusRouting))
+	require.NoError(t, execution.Advance(canonical.StatusUpstreamStarted))
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatOpenAIResponses, DisablePing: true,
+		CanonicalState: &state, CanonicalExecution: execution,
+		CanonicalConversation: &relaycommon.CanonicalConversationMeta{
+			TenantScope: "tenant-a", VirtualModel: "coding-auto", ConversationID: "conversation-1",
+			ResponseID: "virtual-response-1", CreatedAt: 1, BranchProvider: "openai",
+			BranchProtocol: "responses", BranchProfile: "channel-1:gpt-test", AdapterRevision: service.CanonicalAdapterRevision,
+		},
+		OriginModelName: "coding-auto", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+	}
+	stream := strings.Join([]string{
+		`data: {"type":"response.output_text.delta","delta":"answer"}`,
+		"",
+		`data: {"type":"response.completed","response":{"id":"provider-response-1","status":"completed","usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	_, apiErr := OaiResponsesStreamHandler(ctx, info, &http.Response{Body: io.NopCloser(strings.NewReader(stream))})
+
+	require.Nil(t, apiErr)
+	assert.Contains(t, recorder.Body.String(), "response.completed")
+	snapshot, err := service.ResolveCanonicalConversation(t.Context(), service.CanonicalConversationScope{
+		Tenant: "tenant-a", VirtualModel: "coding-auto",
+	}, service.CanonicalConversationReference{ResponseID: "virtual-response-1"})
+	require.NoError(t, err)
+	assert.Equal(t, "conversation-1", snapshot.ConversationID)
+	assert.Equal(t, parentRevision, info.CanonicalExecution.ParentRevision)
+	assert.Equal(t, info.CanonicalState.Revision, snapshot.CanonicalRevision)
+	require.Len(t, snapshot.State.Turns, 2)
+	require.Len(t, snapshot.State.Turns[1].Parts, 1)
+	assert.Equal(t, "assistant", snapshot.State.Turns[1].Role)
+	assert.Equal(t, "answer", snapshot.State.Turns[1].Parts[0].Text)
+	assert.Equal(t, "openai", snapshot.ProducingBranch.Provider)
+	assert.Equal(t, "responses", snapshot.ProducingBranch.Protocol)
+}
+
+func TestOaiStreamHandlerPublishesCanonicalConversationResponseID(t *testing.T) {
+	withStreamingTimeout(t)
+	recorder, ctx := canonicalPublicationContext(t, "/v1/chat/completions")
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatOpenAI, DisablePing: true,
+		CanonicalConversation: &relaycommon.CanonicalConversationMeta{ResponseID: "virtual-response-1"},
+		OriginModelName:       "coding-auto", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+	}
+	stream := strings.Join([]string{
+		`data: {"id":"provider-response-1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":null}]}`,
+		"",
+		`data: {"id":"provider-response-1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+
+	_, apiErr := OaiStreamHandler(ctx, info, &http.Response{Body: io.NopCloser(strings.NewReader(stream))})
+
+	require.Nil(t, apiErr)
+	assert.Contains(t, recorder.Body.String(), `"id":"virtual-response-1"`)
 	assert.NotContains(t, recorder.Body.String(), "provider-response-1")
 }
 

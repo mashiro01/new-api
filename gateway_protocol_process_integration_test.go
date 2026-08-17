@@ -919,6 +919,72 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		assert.NotContains(t, requests[len(requests)-1].Body, "provider-auto-response-1")
 	})
 
+	t.Run("auto ingress publishes canonical snapshot for responses continuation", func(t *testing.T) {
+		for _, test := range []struct {
+			name        string
+			origin      string
+			path        string
+			requestBody string
+		}{
+			{
+				name:   "anthropic messages",
+				origin: "messages",
+				path:   "/v1/messages",
+				requestBody: `{"model":"auto-public","max_tokens":64,"messages":[` +
+					`{"role":"user","content":"layer-a-messages-user"}]}`,
+			},
+			{
+				name:   "openai chat",
+				origin: "chat",
+				path:   "/v1/chat/completions",
+				requestBody: `{"model":"auto-public","max_tokens":64,"messages":[` +
+					`{"role":"user","content":"layer-a-chat-user"}]}`,
+			},
+			{
+				name:        "openai responses",
+				origin:      "responses",
+				path:        "/v1/responses",
+				requestBody: `{"model":"auto-public","max_output_tokens":64,"input":"layer-a-responses-user"}`,
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				before := len(upstream.Requests())
+				firstBody, firstStatus := gatewayJSON(t, client, gatewayURL+test.path, test.requestBody, "")
+				require.Equal(t, http.StatusOK, firstStatus, firstBody)
+				firstID := jsonStringField(t, firstBody, "id")
+				require.NotEmpty(t, firstID)
+				assert.NotContains(t, firstID, "provider-layer-a")
+				assert.Equal(t, "auto-public", jsonStringField(t, firstBody, "model"))
+				assert.Contains(t, firstBody, "layer-a-"+test.origin+"-assistant")
+
+				turnOneRequests := gatewayLayerACandidateRequests(upstream.Requests()[before:], "layer-a-"+test.origin+"-user")
+				require.Len(t, turnOneRequests, 1)
+
+				delta := "layer-a-" + test.origin + "-delta"
+				continuationRequest := fmt.Sprintf(
+					`{"model":"auto-public","max_output_tokens":64,"previous_response_id":%q,"input":%q}`,
+					firstID, delta,
+				)
+				continuationBody, continuationStatus := gatewayJSON(
+					t, client, gatewayURL+"/v1/responses", continuationRequest, "",
+				)
+				require.Equal(t, http.StatusOK, continuationStatus, continuationBody)
+				continuationID := jsonStringField(t, continuationBody, "id")
+				require.NotEmpty(t, continuationID)
+				assert.NotEqual(t, firstID, continuationID)
+				assert.NotContains(t, continuationID, "provider-layer-a")
+				assert.Equal(t, "auto-public", jsonStringField(t, continuationBody, "model"))
+				assert.Contains(t, continuationBody, "layer-a-"+test.origin+"-history-ok")
+
+				turnTwoRequests := gatewayLayerACandidateRequests(upstream.Requests()[before:], delta)
+				require.Len(t, turnTwoRequests, 1)
+				projected := turnTwoRequests[0].Body
+				assert.NotContains(t, projected, firstID)
+				assert.NotContains(t, projected, "provider-layer-a")
+			})
+		}
+	})
+
 	t.Run("explicit auto thinking profiles across ingress protocols", func(t *testing.T) {
 		tests := []struct {
 			name           string
@@ -1413,6 +1479,16 @@ func gatewayFallbackCandidateRequests(requests []gatewayUpstreamRequest) []gatew
 	filtered := make([]gatewayUpstreamRequest, 0, len(requests))
 	for _, request := range requests {
 		if request.Auth == "Bearer fallback-primary-key" || request.Auth == "Bearer fallback-secondary-key" {
+			filtered = append(filtered, request)
+		}
+	}
+	return filtered
+}
+
+func gatewayLayerACandidateRequests(requests []gatewayUpstreamRequest, marker string) []gatewayUpstreamRequest {
+	filtered := make([]gatewayUpstreamRequest, 0, 1)
+	for _, request := range requests {
+		if !request.SelectionOnly && strings.Contains(request.Body, marker) {
 			filtered = append(filtered, request)
 		}
 	}
@@ -2031,6 +2107,9 @@ func writeGatewaySSE(w http.ResponseWriter, body string) {
 }
 
 func claudeTextResponse(body string) string {
+	if strings.Contains(body, "layer-a-messages-user") {
+		return `{"id":"provider-layer-a-messages","type":"message","role":"assistant","model":"claude-fixed","content":[{"type":"text","text":"layer-a-messages-assistant"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":2}}`
+	}
 	if strings.Contains(body, "tool_result") {
 		return `{"id":"provider-claude-tool-2","type":"message","role":"assistant","model":"claude-fixed","content":[{"type":"text","text":"claude tool result"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`
 	}
@@ -2056,6 +2135,9 @@ func claudeStreamResponse() string {
 }
 
 func chatTextResponse(body string) string {
+	if strings.Contains(body, "layer-a-chat-user") {
+		return `{"id":"provider-layer-a-chat","object":"chat.completion","model":"auto-physical","choices":[{"index":0,"message":{"role":"assistant","content":"layer-a-chat-assistant"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}`
+	}
 	if strings.Contains(body, `"model":"fallback-model"`) {
 		return `{"id":"provider-fallback-success","object":"chat.completion","model":"fallback-model","choices":[{"index":0,"message":{"role":"assistant","content":"fallback success"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}`
 	}
@@ -2088,6 +2170,20 @@ func chatStreamResponse() string {
 }
 
 func responsesTextResponse(body string) string {
+	for _, origin := range []string{"messages", "chat", "responses"} {
+		user := "layer-a-" + origin + "-user"
+		assistant := "layer-a-" + origin + "-assistant"
+		delta := "layer-a-" + origin + "-delta"
+		userIndex := strings.Index(body, user)
+		assistantIndex := strings.Index(body, assistant)
+		deltaIndex := strings.Index(body, delta)
+		if userIndex >= 0 && assistantIndex > userIndex && deltaIndex > assistantIndex {
+			return `{"id":"provider-layer-a-continuation","object":"response","status":"completed","model":"auto-physical","output":[{"type":"message","id":"msg-layer-a","role":"assistant","content":[{"type":"output_text","text":"layer-a-` + origin + `-history-ok"}]}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}`
+		}
+	}
+	if strings.Contains(body, "layer-a-responses-user") {
+		return `{"id":"provider-layer-a-responses","object":"response","status":"completed","model":"auto-physical","output":[{"type":"message","id":"msg-layer-a","role":"assistant","content":[{"type":"output_text","text":"layer-a-responses-assistant"}]}],"usage":{"input_tokens":2,"output_tokens":2,"total_tokens":4}}`
+	}
 	if strings.Contains(body, `"call_id":"parallel-call-1"`) && strings.Contains(body, `"call_id":"parallel-call-2"`) {
 		return `{"id":"provider-responses-parallel-2","object":"response","status":"completed","model":"auto-physical","output":[{"type":"message","id":"msg-parallel-2","role":"assistant","content":[{"type":"output_text","text":"parallel tool result"}]}],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}`
 	}

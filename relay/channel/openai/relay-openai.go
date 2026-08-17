@@ -27,7 +27,11 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	}
 
 	publicModel := relaycommon.ResponseModelName(c, info, "")
-	if !forceFormat && !thinkToContent && publicModel == "" {
+	publicResponseID := ""
+	if info.CanonicalConversation != nil {
+		publicResponseID = info.CanonicalConversation.ResponseID
+	}
+	if !forceFormat && !thinkToContent && publicModel == "" && publicResponseID == "" {
 		return helper.StringData(c, data)
 	}
 
@@ -37,6 +41,9 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	}
 	if publicModel != "" {
 		lastStreamResponse.Model = publicModel
+	}
+	if publicResponseID != "" {
+		lastStreamResponse.Id = publicResponseID
 	}
 
 	if !thinkToContent {
@@ -361,6 +368,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		if canonicalErr = service.CommitCanonicalResponse(info, responseState, &providerUsage); canonicalErr != nil {
 			return nil, types.NewError(canonicalErr, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
+	}
+	if info.CanonicalConversation != nil && info.CanonicalConversation.ResponseID != "" {
+		simpleResponse.Id = info.CanonicalConversation.ResponseID
+		forceFormat = true
 	}
 	if publicUsage := service.VirtualCachePublicUsage(info, &providerUsage); publicUsage != nil {
 		simpleResponse.Usage = *publicUsage

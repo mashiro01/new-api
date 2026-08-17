@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/go-redis/redis/v8"
@@ -56,6 +58,27 @@ func TestCanonicalConversationSurvivesRealRedisRestart(t *testing.T) {
 		CreatedAt: time.Now().Unix(),
 	}
 	require.NoError(t, CommitCanonicalConversation(t.Context(), snapshot, ""))
+	cacheState, err := canonical.Parse(&dto.GeneralOpenAIRequest{
+		Model: "newapi-auto",
+		Messages: []dto.Message{{
+			Role: "user", Content: strings.Repeat("real redis restart cache prefix ", 700),
+		}},
+	})
+	require.NoError(t, err)
+	cacheProbe := &relaycommon.RelayInfo{RequestId: "redis-restart-cache-probe", CanonicalState: &cacheState}
+	require.NoError(t, PrepareVirtualCacheQuote(t.Context(), cacheProbe, scope.Tenant, scope.VirtualModel))
+	cacheKeys := make([]string, len(cacheProbe.VirtualCacheCheckpoints))
+	for index, checkpoint := range cacheProbe.VirtualCacheCheckpoints {
+		cacheKeys[index] = virtualCacheKeyPrefix + checkpoint.TokenHash
+	}
+	require.NoError(t, firstClient.Del(t.Context(), cacheKeys...).Err())
+	t.Cleanup(func() { _ = firstClient.Del(context.Background(), cacheKeys...).Err() })
+	cold := &relaycommon.RelayInfo{RequestId: "redis-restart-cache-cold", CanonicalState: &cacheState}
+	require.NoError(t, PrepareVirtualCacheQuote(t.Context(), cold, scope.Tenant, scope.VirtualModel))
+	require.NotNil(t, cold.VirtualCacheQuote)
+	require.Equal(t, canonical.VirtualCacheMiss, cold.VirtualCacheQuote.Status)
+	require.Positive(t, cold.VirtualCacheQuote.WriteTokens)
+	require.NoError(t, CommitVirtualCache(t.Context(), cold))
 
 	require.NoError(t, exec.CommandContext(t.Context(), "docker", "stop", "-t", "1", container).Run())
 	t.Cleanup(func() { _ = exec.Command("docker", "start", container).Run() })
@@ -78,6 +101,12 @@ func TestCanonicalConversationSurvivesRealRedisRestart(t *testing.T) {
 	byConversation, err := ResolveCanonicalConversation(t.Context(), scope, CanonicalConversationReference{ConversationID: snapshot.ConversationID})
 	require.NoError(t, err)
 	assert.Equal(t, snapshot.ResponseID, byConversation.ResponseID)
+	warm := &relaycommon.RelayInfo{RequestId: "redis-restart-cache-warm", CanonicalState: &cacheState}
+	require.NoError(t, PrepareVirtualCacheQuote(t.Context(), warm, scope.Tenant, scope.VirtualModel))
+	require.NotNil(t, warm.VirtualCacheQuote)
+	assert.Equal(t, canonical.VirtualCacheHit, warm.VirtualCacheQuote.Status)
+	assert.Equal(t, cold.VirtualCacheQuote.WriteTokens, warm.VirtualCacheQuote.ReadTokens)
+	assert.Zero(t, warm.VirtualCacheQuote.WriteTokens)
 }
 
 func TestCanonicalConversationSharedAcrossRealProcesses(t *testing.T) {
