@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -370,4 +373,114 @@ func TestReadLimitedReportsTruncation(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, truncated)
 	assert.Len(t, data, maxResponseSize)
+}
+
+func TestRunMatrixBoundsConcurrencyAndKeepsWorkerIdentity(t *testing.T) {
+	t.Parallel()
+	var active atomic.Int64
+	var maximum atomic.Int64
+	seenTokens := make(map[string]bool)
+	var seenMu sync.Mutex
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		current := active.Add(1)
+		defer active.Add(-1)
+		for {
+			previous := maximum.Load()
+			if current <= previous || maximum.CompareAndSwap(previous, current) {
+				break
+			}
+		}
+		seenMu.Lock()
+		seenTokens[request.Header.Get("Authorization")] = true
+		seenMu.Unlock()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		if current == 2 {
+			releaseOnce.Do(func() { close(release) })
+		}
+		select {
+		case <-release:
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"model":"newapi-auto","choices":[{"message":{"content":"OK"}}]}`)),
+		}, nil
+	})}
+	scenarios := []scenario{{
+		ID: "chat", Protocol: "openai-chat", Path: "/v1/chat/completions",
+		Body: map[string]any{"messages": []any{map[string]any{"role": "user", "content": "OK"}}},
+	}}
+
+	entries, err := runMatrix(context.Background(), client, "https://gateway.example", []string{"tenant-a", "tenant-b"}, "experiment", "newapi-auto", scenarios, 2, 6)
+
+	require.NoError(t, err)
+	require.Len(t, entries, 6)
+	assert.Equal(t, int64(2), maximum.Load())
+	assert.Equal(t, map[string]bool{"Bearer tenant-a": true, "Bearer tenant-b": true}, seenTokens)
+	virtualUsers := make(map[string]bool)
+	tokenSlots := make(map[int]bool)
+	for index, entry := range entries {
+		assert.Equal(t, index+1, entry.Sequence)
+		assert.Equal(t, "opencode", entry.Client)
+		assert.Equal(t, "pass", entry.Status)
+		virtualUsers[entry.VirtualUser] = true
+		tokenSlots[entry.TokenSlot] = true
+	}
+	assert.Equal(t, map[string]bool{"vu-0001": true, "vu-0002": true}, virtualUsers)
+	assert.Equal(t, map[int]bool{1: true, 2: true}, tokenSlots)
+}
+
+func TestRunMatrixDoesNotMutateSharedScenarioBody(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: staticResponseTransport{
+		status: http.StatusOK,
+		body:   `{"model":"newapi-auto","choices":[{"message":{"content":"OK"}}]}`,
+	}}
+	body := map[string]any{"messages": []any{map[string]any{"role": "user", "content": "original"}}}
+	scenarios := []scenario{{
+		ID: "synthetic", Protocol: "openai-chat", Path: "/v1/chat/completions", SyntheticInputBytes: 64, Body: body,
+	}}
+
+	entries, err := runMatrix(context.Background(), client, "https://gateway.example", []string{"token"}, "experiment", "newapi-auto", scenarios, 4, 8)
+
+	require.NoError(t, err)
+	require.Len(t, entries, 8)
+	messages := body["messages"].([]any)
+	message := messages[0].(map[string]any)
+	assert.Equal(t, "original", message["content"])
+	assert.NotContains(t, body, "model")
+}
+
+func TestRunMatrixPropagatesCancellation(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		<-request.Context().Done()
+		return nil, request.Context().Err()
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := runMatrix(ctx, client, "https://gateway.example", []string{"token"}, "experiment", "newapi-auto", []scenario{{
+		ID: "chat", Protocol: "openai-chat", Path: "/v1/chat/completions", Body: map[string]any{},
+	}}, 2, 2)
+
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestLoadTokensRejectsAmbiguousEmptySlots(t *testing.T) {
+	t.Parallel()
+	tokens, err := loadTokens("ignored", "tenant-a, tenant-b")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tenant-a", "tenant-b"}, tokens)
+
+	_, err = loadTokens("", "tenant-a,,tenant-b")
+	assert.Error(t, err)
 }

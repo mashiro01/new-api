@@ -28,3 +28,61 @@ runners live under **clients/** and use isolated configuration directories,
 separate tokens and disposable Git fixtures. Set `NEW_API_PUBLIC_MODEL` for
 those runners; the model is required explicitly so a result cannot silently
 reuse an old virtual alias.
+
+## Concurrent multi-client run
+
+The same runner can execute the protocol matrix with a bounded worker pool. A
+worker represents one virtual user and keeps a stable token slot for its
+lifetime. `NEW_API_E2E_TOKENS` is a comma-separated list read only from the
+environment; token values are never written to artifacts.
+
+```sh
+NEW_API_E2E_TOKENS=token-a,token-b,token-c go run ./eval/client-e2e/runner \
+  -base-url http://127.0.0.1:3000 \
+  -model newapi-auto \
+  -experiment-id normal-c25-r10 \
+  -candidate-config-hash sha256:... \
+  -router-image ghcr.io/vllm-project/semantic-router@sha256:... \
+  -router-config-hash sha256:... \
+  -router-threshold production-v1 \
+  -concurrency 25 \
+  -repetitions 10 \
+  -out /tmp/new-api-c25.jsonl
+```
+
+`-repetitions` repeats the entire deterministic scenario matrix. The runner
+caps concurrency at 1000 and total jobs at 1,000,000, propagates cancellation
+to every HTTP request, and writes results in deterministic sequence order.
+Using one token with several workers measures same-tenant concurrency; it is
+not evidence of tenant isolation. Cross-tenant gates require distinct tokens
+and `-min-token-slots` equal to the expected token count.
+
+The default matrix maps Anthropic Messages to `claude-code`, OpenAI Chat to
+`opencode`, and OpenAI Responses to `codex`. This is the gateway protocol arm;
+the real CLI behavior arm remains under `clients/` and must also pass before
+Gate C can close.
+
+Generate the redacted load report and enforce the initial normal-load gates:
+
+```sh
+go run ./eval/client-e2e/load-report \
+  -results /tmp/new-api-c25.jsonl \
+  -out /tmp/new-api-c25-report.json \
+  -min-success-rate 0.999 \
+  -min-virtual-users 25 \
+  -min-token-slots 3
+```
+
+The report includes status counts, client/protocol distribution, distinct
+virtual users and token slots, duplicate/missing request-ID counts, and
+passing-request duration/response-header/first-byte p50/p95/p99. It rejects
+mixed experiment, model, candidate, router or taxonomy revisions and invalid
+result sequences. Any protocol assertion failure, duplicate request ID, or
+passing result without a request ID is a hard failure even when the aggregate
+success-rate threshold is met. Set `-max-duration-p99-ms` only after the
+fixed-model baseline is frozen.
+
+Finally run `audit/` against the isolated log database. The load report proves
+transport and public protocol behavior; the billing audit independently proves
+one consume log, non-negative usage/quota, attempt ordering, and supplier-cost
+observability. Neither report substitutes for the other.

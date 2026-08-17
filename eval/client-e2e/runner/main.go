@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,7 +24,7 @@ import (
 )
 
 const (
-	harnessVersion  = "client-e2e-v3"
+	harnessVersion  = "client-e2e-v4"
 	maxResponseSize = 4 << 20
 )
 
@@ -48,6 +49,10 @@ type result struct {
 	RouterThreshold   string         `json:"router_threshold"`
 	TaxonomyVersion   string         `json:"taxonomy_version"`
 	ScenarioID        string         `json:"scenario_id"`
+	Sequence          int            `json:"sequence"`
+	VirtualUser       string         `json:"virtual_user"`
+	TokenSlot         int            `json:"token_slot"`
+	Client            string         `json:"client"`
 	Protocol          string         `json:"protocol"`
 	Stream            bool           `json:"stream"`
 	Status            string         `json:"status"`
@@ -68,6 +73,10 @@ type result struct {
 }
 
 func main() {
+	os.Exit(runCLI())
+}
+
+func runCLI() int {
 	baseURL := flag.String("base-url", "http://127.0.0.1:3000", "new-api base URL")
 	publicModel := flag.String("model", "", "public Auto model under test")
 	experimentID := flag.String("experiment-id", "", "non-secret experiment identifier")
@@ -79,35 +88,50 @@ func main() {
 	routerConfigHash := flag.String("router-config-hash", "", "hash of the semantic-router configuration")
 	routerThreshold := flag.String("router-threshold", "", "semantic-router threshold set identifier")
 	taxonomyVersion := flag.String("taxonomy-version", "coding-v1", "task taxonomy version")
+	concurrency := flag.Int("concurrency", 1, "bounded concurrent virtual users")
+	repetitions := flag.Int("repetitions", 1, "number of times to run the full scenario matrix")
 	flag.Parse()
 
-	token := strings.TrimSpace(os.Getenv("NEW_API_E2E_TOKEN"))
-	if token == "" || strings.TrimSpace(*publicModel) == "" || strings.TrimSpace(*experimentID) == "" || strings.TrimSpace(*candidateHash) == "" ||
+	tokens, err := loadTokens(os.Getenv("NEW_API_E2E_TOKEN"), os.Getenv("NEW_API_E2E_TOKENS"))
+	if err != nil || strings.TrimSpace(*publicModel) == "" || strings.TrimSpace(*experimentID) == "" || strings.TrimSpace(*candidateHash) == "" ||
 		strings.TrimSpace(*routerImage) == "" || strings.TrimSpace(*routerConfigHash) == "" || strings.TrimSpace(*routerThreshold) == "" {
-		fmt.Fprintln(os.Stderr, "NEW_API_E2E_TOKEN, -model, -experiment-id, -candidate-config-hash, -router-image, -router-config-hash and -router-threshold are required")
-		os.Exit(2)
+		fmt.Fprintln(os.Stderr, "NEW_API_E2E_TOKEN or NEW_API_E2E_TOKENS, -model, -experiment-id, -candidate-config-hash, -router-image, -router-config-hash and -router-threshold are required")
+		return 2
+	}
+	if *concurrency < 1 || *concurrency > 1000 || *repetitions < 1 || *repetitions > 100000 {
+		fmt.Fprintln(os.Stderr, "-concurrency must be 1..1000 and -repetitions must be 1..100000")
+		return 2
 	}
 	validatedBaseURL, err := validateBaseURL(*baseURL)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "invalid base URL:", err)
-		os.Exit(2)
+		return 2
 	}
 	scenarios, err := loadScenarios(*scenarioPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "load scenarios:", err)
-		os.Exit(2)
+		return 2
 	}
 	output, closeOutput, err := openOutput(*outPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open output:", err)
-		os.Exit(2)
+		return 2
 	}
 	defer closeOutput()
 
-	client := &http.Client{Timeout: *timeout}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = *concurrency * 2
+	transport.MaxIdleConnsPerHost = *concurrency
+	transport.MaxConnsPerHost = *concurrency
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: *timeout, Transport: transport}
+	entries, err := runMatrix(context.Background(), client, validatedBaseURL, tokens, *experimentID, *publicModel, scenarios, *concurrency, *repetitions)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "run scenarios:", err)
+		return 2
+	}
 	failed := false
-	for _, item := range scenarios {
-		entry := runScenario(client, validatedBaseURL, token, *experimentID, *publicModel, item)
+	for _, entry := range entries {
 		entry.CandidateHash = *candidateHash
 		entry.RouterImage = *routerImage
 		entry.RouterConfigHash = *routerConfigHash
@@ -116,18 +140,107 @@ func main() {
 		raw, marshalErr := common.Marshal(entry)
 		if marshalErr != nil {
 			fmt.Fprintln(os.Stderr, "marshal result:", marshalErr)
-			os.Exit(2)
+			return 2
 		}
 		if _, err := output.Write(append(raw, '\n')); err != nil {
 			fmt.Fprintln(os.Stderr, "write result:", err)
-			os.Exit(2)
+			return 2
 		}
 		if entry.Status != "pass" {
 			failed = true
 		}
 	}
 	if failed {
-		os.Exit(1)
+		return 1
+	}
+	return 0
+}
+
+func loadTokens(single string, multiple string) ([]string, error) {
+	if strings.TrimSpace(multiple) == "" {
+		if token := strings.TrimSpace(single); token != "" {
+			return []string{token}, nil
+		}
+		return nil, errors.New("no E2E token configured")
+	}
+	parts := strings.Split(multiple, ",")
+	tokens := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return nil, errors.New("NEW_API_E2E_TOKENS contains an empty token")
+		}
+		tokens = append(tokens, token)
+	}
+	return tokens, nil
+}
+
+type scenarioJob struct {
+	Sequence int
+	Scenario scenario
+}
+
+func scenariosForCount(repetitions int, scenarioCount int) []scenarioJob {
+	if repetitions < 1 || scenarioCount < 1 || repetitions > 1000000/scenarioCount {
+		return nil
+	}
+	return make([]scenarioJob, repetitions*scenarioCount)
+}
+
+func runMatrix(ctx context.Context, client *http.Client, baseURL string, tokens []string, experimentID string, publicModel string, scenarios []scenario, concurrency int, repetitions int) ([]result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	jobs := scenariosForCount(repetitions, len(scenarios))
+	if len(jobs) == 0 || concurrency < 1 || len(tokens) == 0 {
+		return nil, errors.New("invalid load matrix")
+	}
+	for repetition := 0; repetition < repetitions; repetition++ {
+		for index, item := range scenarios {
+			sequence := repetition*len(scenarios) + index
+			jobs[sequence] = scenarioJob{Sequence: sequence, Scenario: item}
+		}
+	}
+
+	entries := make([]result, len(jobs))
+	var workers sync.WaitGroup
+	workerCount := min(concurrency, len(jobs))
+	for worker := 0; worker < workerCount; worker++ {
+		workers.Add(1)
+		go func(worker int) {
+			defer workers.Done()
+			tokenSlot := worker % len(tokens)
+			for sequence := worker; sequence < len(jobs); sequence += workerCount {
+				if ctx.Err() != nil {
+					return
+				}
+				job := jobs[sequence]
+				entry := runScenarioContext(ctx, client, baseURL, tokens[tokenSlot], experimentID, publicModel, job.Scenario)
+				entry.Sequence = job.Sequence + 1
+				entry.VirtualUser = fmt.Sprintf("vu-%04d", worker+1)
+				entry.TokenSlot = tokenSlot + 1
+				entry.Client = clientForProtocol(job.Scenario.Protocol)
+				entries[job.Sequence] = entry
+			}
+		}(worker)
+	}
+	workers.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func clientForProtocol(protocol string) string {
+	switch protocol {
+	case "anthropic-messages":
+		return "claude-code"
+	case "openai-chat":
+		return "opencode"
+	case "openai-responses":
+		return "codex"
+	default:
+		return "unknown"
 	}
 }
 
@@ -201,6 +314,10 @@ func openOutput(path string) (io.Writer, func(), error) {
 }
 
 func runScenario(client *http.Client, baseURL string, token string, experimentID string, publicModel string, item scenario) result {
+	return runScenarioContext(context.Background(), client, baseURL, token, experimentID, publicModel, item)
+}
+
+func runScenarioContext(ctx context.Context, client *http.Client, baseURL string, token string, experimentID string, publicModel string, item scenario) result {
 	entry := result{
 		ExperimentID:   experimentID,
 		HarnessVersion: harnessVersion,
@@ -212,9 +329,10 @@ func runScenario(client *http.Client, baseURL string, token string, experimentID
 		PublicModels:   []string{},
 		Usage:          map[string]int{},
 	}
-	requestBody := make(map[string]any, len(item.Body)+1)
-	for key, value := range item.Body {
-		requestBody[key] = value
+	requestBody, err := cloneRequestBody(item.Body)
+	if err != nil {
+		entry.ErrorClass = "fixture_clone"
+		return entry
 	}
 	requestBody["model"] = publicModel
 	item.Body = requestBody
@@ -248,7 +366,7 @@ func runScenario(client *http.Client, baseURL string, token string, experimentID
 		return entry
 	}
 	entry.RequestBytes = len(body)
-	req, err := http.NewRequest(http.MethodPost, baseURL+item.Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+item.Path, bytes.NewReader(body))
 	if err != nil {
 		entry.ErrorClass = "request_build"
 		return entry
@@ -343,6 +461,18 @@ func runScenario(client *http.Client, baseURL string, token string, experimentID
 		entry.ErrorClass = "assertion"
 	}
 	return entry
+}
+
+func cloneRequestBody(body map[string]any) (map[string]any, error) {
+	raw, err := common.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	var clone map[string]any
+	if err := common.Unmarshal(raw, &clone); err != nil {
+		return nil, err
+	}
+	return clone, nil
 }
 
 var physicalModelPattern = regexp.MustCompile(`(?i)claude-(opus|sonnet|haiku)-[0-9]|deepseek[-_/a-z0-9.]*`)
