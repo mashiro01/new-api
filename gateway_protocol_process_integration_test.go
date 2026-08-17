@@ -735,6 +735,164 @@ func TestGatewayProtocolMatrixWithExplicitAutoProcess(t *testing.T) {
 		}
 	})
 
+	t.Run("synthetic stability soak", func(t *testing.T) {
+		if os.Getenv("NEW_API_RUN_SOAK") != "1" {
+			t.Skip("set NEW_API_RUN_SOAK=1 to run the extended local stability gate")
+		}
+		upstream.SetFallbackMode("")
+		auditDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+		require.NoError(t, err)
+		sqlAuditDB, err := auditDB.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlAuditDB.Close() })
+		tokens := []string{
+			"sk-gatewaymatrixtoken",
+			"sk-gatewaytenant1token",
+			"sk-gatewaytenant2token",
+			"sk-gatewaytenant3token",
+		}
+		var beforeTokens []model.Token
+		require.NoError(t, auditDB.Where("key IN ?", []string{"gatewaymatrixtoken", "gatewaytenant1token", "gatewaytenant2token", "gatewaytenant3token"}).Find(&beforeTokens).Error)
+		require.Len(t, beforeTokens, 4)
+		beforeTokenQuota := make(map[int]int, 4)
+		beforeUserQuota := make(map[int]int, 4)
+		for _, token := range beforeTokens {
+			beforeTokenQuota[token.Id] = token.RemainQuota
+			var user model.User
+			require.NoError(t, auditDB.First(&user, token.UserId).Error)
+			beforeUserQuota[user.Id] = user.Quota
+		}
+		expectedByUser := make(map[int]int64, 4)
+		expectedByToken := make(map[int]int64, 4)
+		const (
+			concurrency = 16
+			repetitions = 1024
+		)
+		for _, workload := range []struct {
+			name      string
+			scenarios string
+		}{
+			{name: "non-stream", scenarios: "eval/client-e2e/scenarios-load.json"},
+			{name: "sse", scenarios: "eval/client-e2e/scenarios-load-stream.json"},
+		} {
+			t.Run(workload.name, func(t *testing.T) {
+				experimentID := "synthetic-soak-" + workload.name
+				resultsPath := filepath.Join(testDir, experimentID+".jsonl")
+				reportPath := filepath.Join(testDir, experimentID+"-report.json")
+				run := exec.CommandContext(t.Context(), runnerBinary,
+					"-base-url", gatewayURL, "-model", "auto-fallback-public", "-experiment-id", experimentID,
+					"-scenarios", workload.scenarios, "-candidate-config-hash", "synthetic-fixture-v1",
+					"-router-image", "synthetic-fixture-v1", "-router-config-hash", "synthetic-fixture-v1",
+					"-router-threshold", "deterministic", "-concurrency", fmt.Sprint(concurrency),
+					"-repetitions", fmt.Sprint(repetitions), "-out", resultsPath,
+				)
+				run.Env = append(os.Environ(), "NEW_API_E2E_TOKENS="+strings.Join(tokens, ","))
+				poolSampler := func(ctx context.Context) (gatewayDependencyPoolSnapshot, error) {
+					return readGatewayDependencyPoolStats(ctx, client, gatewayURL, "gateway-performance-root-token")
+				}
+				output, resources, err := runGatewayCommandWithResourceSampling(t.Context(), gateway.Process.Pid, run, poolSampler)
+				if err != nil {
+					results, _ := os.ReadFile(resultsPath)
+					require.NoError(t, err, string(output)+"\n"+string(results))
+				}
+				report := exec.CommandContext(t.Context(), loadReportBinary,
+					"-results", resultsPath, "-out", reportPath, "-min-success-rate", "1",
+					"-min-virtual-users", fmt.Sprint(concurrency), "-min-token-slots", fmt.Sprint(len(tokens)),
+				)
+				output, err = report.CombinedOutput()
+				require.NoError(t, err, string(output))
+				reportBytes, err := os.ReadFile(reportPath)
+				require.NoError(t, err)
+				t.Logf("synthetic soak %s report: %s", workload.name, strings.TrimSpace(string(reportBytes)))
+
+				var evaluations []model.AutoRouteEvaluation
+				require.Eventually(t, func() bool {
+					evaluations = nil
+					return auditDB.Where("experiment_id = ?", experimentID).Find(&evaluations).Error == nil && len(evaluations) == repetitions
+				}, 15*time.Second, 50*time.Millisecond)
+				requestIDs := make([]string, 0, repetitions)
+				for _, evaluation := range evaluations {
+					requestIDs = append(requestIDs, evaluation.RequestId)
+					assert.Equal(t, "succeeded", evaluation.GatewayOutcome)
+					assert.Equal(t, 1, evaluation.AttemptCount)
+				}
+				var attempts []model.SupplierRequestAttempt
+				var ledgers []model.BillingLedger
+				require.EventuallyWithT(t, func(collected *assert.CollectT) {
+					attempts = nil
+					ledgers = nil
+					assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&attempts).Error)
+					assert.NoError(collected, auditDB.Where("request_id IN ?", requestIDs).Find(&ledgers).Error)
+					assert.Len(collected, attempts, repetitions)
+					assert.Len(collected, ledgers, repetitions)
+				}, 15*time.Second, 50*time.Millisecond)
+				for _, attempt := range attempts {
+					assert.Equal(t, model.SupplierAttemptStatusSucceeded, attempt.Status)
+					assert.EqualValues(t, 2, attempt.PromptTokens)
+					assert.EqualValues(t, 2, attempt.CompletionTokens)
+				}
+				for _, ledger := range ledgers {
+					assert.Equal(t, model.BillingLedgerStatusSettled, ledger.Status)
+					assert.EqualValues(t, 4, ledger.ActualQuota)
+					expectedByUser[ledger.UserId] += ledger.ActualQuota
+					expectedByToken[ledger.TokenId] += ledger.ActualQuota
+				}
+				_, err = model.DeliverBillingLogOutbox(repetitions)
+				require.NoError(t, err)
+				var consumeLogs []model.Log
+				require.Eventually(t, func() bool {
+					consumeLogs = nil
+					return auditDB.Where("type = ? AND request_id IN ?", model.LogTypeConsume, requestIDs).Find(&consumeLogs).Error == nil && len(consumeLogs) == repetitions
+				}, 10*time.Second, 50*time.Millisecond)
+				for _, log := range consumeLogs {
+					assert.Equal(t, 4, log.Quota)
+				}
+				var pendingOutbox int64
+				require.NoError(t, auditDB.Model(&model.BillingLogOutbox{}).Where("request_id IN ? AND status = ?", requestIDs, model.BillingLogOutboxStatusPending).Count(&pendingOutbox).Error)
+				assert.Zero(t, pendingOutbox)
+
+				var recovered gatewayProcessResourceSnapshot
+				var recoveredPools gatewayDependencyPoolSnapshot
+				require.Eventually(t, func() bool {
+					var sampleErr error
+					recovered, sampleErr = readGatewayProcessResources(gateway.Process.Pid)
+					if sampleErr != nil {
+						return false
+					}
+					recoveredPools, sampleErr = poolSampler(t.Context())
+					return sampleErr == nil && recovered.FDs <= resources.Baseline.FDs+2*concurrency &&
+						recovered.TCPConnections <= resources.Baseline.TCPConnections+2*concurrency
+				}, 10*time.Second, 50*time.Millisecond)
+				require.NotNil(t, resources.PoolBaseline.Database)
+				require.NotNil(t, recoveredPools.Database)
+				assert.Zero(t, recoveredPools.Database.InUse)
+				assert.Equal(t, resources.PoolBaseline.Database.WaitCount, recoveredPools.Database.WaitCount)
+				assert.Equal(t, resources.PoolBaseline.Database.WaitDurationMS, recoveredPools.Database.WaitDurationMS)
+				assert.LessOrEqual(t, recoveredPools.Memory.NumGoroutine, resources.PoolPeak.Memory.NumGoroutine+concurrency)
+				require.NotNil(t, resources.PoolBaseline.VirtualCacheRedis)
+				require.NotNil(t, recoveredPools.VirtualCacheRedis)
+				assert.Equal(t, resources.PoolBaseline.VirtualCacheRedis.Timeouts, recoveredPools.VirtualCacheRedis.Timeouts)
+				t.Logf("synthetic soak %s resources: elapsed=%s throughput=%.2f req/s cpu_peak=%.2f%% rss=%d/%d/%d fd=%d/%d/%d tcp=%d/%d/%d goroutines=%d/%d/%d db_in_use=%d/%d/%d",
+					workload.name, resources.Elapsed, float64(repetitions)/resources.Elapsed.Seconds(), resources.Peak.CPUPercent,
+					resources.Baseline.RSSBytes, resources.Peak.RSSBytes, recovered.RSSBytes,
+					resources.Baseline.FDs, resources.Peak.FDs, recovered.FDs,
+					resources.Baseline.TCPConnections, resources.Peak.TCPConnections, recovered.TCPConnections,
+					resources.PoolBaseline.Memory.NumGoroutine, resources.PoolPeak.Memory.NumGoroutine, recoveredPools.Memory.NumGoroutine,
+					resources.PoolBaseline.Database.InUse, resources.PoolPeak.Database.InUse, recoveredPools.Database.InUse)
+			})
+		}
+		for tokenID, beforeQuota := range beforeTokenQuota {
+			var token model.Token
+			require.NoError(t, auditDB.First(&token, tokenID).Error)
+			assert.EqualValues(t, expectedByToken[tokenID], int64(beforeQuota-token.RemainQuota))
+		}
+		for userID, beforeQuota := range beforeUserQuota {
+			var user model.User
+			require.NoError(t, auditDB.First(&user, userID).Error)
+			assert.EqualValues(t, expectedByUser[userID], int64(beforeQuota-user.Quota))
+		}
+	})
+
 	t.Run("explicit auto canonical and virtual cache", func(t *testing.T) {
 		longInput := strings.Repeat("cache-prefix ", 3000)
 		firstRequest := fmt.Sprintf(`{"model":"auto-public","prompt_cache_key":"gateway-cache-session","input":%q}`, longInput)
@@ -1424,6 +1582,9 @@ type gatewayDependencyPoolSnapshot struct {
 	Database          *gatewayDatabasePoolSnapshot `json:"database_pool_stats"`
 	Redis             *gatewayRedisPoolSnapshot    `json:"redis_pool_stats"`
 	VirtualCacheRedis *gatewayRedisPoolSnapshot    `json:"virtual_cache_pool_stats"`
+	Memory            struct {
+		NumGoroutine int `json:"num_goroutine"`
+	} `json:"memory_stats"`
 }
 
 func readGatewayDependencyPoolStats(ctx context.Context, client *http.Client, baseURL, accessToken string) (gatewayDependencyPoolSnapshot, error) {
@@ -1455,7 +1616,7 @@ func readGatewayDependencyPoolStats(ctx context.Context, client *http.Client, ba
 }
 
 func cloneGatewayDependencyPoolSnapshot(stats gatewayDependencyPoolSnapshot) gatewayDependencyPoolSnapshot {
-	clone := gatewayDependencyPoolSnapshot{}
+	clone := gatewayDependencyPoolSnapshot{Memory: stats.Memory}
 	if stats.Database != nil {
 		value := *stats.Database
 		clone.Database = &value
@@ -1472,6 +1633,7 @@ func cloneGatewayDependencyPoolSnapshot(stats gatewayDependencyPoolSnapshot) gat
 }
 
 func mergeGatewayDependencyPoolPeak(peak *gatewayDependencyPoolSnapshot, sample gatewayDependencyPoolSnapshot) {
+	peak.Memory.NumGoroutine = max(peak.Memory.NumGoroutine, sample.Memory.NumGoroutine)
 	if sample.Database != nil {
 		if peak.Database == nil {
 			value := *sample.Database
@@ -1567,7 +1729,7 @@ func runGatewayCommandWithResourceSampling(ctx context.Context, pid int, command
 	sampleContext, cancel := context.WithCancel(ctx)
 	result := make(chan gatewayProcessSamplingResult, 1)
 	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 		peak := baseline
 		poolPeak := cloneGatewayDependencyPoolSnapshot(poolBaseline)

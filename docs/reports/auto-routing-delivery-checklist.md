@@ -328,6 +328,7 @@ Gate 2 后，B1、B2、B3 并行。
 
 - [x] 非流式/SSE 阶梯压测，记录 TTFT、p50/p95/p99、吞吐和错误率。
 - [x] 记录 CPU、内存、FD、连接池，并比较 Router off/正常/超时。
+- [x] 在显式 `NEW_API_RUN_SOAK=1` 门禁下完成非流式与 SSE 各 1024 次、并发 16 的本地稳定性 soak，核对 request ID、evaluation/attempt/ledger/log/outbox、余额守恒和资源恢复。
 - [x] 增加 Router circuit breaker、bulkhead、独立连接池和并发上限。
 - [ ] 测长上下文、64 KiB 截断、超长工具结果、慢客户端、取消和长 SSE。
 - [ ] 定义容量 SLO、告警和自动回滚阈值。
@@ -347,7 +348,7 @@ c4 14/88/166ms、c8 47/145/168ms、c16 92/312/589ms；TTFT 分别为 c1 3/4/5ms�
 c4 8/62/152ms、c8 25/135/162ms、c16 56/278/585ms。吞吐、CPU/内存/FD/连接池与 soak
 仍未形成门禁，因此 B1 保持未完成。
 
-随后在同一八档加入 gateway 子进程 50ms 资源采样与恢复门禁：记录 elapsed、requests/s、
+随后在同一八档加入 gateway 子进程 250ms 资源采样与恢复门禁：记录 elapsed、requests/s、
 CPU peak、RSS baseline/peak/post、FD/TCP baseline/peak/post；停压并完成账本/outbox 后，
 FD/TCP 必须回落到基线加本档连接池上限以内。八档均通过，短跑吞吐为 86.84–134.02 req/s，
 最高档 SSE 的 FD 为 46/64/47、TCP 为 20/37/21。Linux 使用 gopsutil 原生计数；当前 macOS
@@ -362,7 +363,15 @@ SQLite + miniredis 矩阵全部通过。Router 对照另以相同 Chat 请求各
 `vllm-semantic-router` accepted，timeout 是 Router 返回 504 后网关 503
 `auto_router_unavailable` 且 supplier attempt 为 0。三组均为 8/8 合同通过、request ID 唯一、
 连接与数据库池恢复。该对照证明控制流和 fail-closed 合同，不证明真实 Router 延迟或选择质量；
-长上下文资源曲线、容量 SLO/告警和 soak 仍缺，因此 B1 整体未完成。
+长上下文资源曲线、容量 SLO/告警和生产拓扑 soak 仍缺，因此 B1 整体未完成。
+
+扩展本地 stability soak 已在同一 gateway process 完成：非流式与 SSE 各 1024 请求、并发 16，
+两组均 1024/1024、request ID 唯一、evaluation/attempt/ledger/consume/outbox 守恒通过。非流式
+p50/p95/p99 为 46/340/1104ms，SSE 总耗时为 59/527/1183ms、首包为 31/336/859ms；非流式
+吞吐 125.88 req/s，SSE 100.49 req/s。最高 goroutine 99，post 42（SSE baseline 42），FD
+40→57→40、TCP 13→29→13，DB `InUse=0` 且 wait 不增长，Redis timeout 不增长。该结果仍是
+本地 SQLite/miniredis/synthetic upstream 稳定性证据，不替代生产节点拓扑 soak、真实供应商
+容量或质量证据。
 
 TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五次中位数 1277 ms，
 比本地 Candle 单次基线 1784 ms 低约 28.4%；30 条冻结 holdout 两边均 30/30

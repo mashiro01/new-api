@@ -108,8 +108,8 @@ only. They are not provider latency, provider capacity, routing-quality,
 production-throughput or model-quality evidence. No latency release threshold
 is applied until a repeatable fixed-model baseline is frozen.
 
-The process fixture also samples the gateway child process around every rung.
-It records elapsed time, requests per second, CPU peak, RSS baseline/peak/post,
+The process fixture also samples the gateway child process around every rung at
+250ms intervals. It records elapsed time, requests per second, CPU peak, RSS baseline/peak/post,
 and FD/TCP baseline/peak/post, then requires FD and TCP counts to recover within
 the rung's bounded connection allowance. Linux uses native process counters;
 macOS uses a process-scoped `lsof` estimate when the bundled gopsutil version
@@ -124,3 +124,8 @@ the supported single-candidate deterministic baseline because multi-candidate
 Auto configurations require a Router. The expected-error scenario validates the
 timeout arm's 503 `auto_router_unavailable` envelope; it is not a provider or
 semantic-quality result.
+
+An opt-in stability soak (`NEW_API_RUN_SOAK=1`) runs each workload for 1024
+requests at concurrency 16. It applies the same accounting and pool-recovery
+gates as the ladder and is intentionally excluded from ordinary unit/integration
+runs because it is a longer local experiment.
