@@ -55,9 +55,18 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 
 	switch converter {
 	case relayconvert.ConverterOpenAIChatToClaudeMessages,
-		relayconvert.ConverterOpenAIChatToOpenAIResponses,
-		relayconvert.ConverterOpenAIChatToGeminiContent:
+		relayconvert.ConverterOpenAIChatToOpenAIResponses:
 		result, err := service.ConvertRequestByID(c, info, converter, request)
+		if err != nil {
+			return nil, err
+		}
+		return result.Value, nil
+	case relayconvert.ConverterOpenAIChatToGeminiContent:
+		plannedRequest, err := projectCanonicalRequest(c, info, types.RelayFormatOpenAI, request)
+		if err != nil {
+			return nil, err
+		}
+		result, err := service.ConvertRequestByID(c, info, converter, plannedRequest)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +143,11 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 		}
 		return a.convertOpenAICompatibleRequest(c, info, chatRequest)
 	case relayconvert.ConverterOpenAIResponsesToGemini:
-		result, err := service.ConvertRequestByID(c, info, converter, request)
+		plannedRequest, err := projectCanonicalRequest(c, info, types.RelayFormatOpenAIResponses, &request)
+		if err != nil {
+			return nil, err
+		}
+		result, err := service.ConvertRequestByID(c, info, converter, plannedRequest)
 		if err != nil {
 			return nil, err
 		}
@@ -146,6 +159,17 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	default:
 		return nil, fmt.Errorf("converter %q does not support OpenAI Responses requests", converter)
 	}
+}
+
+func projectCanonicalRequest(c *gin.Context, info *relaycommon.RelayInfo, planned types.RelayFormat, request any) (any, error) {
+	if info == nil || info.CanonicalState == nil {
+		return request, nil
+	}
+	result, err := service.ConvertRequest(c, info, planned, request)
+	if err != nil {
+		return nil, err
+	}
+	return result.Value, nil
 }
 
 func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.EmbeddingRequest) (any, error) {

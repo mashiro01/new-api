@@ -2,6 +2,7 @@ package advancedcustom
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
@@ -721,6 +723,58 @@ func TestAdaptorConvertsOpenAIChatRequestToGeminiUpstream(t *testing.T) {
 	assert.Equal(t, "user", geminiReq.Contents[0].Role)
 }
 
+func TestAdaptorProjectsCanonicalOpenAIChatBeforeGeminiConversion(t *testing.T) {
+	adaptor := &Adaptor{}
+	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
+		IncomingPath: "/v1/chat/completions",
+		UpstreamPath: "/v1beta/models/{model}:generateContent",
+		Converter:    relayconvert.ConverterOpenAIChatToGeminiContent,
+	}}})
+	info.UpstreamModelName = "gemini-test"
+	state, err := canonical.Parse(&dto.GeneralOpenAIRequest{
+		Model: "coding-auto", Messages: []dto.Message{{Role: "user", Content: "canonical chat history"}},
+	})
+	require.NoError(t, err)
+	enableAdvancedCustomCanonical(info, state, dto.AutoTargetOpenAIChat)
+
+	converted, err := adaptor.ConvertOpenAIRequest(advancedCustomGinContext("/v1/chat/completions"), info, &dto.GeneralOpenAIRequest{
+		Model: "coding-auto", Messages: []dto.Message{{Role: "user", Content: "raw incoming history"}},
+	})
+	require.NoError(t, err)
+	geminiRequest, ok := converted.(*dto.GeminiChatRequest)
+	require.True(t, ok)
+	assert.Contains(t, fmt.Sprint(geminiRequest.Contents), "canonical chat history")
+	assert.NotContains(t, fmt.Sprint(geminiRequest.Contents), "raw incoming history")
+}
+
+func TestAdaptorProjectsCanonicalResponsesBeforeGeminiConversion(t *testing.T) {
+	adaptor := &Adaptor{}
+	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
+		IncomingPath: "/v1/responses",
+		UpstreamPath: "/v1beta/models/{model}:generateContent",
+		Converter:    relayconvert.ConverterOpenAIResponsesToGemini,
+	}}})
+	info.RelayFormat = types.RelayFormatOpenAIResponses
+	info.RelayMode = relayconstant.RelayModeResponses
+	info.RequestURLPath = "/v1/responses"
+	info.UpstreamModelName = "gemini-test"
+	canonicalRequest := &dto.OpenAIResponsesRequest{
+		Model: "coding-auto", Input: mustAdvancedCustomRawMessage(t, "canonical responses history"),
+	}
+	state, err := canonical.Parse(canonicalRequest)
+	require.NoError(t, err)
+	enableAdvancedCustomCanonical(info, state, dto.AutoTargetResponses)
+
+	converted, err := adaptor.ConvertOpenAIResponsesRequest(advancedCustomGinContext("/v1/responses"), info, dto.OpenAIResponsesRequest{
+		Model: "coding-auto", Input: mustAdvancedCustomRawMessage(t, "raw incoming history"),
+	})
+	require.NoError(t, err)
+	geminiRequest, ok := converted.(*dto.GeminiChatRequest)
+	require.True(t, ok)
+	assert.Contains(t, fmt.Sprint(geminiRequest.Contents), "canonical responses history")
+	assert.NotContains(t, fmt.Sprint(geminiRequest.Contents), "raw incoming history")
+}
+
 func TestAdaptorConvertsClaudeRequestToOpenAIChatUpstream(t *testing.T) {
 	adaptor := &Adaptor{}
 	info := advancedCustomRelayInfo(&dto.AdvancedCustomConfig{
@@ -802,6 +856,15 @@ func advancedCustomRelayInfo(config *dto.AdvancedCustomConfig) *relaycommon.Rela
 			},
 		},
 	}
+}
+
+func enableAdvancedCustomCanonical(info *relaycommon.RelayInfo, state canonical.State, targetProtocol string) {
+	info.CanonicalState = &state
+	info.CanonicalConversation = &relaycommon.CanonicalConversationMeta{}
+	info.ApiType = constant.APITypeGemini
+	info.ChannelMeta.ApiType = constant.APITypeGemini
+	info.BeginRequestAttempt(0)
+	info.SetCurrentRequestAttemptRoute("candidate-gemini", 1, "gemini-test", 1, 1, "pricing-v1", targetProtocol, "", 1)
 }
 
 func advancedCustomGinContext(path string) *gin.Context {

@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 
@@ -44,7 +45,15 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) (any, error) {
-	result, err := relayconvert.ConvertRequest(c, info, types.RelayFormatGemini, req)
+	projected, err := projectCanonicalRequest(c, info, types.RelayFormatClaude, req)
+	if err != nil {
+		return nil, err
+	}
+	request, ok := projected.(*dto.ClaudeRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected projected Anthropic Messages request, got %T", projected)
+	}
+	result, err := relayconvert.ConvertRequest(c, info, types.RelayFormatGemini, request)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +193,14 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
+	projected, err := projectCanonicalRequest(c, info, types.RelayFormatOpenAI, request)
+	if err != nil {
+		return nil, err
+	}
+	request, ok := projected.(*dto.GeneralOpenAIRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected projected OpenAI Chat request, got %T", projected)
+	}
 	result, err := relayconvert.ConvertRequest(c, info, types.RelayFormatGemini, request)
 	if err != nil {
 		return nil, err
@@ -241,7 +258,15 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	result, err := relayconvert.ConvertRequest(c, info, types.RelayFormatGemini, &request)
+	projected, err := projectCanonicalRequest(c, info, types.RelayFormatOpenAIResponses, &request)
+	if err != nil {
+		return nil, err
+	}
+	projectedRequest, ok := projected.(*dto.OpenAIResponsesRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected projected OpenAI Responses request, got %T", projected)
+	}
+	result, err := relayconvert.ConvertRequest(c, info, types.RelayFormatGemini, projectedRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +276,17 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", result.Value)
 	}
 	return geminiRequest, nil
+}
+
+func projectCanonicalRequest(c *gin.Context, info *relaycommon.RelayInfo, planned types.RelayFormat, request any) (any, error) {
+	if info == nil || info.CanonicalState == nil {
+		return request, nil
+	}
+	result, err := service.ConvertRequest(c, info, planned, request)
+	if err != nil {
+		return nil, err
+	}
+	return result.Value, nil
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {

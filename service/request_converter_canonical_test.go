@@ -202,3 +202,20 @@ func TestConvertRequestFailsClosedWithoutExactCanonicalAttemptProfile(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exact active candidate profile")
 }
+
+func TestApplyAutoCanonicalProjectionSkipsPhysicalGeminiEnvelope(t *testing.T) {
+	state, err := canonical.Parse(&dto.GeneralOpenAIRequest{
+		Model:    "coding-auto",
+		Messages: []dto.Message{{Role: "user", Content: "canonical history"}},
+	})
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		CanonicalState:        &state,
+		CanonicalConversation: &relaycommon.CanonicalConversationMeta{},
+	}
+	physical := &dto.GeminiChatRequest{}
+
+	projected, err := ApplyAutoCanonicalProjection(info, physical)
+	require.NoError(t, err)
+	assert.Same(t, physical, projected)
+}

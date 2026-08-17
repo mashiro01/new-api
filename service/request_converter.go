@@ -90,7 +90,18 @@ func ConvertRequestVia(c *gin.Context, info *relaycommon.RelayInfo, request any,
 }
 
 func applyAutoCanonicalProjection(ctx context.Context, info *relaycommon.RelayInfo, result *relayconvert.RequestResult) error {
-	if info == nil || info.CanonicalState == nil || result == nil {
+	if result == nil {
+		return nil
+	}
+	// GeminiChatRequest is a physical provider envelope. Gemini adaptors apply
+	// canonical projection to the planned protocol DTO before converting into
+	// this shape; the physical payload no longer identifies Chat, Responses, or
+	// Anthropic Messages, so projecting it here would be ambiguous.
+	switch result.Value.(type) {
+	case dto.GeminiChatRequest, *dto.GeminiChatRequest:
+		return nil
+	}
+	if info == nil || info.CanonicalState == nil {
 		return nil
 	}
 	projectionState := info.CanonicalState

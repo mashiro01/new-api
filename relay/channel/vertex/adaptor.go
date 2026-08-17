@@ -302,7 +302,15 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		info.UpstreamModelName = claudeReq.Model
 		return vertexClaudeReq, nil
 	} else if a.RequestMode == RequestModeGemini {
-		result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, request)
+		plannedRequest := any(request)
+		if info != nil && info.CanonicalState != nil {
+			planned, err := service.ConvertRequest(c, info, types.RelayFormatOpenAI, request)
+			if err != nil {
+				return nil, err
+			}
+			plannedRequest = planned.Value
+		}
+		result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, plannedRequest)
 		if err != nil {
 			return nil, err
 		}
