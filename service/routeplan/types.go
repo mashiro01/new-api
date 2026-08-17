@@ -51,6 +51,7 @@ type Requirements struct {
 	CacheRead             bool
 	CacheWrite5m          bool
 	CacheWrite1h          bool
+	VirtualCache          bool
 	RequestedThinkingMode string
 	ThinkingMode          string
 	RequestedEffort       string
@@ -237,6 +238,9 @@ type Target struct {
 	ThinkingModes                 []string
 	EffortLevels                  []string
 	SupportsReasoning             bool
+	SupportsCacheRead             bool
+	SupportsCacheWrite5m          bool
+	SupportsCacheWrite1h          bool
 	MaxConcurrency                int
 }
 

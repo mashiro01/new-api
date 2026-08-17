@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -30,7 +31,8 @@ func CompileOutboundJSON(
 	jsonData := convertedJSON
 	isNative := info != nil &&
 		info.FinalRequestRelayFormat != "" &&
-		info.FinalRequestRelayFormat == info.RelayFormat
+		info.FinalRequestRelayFormat == info.RelayFormat &&
+		!info.RequiresProviderCacheIsolation()
 	if passThroughEnabled && isNative {
 		jsonData = bytes.Clone(sourceJSON)
 		jsonData, err = applyNativeRequiredAdaptation(jsonData, convertedJSON, info)
@@ -56,7 +58,7 @@ func CompileOutboundJSON(
 		})
 	}
 	if len(info.ParamOverride) == 0 {
-		return jsonData, nil
+		return applyVirtualCacheWireIsolation(jsonData, info)
 	}
 	paramOverrideDispositions := paramOverridePolicyDispositions(info)
 	jsonData, err = ApplyParamOverrideWithRelayInfo(jsonData, info)
@@ -66,7 +68,80 @@ func CompileOutboundJSON(
 	for _, disposition := range paramOverrideDispositions {
 		info.RecordRequestPolicyDisposition(disposition)
 	}
-	return jsonData, nil
+	return applyVirtualCacheWireIsolation(jsonData, info)
+}
+
+func applyVirtualCacheWireIsolation(jsonData []byte, info *RelayInfo) ([]byte, error) {
+	if info == nil || !info.RequiresProviderCacheIsolation() {
+		return jsonData, nil
+	}
+	isolated, err := removeProviderCacheControls(jsonData, info.FinalRequestRelayFormat)
+	if err != nil {
+		return nil, fmt.Errorf("isolate virtual cache provider request: %w", err)
+	}
+	return isolated, nil
+}
+
+func removeProviderCacheControls(value json.RawMessage, format types.RelayFormat) (json.RawMessage, error) {
+	object := make(map[string]json.RawMessage)
+	if err := common.Unmarshal(bytes.TrimSpace(value), &object); err != nil {
+		return nil, err
+	}
+	delete(object, "cache_control")
+	delete(object, "prompt_cache_key")
+	delete(object, "prompt_cache_options")
+	delete(object, "prompt_cache_retention")
+	if messages, exists := object["messages"]; exists && (format == types.RelayFormatOpenAI || format == types.RelayFormatClaude) {
+		isolated, err := removeCacheControlFromMessageBlocks(messages)
+		if err != nil {
+			return nil, err
+		}
+		object["messages"] = isolated
+	}
+	if system, exists := object["system"]; exists && format == types.RelayFormatClaude {
+		isolated, err := removeCacheControlFromBlockArray(system)
+		if err != nil {
+			return nil, err
+		}
+		object["system"] = isolated
+	}
+	if input, exists := object["input"]; exists && format == types.RelayFormatOpenAIResponses {
+		isolated, err := removeCacheControlFromMessageBlocks(input)
+		if err != nil {
+			return nil, err
+		}
+		object["input"] = isolated
+	}
+	return common.Marshal(object)
+}
+
+func removeCacheControlFromMessageBlocks(value json.RawMessage) (json.RawMessage, error) {
+	var items []map[string]json.RawMessage
+	if err := common.Unmarshal(value, &items); err != nil {
+		return value, nil
+	}
+	for index := range items {
+		delete(items[index], "cache_control")
+		if content, exists := items[index]["content"]; exists {
+			isolated, err := removeCacheControlFromBlockArray(content)
+			if err != nil {
+				return nil, err
+			}
+			items[index]["content"] = isolated
+		}
+	}
+	return common.Marshal(items)
+}
+
+func removeCacheControlFromBlockArray(value json.RawMessage) (json.RawMessage, error) {
+	var blocks []map[string]json.RawMessage
+	if err := common.Unmarshal(value, &blocks); err != nil {
+		return value, nil
+	}
+	for index := range blocks {
+		delete(blocks[index], "cache_control")
+	}
+	return common.Marshal(blocks)
 }
 
 func disabledFieldPathsPresent(jsonData []byte, info *RelayInfo) []string {

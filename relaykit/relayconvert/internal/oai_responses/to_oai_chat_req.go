@@ -84,6 +84,14 @@ func ResponsesRequestToChatCompletionsRequestWithOptions(
 		EnableThinking:       req.EnableThinking,
 		ThinkingBudget:       req.ThinkingBudget,
 	}
+	systemRole := out.GetSystemRoleName()
+	if systemRole != "developer" {
+		for index := range out.Messages {
+			if out.Messages[index].Role == "developer" {
+				out.Messages[index].Role = systemRole
+			}
+		}
+	}
 
 	out.FrequencyPenalty, err = responsesRawFloat(req.FrequencyPenalty)
 	if err != nil {

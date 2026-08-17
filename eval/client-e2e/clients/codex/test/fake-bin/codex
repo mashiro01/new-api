@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "${1:-}" == "--version" ]]; then
-  echo "codex-cli 0.146.0"
+  echo "codex-cli 0.147.0"
   exit 0
 fi
 
@@ -22,7 +22,11 @@ args=" $* "
 
 prompt=$(cat)
 [[ "$prompt" == "Return the fixture value." ]]
-printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fixture-ok"}}'
+event=${FAKE_CODEX_EVENT:-}
+if [[ -z "$event" ]]; then
+  event='{"type":"item.completed","item":{"type":"agent_message","text":"coding-auto-eval-deepseekv4-flash"}}'
+fi
+printf '%s\n' "$event"
 
 output_file=""
 while (($#)); do

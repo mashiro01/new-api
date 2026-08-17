@@ -140,7 +140,7 @@ func TestVirtualCacheLookupFailureDegradesWithoutCacheCharge(t *testing.T) {
 }
 
 func TestVirtualCacheBillingUsageDoesNotReuseProviderCacheEvidence(t *testing.T) {
-	info := &relaycommon.RelayInfo{VirtualCacheQuote: &canonical.CacheQuote{Status: canonical.VirtualCacheHit, TotalTokens: 1500, ReadTokens: 1200, WriteTokens: 300}}
+	info := &relaycommon.RelayInfo{VirtualCacheOwnsCacheSemantics: true, VirtualCacheQuote: &canonical.CacheQuote{Status: canonical.VirtualCacheHit, TotalTokens: 1500, ReadTokens: 1200, WriteTokens: 300}}
 	provider := &dto.Usage{PromptTokens: 2000, CompletionTokens: 20, TotalTokens: 2020}
 	provider.PromptTokensDetails.CachedTokens = 50
 	provider.PromptTokensDetails.CacheWriteTokens = 70
@@ -155,7 +155,7 @@ func TestVirtualCacheBillingUsageDoesNotReuseProviderCacheEvidence(t *testing.T)
 }
 
 func TestVirtualCachePublicUsageDoesNotMutateProviderEvidence(t *testing.T) {
-	info := &relaycommon.RelayInfo{VirtualCacheQuote: &canonical.CacheQuote{
+	info := &relaycommon.RelayInfo{VirtualCacheOwnsCacheSemantics: true, VirtualCacheQuote: &canonical.CacheQuote{
 		Status: canonical.VirtualCacheHit, TotalTokens: 1500, ReadTokens: 1200, WriteTokens: 300,
 	}}
 	provider := &dto.Usage{PromptTokens: 900, CompletionTokens: 40}
@@ -171,7 +171,7 @@ func TestVirtualCachePublicUsageDoesNotMutateProviderEvidence(t *testing.T) {
 }
 
 func TestVirtualCachePublicClaudeUsageProjectsQuoteWithoutProviderEvidence(t *testing.T) {
-	info := &relaycommon.RelayInfo{VirtualCacheQuote: &canonical.CacheQuote{
+	info := &relaycommon.RelayInfo{VirtualCacheOwnsCacheSemantics: true, VirtualCacheQuote: &canonical.CacheQuote{
 		Status: canonical.VirtualCacheHit, TotalTokens: 1500, ReadTokens: 1200, WriteTokens: 300,
 	}}
 	provider := &dto.ClaudeUsage{
@@ -207,6 +207,21 @@ func TestVirtualCachePublicClaudeUsageProjectsQuoteWithoutProviderEvidence(t *te
 	assert.Equal(t, 100, provider.CacheCreation.Ephemeral1hInputTokens)
 	require.NotNil(t, provider.BillingUsage)
 	assert.Equal(t, 1500, public.InputTokens+public.CacheReadInputTokens+public.CacheCreationInputTokens)
+}
+
+func TestVirtualCacheDoesNotRewriteLongRetentionProviderUsage(t *testing.T) {
+	info := &relaycommon.RelayInfo{VirtualCacheQuote: &canonical.CacheQuote{
+		Status: canonical.VirtualCacheHit, TotalTokens: 1500, ReadTokens: 1200, WriteTokens: 300,
+	}}
+	provider := &dto.ClaudeUsage{
+		InputTokens: 100, CacheReadInputTokens: 200, CacheCreationInputTokens: 300,
+		ClaudeCacheCreation1hTokens: 300,
+	}
+
+	public := VirtualCachePublicClaudeUsage(info, provider)
+
+	assert.Same(t, provider, public)
+	assert.Equal(t, 300, public.ClaudeCacheCreation1hTokens)
 }
 
 func TestVirtualCacheCommitFailureDegradesBeforeQuotaCalculation(t *testing.T) {
@@ -258,7 +273,7 @@ func TestVirtualCacheBillingIsIndependentOfProviderCacheOutcome(t *testing.T) {
 		{Status: canonical.VirtualCacheMiss, TotalTokens: 1500, ReadTokens: 0, WriteTokens: 1500},
 	}
 	for _, quote := range quotes {
-		info := &relaycommon.RelayInfo{OriginModelName: "coding-auto", PriceData: price, VirtualCacheQuote: quote}
+		info := &relaycommon.RelayInfo{OriginModelName: "coding-auto", PriceData: price, VirtualCacheOwnsCacheSemantics: true, VirtualCacheQuote: quote}
 		hitSummary := calculateTextQuotaSummary(ctx, info, virtualCacheBillingUsage(info, providerHit))
 		missSummary := calculateTextQuotaSummary(ctx, info, virtualCacheBillingUsage(info, providerMiss))
 		assert.Equal(t, hitSummary.Quota, missSummary.Quota, "provider cache outcome changed the virtual quote")

@@ -1,0 +1,68 @@
+{
+  "identity": {
+    "experiment_id": "core-c4-official-deepseek-20260817-r4",
+    "harness_version": "client-e2e-v5",
+    "public_model": "coding-auto-eval-deepseekv4-flash",
+    "candidate_config": "fixed-deepseek-v4-flash",
+    "scenario_class": "core",
+    "upstream": "official-deepseek-openai-compatible"
+  },
+  "capability_certification": {
+    "physical_model": "deepseek-v4-flash",
+    "target_protocol": "openai-chat",
+    "eligible_profiles": [
+      {"thinking_mode": "disabled", "resolved_effort": ""}
+    ],
+    "ineligible_profiles": [
+      {"thinking_mode": "enabled", "resolved_effort": "low"},
+      {"thinking_mode": "enabled", "resolved_effort": "medium"},
+      {"thinking_mode": "enabled", "resolved_effort": "high"}
+    ],
+    "ineligible_reason": "official endpoint rejects forced tool_choice while thinking is enabled"
+  },
+  "load": {
+    "status": "pass",
+    "total": 15,
+    "passed": 15,
+    "concurrency": 4,
+    "token_slots": 3,
+    "unique_request_ids": 15,
+    "duplicate_request_ids": 0,
+    "client_counts": {
+      "claude-code": 5,
+      "opencode": 5,
+      "codex": 5
+    },
+    "protocol_counts": {
+      "anthropic-messages": 5,
+      "openai-chat": 5,
+      "openai-responses": 5
+    },
+    "duration_ms": {"p50": 766, "p95": 1051, "p99": 1051}
+  },
+  "billing_audit": {
+    "status": "pass",
+    "audited_requests": 15,
+    "single_consume_logs": 15,
+    "attempt_chains": 15,
+    "retry_after_output_nonzero": 0
+  },
+  "supplier_reconciliation": {
+    "status": "inconclusive",
+    "physical_transport_attempts": 15,
+    "attempts_with_supplier_usage": 15,
+    "attempts_with_supplier_cost": 0,
+    "missing_evidence": ["physical_attempt_supplier_cost_missing"]
+  },
+  "capacity": {
+    "claimed_context_tokens": 262144,
+    "verified_context_tokens": 4112,
+    "verification_level": "lower_bound",
+    "claimed_window_certified": false
+  },
+  "generation_policy": {
+    "claude_generation_invoked": false,
+    "evalscope_generation_invoked": false,
+    "anthropic_compatible_deepseek_arm_invoked": false
+  }
+}

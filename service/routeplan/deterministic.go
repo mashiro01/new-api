@@ -263,10 +263,10 @@ func rejectionReasons(request Request, candidate Candidate) []ReasonCode {
 	if request.Requirements.Streaming && !candidate.Capabilities.Streaming {
 		reasons = append(reasons, ReasonStreamingUnsupported)
 	}
-	if request.Requirements.CacheRead && !candidate.Capabilities.CacheRead {
+	if request.Requirements.CacheRead && !request.Requirements.VirtualCache && !candidate.Capabilities.CacheRead {
 		reasons = append(reasons, ReasonCacheReadUnsupported)
 	}
-	if request.Requirements.CacheWrite5m && !candidate.Capabilities.CacheWrite5m {
+	if request.Requirements.CacheWrite5m && !request.Requirements.VirtualCache && !candidate.Capabilities.CacheWrite5m {
 		reasons = append(reasons, ReasonCacheWrite5mUnsupported)
 	}
 	if request.Requirements.CacheWrite1h && !candidate.Capabilities.CacheWrite1h {
@@ -487,6 +487,9 @@ func target(candidate Candidate) Target {
 		ThinkingModes:                 append([]string(nil), candidate.ThinkingModes...),
 		EffortLevels:                  candidate.EffortLevels,
 		SupportsReasoning:             candidate.Capabilities.Reasoning,
+		SupportsCacheRead:             candidate.Capabilities.CacheRead,
+		SupportsCacheWrite5m:          candidate.Capabilities.CacheWrite5m,
+		SupportsCacheWrite1h:          candidate.Capabilities.CacheWrite1h,
 		MaxConcurrency:                candidate.MaxConcurrency,
 	}
 }

@@ -243,6 +243,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				target := targets[attemptIndex]
 				relayInfo.SetCurrentRequestAttemptRoute(target.CandidateID, channel.Id, target.Model,
 					target.ProfileID, int64(target.ProfileRevision), target.PricingVersion, target.TargetProtocol, target.TargetDialect, target.MaxConcurrency)
+				relayInfo.SetCurrentRequestAttemptCacheCapabilities(
+					target.SupportsCacheRead, target.SupportsCacheWrite5m, target.SupportsCacheWrite1h,
+				)
 			}
 		}
 		addUsedChannel(c, channel.Id)
@@ -504,6 +507,9 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			target := targets[index]
 			info.SetCurrentRequestAttemptRoute(target.CandidateID, target.ChannelID, target.Model,
 				target.ProfileID, int64(target.ProfileRevision), target.PricingVersion, target.TargetProtocol, target.TargetDialect, target.MaxConcurrency)
+			info.SetCurrentRequestAttemptCacheCapabilities(
+				target.SupportsCacheRead, target.SupportsCacheWrite5m, target.SupportsCacheWrite1h,
+			)
 			info.FinishRequestAttempt(relaycommon.RequestAttemptOutcomeRouteIneligible, relaycommon.RequestFailureScopeRoute, 0)
 		}
 		return nil, types.NewOpenAIError(

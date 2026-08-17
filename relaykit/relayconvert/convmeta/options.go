@@ -17,6 +17,10 @@ type Options struct {
 	// It permits Responses prompt_cache_options on a Chat-compatible target;
 	// converters must not infer this capability from model names.
 	PromptCacheOptionsSupported bool
+	// OpenAIChatThinkingControlSupported permits the non-standard
+	// thinking:{type:...} control used by selected Chat-compatible providers.
+	// Native OpenAI targets must leave this false.
+	OpenAIChatThinkingControlSupported bool
 
 	// PreserveThinkingSuffix reports models whose -thinking/-nothinking/effort
 	// suffix must be kept on the outgoing model name (host blacklist lookup).

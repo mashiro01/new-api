@@ -272,6 +272,20 @@ func TestExtractRequirementsCapturesCacheSemantics(t *testing.T) {
 			request:  &dto.OpenAIResponsesRequest{PromptCacheKey: json.RawMessage(`"stable-prefix"`)},
 			wantRead: true,
 		},
+		{
+			name: "Chat long prompt retention",
+			request: &dto.GeneralOpenAIRequest{
+				PromptCacheKey: "stable-prefix", PromptCacheRetention: json.RawMessage(`"24h"`),
+			},
+			wantRead: true, wantWrite1h: true,
+		},
+		{
+			name: "Responses long prompt retention in options",
+			request: &dto.OpenAIResponsesRequest{
+				PromptCacheOptions: json.RawMessage(`{"retention":"24h"}`),
+			},
+			wantRead: true, wantWrite1h: true,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

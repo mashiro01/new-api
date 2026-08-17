@@ -35,6 +35,15 @@ fi
 : "${E2E_ROUTER_IMAGE:?E2E_ROUTER_IMAGE is required}"
 : "${E2E_ROUTER_CONFIG_HASH:?E2E_ROUTER_CONFIG_HASH is required}"
 : "${E2E_ROUTER_THRESHOLD:?E2E_ROUTER_THRESHOLD is required}"
+: "${E2E_MODEL_CONTEXT_TOKENS:?E2E_MODEL_CONTEXT_TOKENS is required}"
+: "${E2E_MODEL_MAX_OUTPUT_TOKENS:?E2E_MODEL_MAX_OUTPUT_TOKENS is required}"
+
+case "$E2E_MODEL_CONTEXT_TOKENS:$E2E_MODEL_MAX_OUTPUT_TOKENS" in
+  *[!0-9:]*|0:*|*:0)
+    echo "E2E model token limits must be positive integers" >&2
+    exit 2
+    ;;
+esac
 
 case "$NEW_API_PUBLIC_MODEL" in
   *[!A-Za-z0-9._:/-]*)
@@ -67,9 +76,14 @@ cache_home="$run_root/cache"
 state_home="$run_root/state"
 work_dir="$run_root/work"
 mkdir -p "$config_home/opencode" "$data_home" "$cache_home" "$state_home" "$work_dir"
-jq --arg model "$NEW_API_PUBLIC_MODEL" '
+jq --arg model "$NEW_API_PUBLIC_MODEL" \
+  --argjson context_limit "$E2E_MODEL_CONTEXT_TOKENS" \
+  --argjson output_limit "$E2E_MODEL_MAX_OUTPUT_TOKENS" '
   .model = ("new-api/" + $model) |
-  .provider["new-api"].models = {($model): {name: $model}}
+  .provider["new-api"].models = {($model): {
+    name: $model,
+    limit: {context: $context_limit, output: $output_limit}
+  }}
 ' "$config_source" >"$config_home/opencode/opencode.json"
 
 prompt='Reply with exactly OPENCODE_E2E_OK. Do not inspect or modify files.'
@@ -98,7 +112,10 @@ if ! jq -e -s '.' "$raw_output" >/dev/null 2>&1; then
   parse_ok=false
 fi
 physical_model_leak=false
-if LC_ALL=C grep -Eiq 'claude-(opus|sonnet|haiku)-[0-9]|deepseek[-_/a-z0-9.]*' "$raw_output"; then
+sanitized_output="$run_root/sanitized-output"
+if jq -r -s --arg public_model "$NEW_API_PUBLIC_MODEL" \
+    '.. | strings | split($public_model) | join("")' "$raw_output" >"$sanitized_output" 2>/dev/null &&
+   LC_ALL=C grep -Eiq 'claude-(opus|sonnet|haiku)-[0-9]|deepseek[-_/a-z0-9.]*' "$sanitized_output"; then
   physical_model_leak=true
 fi
 status=pass
@@ -119,6 +136,8 @@ summary=$(jq -n \
   --arg router_image "$E2E_ROUTER_IMAGE" \
   --arg router_config_hash "$E2E_ROUTER_CONFIG_HASH" \
   --arg router_threshold "$E2E_ROUTER_THRESHOLD" \
+  --argjson model_context_tokens "$E2E_MODEL_CONTEXT_TOKENS" \
+  --argjson model_max_output_tokens "$E2E_MODEL_MAX_OUTPUT_TOKENS" \
   --arg taxonomy_version "${E2E_TAXONOMY_VERSION:-coding-v1}" \
   --arg config_sha256 "$(shasum -a 256 "$config_source" | awk '{print $1}')" \
   --argjson exit_code "$exit_code" \
@@ -126,7 +145,7 @@ summary=$(jq -n \
   --argjson event_count "$event_count" \
   --argjson parse_ok "$parse_ok" \
   --argjson physical_model_leak "$physical_model_leak" \
-  '{status:$status,client:$client,client_version:$client_version,public_model:$public_model,experiment_id:$experiment_id,candidate_config_hash:$candidate_config_hash,router_image:$router_image,router_config_hash:$router_config_hash,router_threshold:$router_threshold,taxonomy_version:$taxonomy_version,config_sha256:$config_sha256,exit_code:$exit_code,duration_seconds:$duration_seconds,event_count:$event_count,parse_ok:$parse_ok,physical_model_leak:$physical_model_leak,request_id_observable:false,transcript_saved:false}')
+  '{status:$status,client:$client,client_version:$client_version,public_model:$public_model,experiment_id:$experiment_id,candidate_config_hash:$candidate_config_hash,router_image:$router_image,router_config_hash:$router_config_hash,router_threshold:$router_threshold,taxonomy_version:$taxonomy_version,model_context_tokens:$model_context_tokens,model_max_output_tokens:$model_max_output_tokens,config_sha256:$config_sha256,exit_code:$exit_code,duration_seconds:$duration_seconds,event_count:$event_count,parse_ok:$parse_ok,physical_model_leak:$physical_model_leak,request_id_observable:false,transcript_saved:false}')
 
 if [ -n "$result_file" ]; then
   mkdir -p "$(dirname "$result_file")"

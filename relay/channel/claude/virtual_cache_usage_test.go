@@ -130,5 +130,6 @@ func virtualCacheClaudeRelayInfo() *relaycommon.RelayInfo {
 		VirtualCacheQuote: &canonical.CacheQuote{
 			Status: canonical.VirtualCacheHit, TotalTokens: 1700, ReadTokens: 1200, WriteTokens: 300,
 		},
+		VirtualCacheOwnsCacheSemantics: true,
 	}
 }

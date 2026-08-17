@@ -1,0 +1,1 @@
+Reply with exactly GATE_B_OK. Do not call tools.

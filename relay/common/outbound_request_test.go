@@ -149,3 +149,62 @@ func TestCompileOutboundJSONUnknownTargetFallsBackToConvertedBody(t *testing.T) 
 	assert.Equal(t, "chat-target", gjson.GetBytes(got, "model").String())
 	assert.False(t, gjson.GetBytes(got, "unknown_claude_field").Exists())
 }
+
+func TestCompileOutboundJSONVirtualCacheIsolationDisablesNativeSourcePassThrough(t *testing.T) {
+	info := &RelayInfo{
+		RelayFormat:                    types.RelayFormatOpenAIResponses,
+		FinalRequestRelayFormat:        types.RelayFormatOpenAIResponses,
+		VirtualCacheOwnsCacheSemantics: true,
+		ChannelMeta:                    &ChannelMeta{},
+	}
+	info.BeginRequestAttempt(0)
+	info.SetCurrentRequestAttemptCacheCapabilities(false, false, false)
+	converted := &dto.OpenAIResponsesRequest{Model: "mapped-model", Input: json.RawMessage(`"question"`)}
+
+	got, err := CompileOutboundJSON(
+		[]byte(`{"model":"source-model","input":"question","prompt_cache_key":"session","unknown_extension":true}`),
+		converted,
+		info,
+		true,
+	)
+	require.NoError(t, err)
+
+	assert.Equal(t, "mapped-model", gjson.GetBytes(got, "model").String())
+	assert.False(t, gjson.GetBytes(got, "prompt_cache_key").Exists())
+	assert.False(t, gjson.GetBytes(got, "unknown_extension").Exists())
+}
+
+func TestCompileOutboundJSONVirtualCacheIsolationRunsAfterOverridesAndPreservesNumbers(t *testing.T) {
+	info := &RelayInfo{
+		RelayFormat:                    types.RelayFormatClaude,
+		FinalRequestRelayFormat:        types.RelayFormatClaude,
+		VirtualCacheOwnsCacheSemantics: true,
+		ChannelMeta: &ChannelMeta{ParamOverride: map[string]interface{}{
+			"cache_control":                      map[string]interface{}{"type": "ephemeral"},
+			"messages.0.content.0.cache_control": map[string]interface{}{"type": "ephemeral"},
+		}},
+	}
+	info.BeginRequestAttempt(0)
+	info.SetCurrentRequestAttemptCacheCapabilities(false, false, false)
+	converted := &dto.ClaudeRequest{
+		Model: "claude-target",
+		Tools: []any{map[string]any{
+			"name": "inspect", "input_schema": map[string]any{
+				"type": "object", "properties": map[string]any{
+					"cache_control": map[string]any{"type": "string"},
+				},
+			},
+		}},
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: []any{
+			map[string]any{"type": "text", "text": "keep", "large": json.RawMessage(`9007199254740993`)},
+		}}},
+	}
+
+	got, err := CompileOutboundJSON(nil, converted, info, true)
+	require.NoError(t, err)
+
+	assert.False(t, gjson.GetBytes(got, "cache_control").Exists())
+	assert.False(t, gjson.GetBytes(got, "messages.0.content.0.cache_control").Exists())
+	assert.Equal(t, "9007199254740993", gjson.GetBytes(got, "messages.0.content.0.large").Raw)
+	assert.Equal(t, "string", gjson.GetBytes(got, "tools.0.input_schema.properties.cache_control.type").String())
+}

@@ -58,10 +58,15 @@ func InitVirtualCache() error {
 	return nil
 }
 
+func VirtualCacheEnabled() bool {
+	return virtualCacheRedis != nil
+}
+
 func PrepareVirtualCacheQuote(ctx context.Context, info *relaycommon.RelayInfo, tenant, virtualModel string) error {
 	if virtualCacheRedis == nil || info == nil || info.CanonicalState == nil {
 		return nil
 	}
+	info.VirtualCacheOwnsCacheSemantics = true
 	units := info.CanonicalState.PrefixUnits()
 	if len(units) == 0 {
 		return nil
@@ -123,7 +128,7 @@ func PrepareVirtualCacheQuote(ctx context.Context, info *relaycommon.RelayInfo, 
 }
 
 func CommitVirtualCache(ctx context.Context, info *relaycommon.RelayInfo) error {
-	if virtualCacheRedis == nil || info == nil || info.VirtualCacheQuote == nil || info.VirtualCacheDegraded {
+	if virtualCacheRedis == nil || info == nil || !info.VirtualCacheOwnsCacheSemantics || info.VirtualCacheQuote == nil || info.VirtualCacheDegraded {
 		return nil
 	}
 	quote := *info.VirtualCacheQuote
@@ -148,7 +153,7 @@ func CommitVirtualCache(ctx context.Context, info *relaycommon.RelayInfo) error 
 }
 
 func RecordVirtualCacheBillingEvidence(info *relaycommon.RelayInfo) error {
-	if info == nil || info.VirtualCacheQuote == nil {
+	if info == nil || !info.VirtualCacheOwnsCacheSemantics || info.VirtualCacheQuote == nil {
 		return nil
 	}
 	if _, ok := info.Billing.(*LedgerBillingSession); !ok {
@@ -175,7 +180,7 @@ func RecordVirtualCacheBillingEvidence(info *relaycommon.RelayInfo) error {
 }
 
 func virtualCacheBillingUsage(info *relaycommon.RelayInfo, providerUsage *dto.Usage) *dto.Usage {
-	if info == nil || info.VirtualCacheQuote == nil || providerUsage == nil {
+	if info == nil || !info.VirtualCacheOwnsCacheSemantics || info.VirtualCacheQuote == nil || providerUsage == nil {
 		return providerUsage
 	}
 	quote := info.VirtualCacheQuote
@@ -204,7 +209,7 @@ func VirtualCachePublicUsage(info *relaycommon.RelayInfo, providerUsage *dto.Usa
 // reports uncached input separately from cache reads and writes, so the three
 // input fields add up to the virtual cache quote's total.
 func VirtualCachePublicClaudeUsage(info *relaycommon.RelayInfo, providerUsage *dto.ClaudeUsage) *dto.ClaudeUsage {
-	if info == nil || info.VirtualCacheQuote == nil || providerUsage == nil {
+	if info == nil || !info.VirtualCacheOwnsCacheSemantics || info.VirtualCacheQuote == nil || providerUsage == nil {
 		return providerUsage
 	}
 	quote := info.VirtualCacheQuote

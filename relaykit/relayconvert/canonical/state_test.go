@@ -1,11 +1,13 @@
 package canonical
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -22,6 +24,62 @@ func TestParseOpenAIResponsesBuildsStableCanonicalRevision(t *testing.T) {
 	repeat, err := Parse(req)
 	require.NoError(t, err)
 	assert.Equal(t, state.Revision, repeat.Revision)
+}
+
+func TestParseOpenAIThinkingControls(t *testing.T) {
+	tests := []struct {
+		name    string
+		request dto.Request
+		mode    string
+	}{
+		{
+			name: "responses disabled",
+			request: &dto.OpenAIResponsesRequest{
+				Model: "coding-auto", Input: []byte(`"inspect"`), EnableThinking: []byte(`false`),
+			},
+			mode: "disabled",
+		},
+		{
+			name: "chat enabled",
+			request: &dto.GeneralOpenAIRequest{
+				Model: "coding-auto", Messages: []dto.Message{{Role: "user", Content: "inspect"}}, THINKING: []byte(`{"type":"enabled"}`),
+			},
+			mode: "enabled",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state, err := Parse(tt.request)
+			require.NoError(t, err)
+			assert.Equal(t, tt.mode, state.Thinking.Mode)
+		})
+	}
+}
+
+func TestParseOpenAIThinkingControlsTreatsNullAsAbsentAndRejectsConflict(t *testing.T) {
+	state, err := Parse(&dto.OpenAIResponsesRequest{
+		Model: "coding-auto", Input: []byte(`"inspect"`), EnableThinking: []byte(`null`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "auto", state.Thinking.Mode)
+
+	_, err = Parse(&dto.GeneralOpenAIRequest{
+		Model: "coding-auto", Messages: []dto.Message{{Role: "user", Content: "inspect"}},
+		ReasoningEffort: "none", THINKING: []byte(`{"type":"enabled"}`),
+	})
+	require.ErrorContains(t, err, "thinking is enabled but reasoning effort is disabled")
+}
+
+func TestParseClaudeAdaptiveThinkingNormalizesCanonicalIntent(t *testing.T) {
+	state, err := Parse(&dto.ClaudeRequest{
+		Model: "claude", Thinking: &dto.Thinking{Type: "adaptive"},
+		OutputConfig: []byte(`{"effort":"high"}`),
+		Messages:     []dto.ClaudeMessage{{Role: "user", Content: "inspect"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "enabled", state.Thinking.Mode)
+	assert.Equal(t, "high", state.Thinking.RequestedEffort)
 }
 
 func TestParseOpenAIResponsesCompactionUsesPortableInputEnvelope(t *testing.T) {
@@ -242,6 +300,46 @@ func TestCanonicalProjectionMapsClaudeEffortAndThinkingIntent(t *testing.T) {
 	require.NotNil(t, request.Thinking)
 	assert.Equal(t, "adaptive", request.Thinking.Type)
 	assert.JSONEq(t, `{"effort":"high"}`, string(request.OutputConfig))
+}
+
+func TestCanonicalProjectionMapsThinkingIntentToOpenAIChat(t *testing.T) {
+	tests := []struct {
+		name   string
+		mode   string
+		effort string
+		want   string
+	}{
+		{name: "disabled", mode: "disabled", want: "none"},
+		{name: "enabled", mode: "enabled", effort: "high", want: "high"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := New()
+			state.Thinking = ThinkingIntent{Mode: tt.mode, ResolvedEffort: tt.effort}
+			state.Turns = []Turn{{Role: "user", Parts: []Part{{Kind: PartText, Role: "user", Text: "solve"}}}}
+			require.NoError(t, state.Finalize())
+
+			request, err := state.ProjectOpenAIChatWithContext(context.Background(), &convmeta.Values{
+				Options: &convmeta.Options{OpenAIChatThinkingControlSupported: true},
+			}, "physical-chat")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, request.ReasoningEffort)
+			assert.JSONEq(t, `{"type":"`+tt.mode+`"}`, string(request.THINKING))
+		})
+	}
+}
+
+func TestCanonicalProjectionDoesNotSendThinkingExtensionToNativeOpenAI(t *testing.T) {
+	state := New()
+	state.Thinking = ThinkingIntent{Mode: "enabled", ResolvedEffort: "high"}
+	state.Turns = []Turn{{Role: "user", Parts: []Part{{Kind: PartText, Role: "user", Text: "solve"}}}}
+	require.NoError(t, state.Finalize())
+
+	request, err := state.ProjectOpenAIChat("gpt-5")
+	require.NoError(t, err)
+	assert.Equal(t, "high", request.ReasoningEffort)
+	assert.Empty(t, request.THINKING)
 }
 
 func TestResponsesCanonicalStatePreservesToolHistoryAndIsolatesEncryptedReasoning(t *testing.T) {

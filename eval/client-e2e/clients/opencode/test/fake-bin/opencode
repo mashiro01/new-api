@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = "--version" ]; then
+  echo "opencode 1.18.9"
+  exit 0
+fi
+
+[ "${1:-}" = "run" ]
+jq -e '.provider["new-api"].models["coding-auto-eval-deepseekv4-flash"].limit == {"context":262144,"output":8192}' \
+  "$XDG_CONFIG_HOME/opencode/opencode.json" >/dev/null
+event=${FAKE_OPENCODE_EVENT:-}
+if [ -z "$event" ]; then
+  event='{"type":"text","part":{"text":"coding-auto-eval-deepseekv4-flash"}}'
+fi
+printf '%s\n' "$event"

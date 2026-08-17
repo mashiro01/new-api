@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/canonical"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/stretchr/testify/assert"
@@ -59,6 +60,26 @@ func TestConvertRequestRendersCanonicalThinkingIntentForClaude(t *testing.T) {
 	require.NotNil(t, converted.Thinking)
 	assert.Equal(t, "adaptive", converted.Thinking.Type)
 	assert.JSONEq(t, `{"effort":"high"}`, string(converted.OutputConfig))
+}
+
+func TestConvertRequestPreservesDisabledThinkingWhenProjectingResponsesToChat(t *testing.T) {
+	request := &dto.OpenAIResponsesRequest{
+		Model: "coding-auto", Input: []byte(`"use the tool"`), EnableThinking: []byte(`false`),
+	}
+	state, err := canonical.Parse(request)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatOpenAIResponses, CanonicalState: &state,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDeepSeek},
+	}
+
+	result, err := ConvertRequest(nil, info, types.RelayFormatOpenAI, request)
+	require.NoError(t, err)
+	converted := result.Value.(*dto.GeneralOpenAIRequest)
+	assert.Equal(t, "none", converted.ReasoningEffort)
+	assert.JSONEq(t, `{"type":"disabled"}`, string(converted.THINKING))
+	assert.Empty(t, converted.EnableThinking)
+	assert.Empty(t, converted.Reasoning)
 }
 
 func TestConvertRequestClearsProviderHandlesAfterCanonicalResponsesProjection(t *testing.T) {
@@ -203,6 +224,25 @@ func TestConvertRequestFailsClosedWithoutExactCanonicalAttemptProfile(t *testing
 	assert.Contains(t, err.Error(), "exact active candidate profile")
 }
 
+func TestConvertRequestClassifiesNonPortableBuiltinToolAsRouteIneligible(t *testing.T) {
+	request := &dto.OpenAIResponsesRequest{
+		Model: "coding-auto",
+		Input: []byte(`[{"role":"user","content":"search"}]`),
+		Tools: []byte(`[{"type":"web_search"}]`),
+	}
+	state, err := canonical.Parse(request)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{CanonicalState: &state}
+
+	_, err = ConvertRequest(nil, info, types.RelayFormatOpenAI, request)
+	require.Error(t, err)
+	var failure *relayconvert.ConversionFailure
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, relayconvert.ConversionFailureScopeRoute, failure.Scope)
+	assert.Equal(t, "canonical_projection", failure.ConverterID)
+	assert.ErrorAs(t, failure.Err, new(*types.RouteIneligibleError))
+}
+
 func TestApplyAutoCanonicalProjectionSkipsPhysicalGeminiEnvelope(t *testing.T) {
 	state, err := canonical.Parse(&dto.GeneralOpenAIRequest{
 		Model:    "coding-auto",
@@ -218,4 +258,75 @@ func TestApplyAutoCanonicalProjectionSkipsPhysicalGeminiEnvelope(t *testing.T) {
 	projected, err := ApplyAutoCanonicalProjection(info, physical)
 	require.NoError(t, err)
 	assert.Same(t, physical, projected)
+}
+
+func TestStripUnsupportedProviderCacheControlsFromFinalProtocolDTOs(t *testing.T) {
+	info := &relaycommon.RelayInfo{VirtualCacheOwnsCacheSemantics: true}
+	info.BeginRequestAttempt(0)
+	info.SetCurrentRequestAttemptCacheCapabilities(false, false, false)
+
+	chat := &dto.GeneralOpenAIRequest{
+		CacheControl:         []byte(`{"type":"ephemeral"}`),
+		PromptCacheKey:       "session",
+		PromptCacheOptions:   []byte(`{"retention":"24h"}`),
+		PromptCacheRetention: []byte(`"24h"`),
+		Messages: []dto.Message{{Role: "user", Content: []any{
+			map[string]any{
+				"type": "text", "text": "keep", "cache_control": map[string]any{"type": "ephemeral"},
+				"payload": map[string]any{"cache_control": "business-value"},
+			},
+		}}},
+	}
+	responses := &dto.OpenAIResponsesRequest{
+		PromptCacheKey:       []byte(`"session"`),
+		PromptCacheOptions:   []byte(`{"retention":"24h"}`),
+		PromptCacheRetention: []byte(`"24h"`),
+	}
+	systemText := "system"
+	claude := &dto.ClaudeRequest{
+		CacheControl: []byte(`{"type":"ephemeral"}`),
+		System: []dto.ClaudeMediaMessage{{
+			Type: "text", Text: &systemText, CacheControl: []byte(`{"type":"ephemeral"}`),
+		}},
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: []any{
+			map[string]any{"type": "text", "text": "keep", "cache_control": map[string]any{"type": "ephemeral"}},
+		}}},
+	}
+
+	stripUnsupportedProviderCacheControls(info, chat)
+	stripUnsupportedProviderCacheControls(info, responses)
+	stripUnsupportedProviderCacheControls(info, claude)
+
+	assert.Empty(t, chat.CacheControl)
+	assert.Empty(t, chat.PromptCacheKey)
+	assert.Empty(t, chat.PromptCacheOptions)
+	assert.Empty(t, chat.PromptCacheRetention)
+	chatContent := chat.Messages[0].Content.([]any)[0].(map[string]any)
+	assert.NotContains(t, chatContent, "cache_control")
+	assert.Equal(t, "keep", chatContent["text"])
+	assert.Equal(t, "business-value", chatContent["payload"].(map[string]any)["cache_control"])
+	assert.Empty(t, responses.PromptCacheKey)
+	assert.Empty(t, responses.PromptCacheOptions)
+	assert.Empty(t, responses.PromptCacheRetention)
+	assert.Empty(t, claude.CacheControl)
+	assert.Empty(t, claude.System.([]dto.ClaudeMediaMessage)[0].CacheControl)
+	claudeContent := claude.Messages[0].Content.([]any)[0].(map[string]any)
+	assert.NotContains(t, claudeContent, "cache_control")
+	assert.Equal(t, "keep", claudeContent["text"])
+}
+
+func TestRecordVirtualCacheIsolationDispositionsMatchesFinalWirePolicy(t *testing.T) {
+	info := &relaycommon.RelayInfo{VirtualCacheOwnsCacheSemantics: true}
+	attempt := info.BeginRequestAttempt(0)
+	info.SetCurrentRequestAttemptCacheCapabilities(false, false, false)
+	attempt.FinalDispositions = []relayconvert.RequestFieldDisposition{{
+		Path: "$.prompt_cache_key", Stage: "same_protocol", Action: relayconvert.RequestFieldDispositionPreserve,
+	}}
+
+	recordVirtualCacheIsolationDispositions(info)
+
+	require.Len(t, attempt.FinalDispositions, 1)
+	assert.Equal(t, "virtual_cache_policy", attempt.FinalDispositions[0].Stage)
+	assert.Equal(t, relayconvert.RequestFieldDispositionDrop, attempt.FinalDispositions[0].Action)
+	assert.Equal(t, relayconvert.RequestFieldDispositionTargetCapabilityUnavailable, attempt.FinalDispositions[0].ReasonCode)
 }

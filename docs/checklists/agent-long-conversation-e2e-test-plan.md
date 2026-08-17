@@ -1,6 +1,6 @@
 # Agent 长对话虚拟模型闭环测试方案
 
-状态：Draft for execution
+状态：In execution
 
 适用客户端：Claude Code、OpenCode、Codex CLI
 
@@ -396,16 +396,48 @@ HumanEval/MBPP/LiveCodeBench wiring 和 BFCL 单轮小样本。
 3. `supplier_request_attempts` 对 45/45 物理 attempt 提供 token usage，但本地 ledger 的 supplier cost
    仍全为 0 且 reconciliation 为 pending，因此供应商成本对账保持 `INCONCLUSIVE`。
 4. 三协议超限请求的 `error` 类 3/3 通过，均在入站验证层结束。
-5. DeepSeek context 证据仅为约 4,112 tokens 的 `lower_bound`，不能认证声明的 262,144 token window；
+5. 本轮早期 DeepSeek context 证据仅为约 4,112 tokens 的 `lower_bound`，后续已由校准 ladder
+   提升为 32,330；仍不能认证声明的 262,144 token window。
    当前模型能力也未声明 cache read/write，`context` 和 `cache` 类不得并入 core 通过率。
 6. `newapi-auto` EvalScope 离线 preparation 仍为 `reserved_blocked`，且确认未触发生成。缺少独立 holdout
    数据 revision、新 review、对应 route、所有固定候选的 fresh eligible profile 和 claimed-window capacity。
 
 聚合证据见 `eval/client-e2e/core-fixed-deepseek-2026-08-17-summary.json`。
 
+2026-08-17 官方 DeepSeek OpenAI 兼容端点增量证据：
+
+1. 官方 `deepseek-v4-flash` 渠道测试成功；隔离认证只启用该物理渠道与固定 Auto alias，未请求
+   Claude。能力元数据按真实证据收敛为 OpenAI Chat、stream、tools、parallel tools 和 reasoning，
+   不再沿用旧 fixture 的 Responses、Anthropic Messages 或 structured output 声明。
+2. disabled-thinking profile 为 fresh eligible；low/medium/high thinking profile 因官方端点明确拒绝
+   thinking 与强制 `tool_choice` 组合而保持 ineligible。Auto 因此对工具任务只使用已认证的
+   disabled-thinking profile，不伪造 thinking+tools 支持。
+3. 修正 Responses -> canonical -> OpenAI Chat 投影对 `enable_thinking:false` 的丢失后，
+   `client-e2e-v5` core gate 在 4 并发、3 个隔离 token 下 15/15 通过；Claude Code、OpenCode、
+   Codex 和 Anthropic Messages、OpenAI Chat、OpenAI Responses 均各 5/5 通过，包含 stream、
+   single tool、parallel tools 和 tool continuation。
+4. 15/15 请求均有唯一 request ID、唯一 consume log、Auto route、attempt chain 和非负 usage/quota；
+   `retry_after_output` 全部为 0。supplier attempt usage 为 15/15，supplier cost 为 0/15，成本对账
+   仍为 `INCONCLUSIVE`。
+5. 修正 nominal rung 与实际构造 token 数偏差后，官方端点形成 32,330 tokens 的真实
+   `lower_bound`（证据 revision `auto-candidate-context-capacity-v5-ladder-32768-calibrated`）；该下界
+   足以覆盖当前 OpenCode/Codex Gate B envelope，但不能据此认证声明的 262,144 token window。
+   官方 Anthropic 兼容端点尚未建立独立物理协议臂。
+6. OpenCode 1.18.9 与 Codex CLI 0.147.0 真实客户端 Gate B 已通过。Codex 固定 profile 显式关闭
+   无法等价投影到 DeepSeek Chat 的 web search 与 multi-agent namespace，仅保留 function tools；
+   Responses `developer` role 按目标 Chat 模型归一为 `system`。真实 Codex 工具循环连续 3 个请求
+   全部成功，均为单 attempt，无公开物理模型泄漏。
+7. Codex 工具循环首请求 virtual cache miss/write，后续请求 warm hit；virtual usage 与 DeepSeek
+   provider cache-read usage 分开记录。开启 durable billing ledger 后，5 个连续成功请求均产生唯一
+   `settled` ledger，第 6 个请求在 transport 前因隔离 token 额度不足 fail closed；独立 final-only
+   probe 同时得到 runner PASS 和单 request/attempt/ledger PASS。
+
+聚合证据见 `eval/client-e2e/core-fixed-deepseek-official-2026-08-17-summary.json`。
+
 仍需优先完成：
 
-1. 三个真实客户端的 50/100 轮主场景。
+1. Claude Code 的 disabled-thinking 可移植 profile，以及三个真实客户端真正保持同一会话的 10 轮
+   固定官方 DeepSeek 基线；现有 HTTP `-repetitions` 只代表独立请求，不能冒充长会话。
 2. compact + 模型切换 + provider 私有状态边界。
 3. 100 轮逐请求与会话累计计费对账。
 4. 目标生产 Redis failover 和多 gateway instance。

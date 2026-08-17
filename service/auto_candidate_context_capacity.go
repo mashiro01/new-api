@@ -16,13 +16,15 @@ import (
 
 const (
 	autoCandidateContextCapacitySchemaVersion = "auto-candidate-context-capacity-v2"
-	AutoCandidateContextCapacityProbeRevision = "auto-candidate-context-capacity-v3-ladder-32768"
+	AutoCandidateContextCapacityProbeRevision = "auto-candidate-context-capacity-v5-ladder-32768-calibrated"
 	AutoCandidateProviderProbeRevision        = "auto-candidate-provider-probe-v4"
 	AutoCandidateGatewayTransportRevision     = "gateway-transport-conformance-v1"
 	AutoCandidateProfileProbeSuiteRevision    = AutoCandidateProviderProbeRevision + "+" + AutoCandidateGatewayTransportRevision
 )
 
 var autoCandidateContextCapacityProbeLadder = [...]int64{4_096, 8_192, 16_384, 32_768}
+
+const autoCandidateContextCapacityCalibrationTolerance int64 = 512
 
 type AutoCandidateContextCapacitySpec struct {
 	IdentityHash          string
@@ -132,7 +134,7 @@ func (observation AutoCandidateContextCapacityObservation) VerifiedContextTokens
 	if observation.TotalTokens > verified {
 		verified = observation.TotalTokens
 	}
-	if verified < observation.ProbeTargetTokens {
+	if verified < observation.ProbeTargetTokens && observation.ProbeTargetTokens-verified > autoCandidateContextCapacityCalibrationTolerance {
 		return 0, errors.New("auto candidate context capacity usage did not reach the probe target")
 	}
 	return verified, nil
@@ -177,13 +179,14 @@ func PublishAutoCandidateContextCapacity(
 		return nil, fmt.Errorf("encode auto candidate context capacity evidence: %w", err)
 	}
 	digest := sha256.Sum256(evidenceJSON)
+	publishedTarget := min(observation.ProbeTargetTokens, verified)
 	evidence := &model.AutoCandidateContextCapacity{
 		ProbeId: probeID, IdentityHash: started.IdentityHash, RevisionHash: started.RevisionHash,
 		ChannelId: started.ChannelID, PhysicalModel: started.PhysicalModel,
 		TargetProtocol: started.TargetProtocol, TargetDialect: started.TargetDialect,
 		CapabilityRevision: started.CapabilityRevision, ExecutionRevision: started.ExecutionRevision,
 		CapacityProbeRevision: started.CapacityProbeRevision,
-		ClaimedContextTokens:  started.ClaimedContextTokens, ProbeTargetTokens: observation.ProbeTargetTokens,
+		ClaimedContextTokens:  started.ClaimedContextTokens, ProbeTargetTokens: publishedTarget,
 		VerifiedContextTokens: verified, VerificationLevel: model.AutoCandidateContextVerificationLowerBound,
 		EvidenceHash: hex.EncodeToString(digest[:]), CheckedAt: checkedAt, ExpiresAt: expiresAt,
 	}

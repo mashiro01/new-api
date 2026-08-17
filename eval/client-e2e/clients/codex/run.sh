@@ -58,7 +58,7 @@ fi
 command -v codex >/dev/null 2>&1 || { echo "codex CLI is not installed" >&2; exit 69; }
 command -v jq >/dev/null 2>&1 || { echo "jq is not installed" >&2; exit 69; }
 actual_version=$(codex --version | awk '{print $NF}')
-expected_version=${CODEX_EXPECTED_VERSION:-0.146.0}
+expected_version=${CODEX_EXPECTED_VERSION:-0.147.0}
 if [[ "$actual_version" != "$expected_version" ]]; then
   echo "codex CLI version mismatch: expected $expected_version, got $actual_version" >&2
   exit 69
@@ -116,7 +116,10 @@ if ! jq -e -s '.' "$events_file" >/dev/null 2>&1; then
   parse_ok=false
 fi
 physical_model_leak=false
-if LC_ALL=C grep -Eiq 'claude-(opus|sonnet|haiku)-[0-9]|deepseek[-_/a-z0-9.]*' "$events_file"; then
+sanitized_events="$run_root/sanitized-events"
+if jq -r -s --arg public_model "$NEW_API_PUBLIC_MODEL" \
+    '.. | strings | split($public_model) | join("")' "$events_file" >"$sanitized_events" 2>/dev/null &&
+   LC_ALL=C grep -Eiq 'claude-(opus|sonnet|haiku)-[0-9]|deepseek[-_/a-z0-9.]*' "$sanitized_events"; then
   physical_model_leak=true
 fi
 status=pass

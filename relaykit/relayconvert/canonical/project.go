@@ -40,6 +40,22 @@ func (s State) ProjectOpenAIChatWithContext(ctx context.Context, info convmeta.M
 	if converted == nil {
 		return dto.GeneralOpenAIRequest{}, fmt.Errorf("Responses converter returned nil OpenAI Chat request")
 	}
+	effort := s.Thinking.ResolvedEffort
+	if effort == "" {
+		effort = s.Thinking.RequestedEffort
+	}
+	if s.Thinking.Mode == "disabled" {
+		effort = "none"
+	}
+	converted.ReasoningEffort = effort
+	if convmeta.OptionsOf(info).OpenAIChatThinkingControlSupported &&
+		(s.Thinking.Mode == "enabled" || s.Thinking.Mode == "disabled") {
+		thinking, err := kitutil.Marshal(map[string]string{"type": s.Thinking.Mode})
+		if err != nil {
+			return dto.GeneralOpenAIRequest{}, fmt.Errorf("encode OpenAI Chat thinking intent: %w", err)
+		}
+		converted.THINKING = thinking
+	}
 	return *converted, nil
 }
 

@@ -52,7 +52,7 @@ PATH="$fake_bin:$PATH" \
   CLAUDE_CODE_BASE_URL="http://127.0.0.1:1" \
   CLAUDE_CODE_API_TOKEN="synthetic-test-token" \
   CLAUDE_CODE_TIMEOUT_SECONDS=5 \
-  NEW_API_PUBLIC_MODEL="newapi-auto" \
+  NEW_API_PUBLIC_MODEL="coding-auto-eval-deepseekv4-flash" \
   E2E_EXPERIMENT_ID="synthetic" \
   E2E_CANDIDATE_CONFIG_HASH="synthetic" \
   E2E_ROUTER_IMAGE="synthetic" \
@@ -62,6 +62,8 @@ PATH="$fake_bin:$PATH" \
 
 jq -e '
   .status == "pass" and
+  .public_model == "coding-auto-eval-deepseekv4-flash" and
+  .physical_model_leak == false and
   .exit_code == 0 and
   .assistant_event_count == 1 and
   .result_event == true and
@@ -70,6 +72,46 @@ jq -e '
   .turn_count == 1 and
   .api_retry_count == 0 and
   .transcript_saved == false
+' "$fake_result" >/dev/null
+
+if PATH="$fake_bin:$PATH" \
+  CLAUDE_CODE_BASE_URL="http://127.0.0.1:1" \
+  CLAUDE_CODE_API_TOKEN="synthetic-test-token" \
+  CLAUDE_CODE_TIMEOUT_SECONDS=5 \
+  NEW_API_PUBLIC_MODEL="coding-auto-eval-deepseekv4-flash" \
+  FAKE_CLAUDE_ASSISTANT_EVENT='{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"routed to deepseek-v4-flash"}]},"session_id":"synthetic"}' \
+  E2E_EXPERIMENT_ID="synthetic" \
+  E2E_CANDIDATE_CONFIG_HASH="synthetic" \
+  E2E_ROUTER_IMAGE="synthetic" \
+  E2E_ROUTER_CONFIG_HASH="synthetic" \
+  E2E_ROUTER_THRESHOLD="synthetic" \
+  "$client_dir/run.sh" --scenario text --result "$fake_result"; then
+  printf 'physical model leak unexpectedly succeeded\n' >&2
+  exit 1
+fi
+jq -e '.status == "fail" and .physical_model_leak == true' "$fake_result" >/dev/null
+
+if PATH="$fake_bin:$PATH" \
+  CLAUDE_CODE_BASE_URL="http://127.0.0.1:1" \
+  CLAUDE_CODE_API_TOKEN="synthetic-test-token" \
+  CLAUDE_CODE_TIMEOUT_SECONDS=5 \
+  NEW_API_PUBLIC_MODEL="coding-auto-eval-deepseekv4-flash" \
+  FAKE_CLAUDE_RESULT_EVENT='{"type":"result","subtype":"success","is_error":true,"num_turns":1,"result":"API Error","session_id":"synthetic"}' \
+  FAKE_CLAUDE_EXIT_CODE=1 \
+  E2E_EXPERIMENT_ID="synthetic" \
+  E2E_CANDIDATE_CONFIG_HASH="synthetic" \
+  E2E_ROUTER_IMAGE="synthetic" \
+  E2E_ROUTER_CONFIG_HASH="synthetic" \
+  E2E_ROUTER_THRESHOLD="synthetic" \
+  "$client_dir/run.sh" --scenario text --result "$fake_result"; then
+  printf 'error result with success subtype unexpectedly succeeded\n' >&2
+  exit 1
+fi
+jq -e '
+  .status == "fail" and
+  .exit_code == 1 and
+  .result_subtypes == ["success"] and
+  .result_is_error == true
 ' "$fake_result" >/dev/null
 
 if CLAUDE_CODE_BASE_URL=http://remote.example.invalid \

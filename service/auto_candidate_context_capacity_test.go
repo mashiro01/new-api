@@ -158,7 +158,7 @@ func TestAutoCandidateContextCapacityObservationRejectsUnsafeEvidence(t *testing
 			name: "non advancing usage",
 			observation: AutoCandidateContextCapacityObservation{
 				UsageSource:       dto.BillingUsageSourceOAIChat,
-				ProbeTargetTokens: 4_096, RequestedOutputTokens: 16, InputTokens: 4_000,
+				ProbeTargetTokens: 4_096, RequestedOutputTokens: 16, InputTokens: 3_000,
 			},
 			wantError: "did not reach",
 		},
@@ -178,6 +178,24 @@ func TestAutoCandidateContextCapacityObservationRejectsUnsafeEvidence(t *testing
 			require.ErrorContains(t, err, test.wantError)
 		})
 	}
+}
+
+func TestPublishAutoCandidateContextCapacityRecordsCalibratedProviderLowerBound(t *testing.T) {
+	setupAutoCandidateContextCapacityDB(t)
+	spec, err := ResolveAutoCandidateContextCapacitySpec(contextCapacityProfileFixture(), 100_000, "capacity-v1")
+	require.NoError(t, err)
+
+	evidence, err := PublishAutoCandidateContextCapacity(
+		t.Context(), "calibrated", spec, spec,
+		AutoCandidateContextCapacityObservation{
+			UsageSource: dto.BillingUsageSourceOAIChat, ProbeTargetTokens: 32_768,
+			RequestedOutputTokens: 16, InputTokens: 32_314, OutputTokens: 16, TotalTokens: 32_330,
+		}, 100, 200,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(32_330), evidence.ProbeTargetTokens)
+	assert.Equal(t, int64(32_330), evidence.VerifiedContextTokens)
 }
 
 func TestResolveAutoCandidateContextCapacityRejectsStaleAndChangedRevisions(t *testing.T) {

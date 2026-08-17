@@ -146,8 +146,15 @@ func prepareAutoRoutePlan(
 			return relaytypes.NewError(fmt.Errorf("initialize canonical execution: %w", err), relaytypes.ErrorCodeUpdateDataError, relaytypes.ErrOptionWithSkipRetry())
 		}
 	}
-	if err := service.PrepareVirtualCacheQuote(c.Request.Context(), relayInfo, tenantScope, virtualModel); err != nil {
-		return relaytypes.NewError(fmt.Errorf("prepare virtual cache quote: %w", err), relaytypes.ErrorCodeUpdateDataError, relaytypes.ErrOptionWithSkipRetry())
+	requirements.VirtualCache = service.VirtualCacheEnabled()
+	if relayInfo != nil {
+		relayInfo.VirtualCacheOwnsCacheSemantics = requirements.VirtualCache && !requirements.CacheWrite1h &&
+			(requirements.CacheRead || requirements.CacheWrite5m)
+	}
+	if relayInfo != nil && relayInfo.VirtualCacheOwnsCacheSemantics {
+		if err := service.PrepareVirtualCacheQuote(c.Request.Context(), relayInfo, tenantScope, virtualModel); err != nil {
+			return relaytypes.NewError(fmt.Errorf("prepare virtual cache quote: %w", err), relaytypes.ErrorCodeUpdateDataError, relaytypes.ErrOptionWithSkipRetry())
+		}
 	}
 	service.PrepareAutoConversationAffinity(c, request, virtualModel)
 	affinityCandidate, _ := service.GetPreferredAutoCandidateByAffinity(c)

@@ -56,6 +56,31 @@ func TestResponsesRequestToChatCompletionsRequestInstructionsAndScalarInput(t *t
 	assert.Equal(t, "abc", gjson.GetBytes(got.Metadata, "trace").String())
 }
 
+func TestResponsesRequestToChatCompletionsRequestNormalizesDeveloperRoleForTargetModel(t *testing.T) {
+	tests := []struct {
+		name     string
+		model    string
+		wantRole string
+	}{
+		{name: "chat compatible model uses system", model: "deepseek-v4-flash", wantRole: "system"},
+		{name: "GPT-5 keeps developer", model: "gpt-5", wantRole: "developer"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+				Model: tt.model,
+				Input: mustRawMessage(t, []map[string]any{{
+					"role": "developer", "content": "follow project instructions",
+				}}),
+			})
+			require.NoError(t, err)
+			require.Len(t, got.Messages, 1)
+			assert.Equal(t, tt.wantRole, got.Messages[0].Role)
+			assert.Equal(t, "follow project instructions", got.Messages[0].Content)
+		})
+	}
+}
+
 func TestResponsesRequestToChatCompletionsRequestPreservesQwenThinkingBudget(t *testing.T) {
 	tests := []struct {
 		name   string

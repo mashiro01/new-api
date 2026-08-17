@@ -2,6 +2,10 @@
 # environment; never add bearer tokens to this file.
 model = "__NEW_API_PUBLIC_MODEL__"
 model_provider = "new_api_e2e"
+web_search = "disabled"
+
+[features]
+multi_agent = false
 
 [model_providers.new_api_e2e]
 name = "new-api client E2E"

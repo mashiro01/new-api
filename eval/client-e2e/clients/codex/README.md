@@ -4,7 +4,7 @@ This runner exercises the public Auto model named by `NEW_API_PUBLIC_MODEL` thro
 
 Prerequisites:
 
-- Codex CLI `0.146.0` (override `CODEX_EXPECTED_VERSION` only when deliberately testing another pinned version).
+- Codex CLI `0.147.0` (override `CODEX_EXPECTED_VERSION` only when deliberately testing another pinned version).
 - A disposable new-api E2E token with a low quota.
 - A synthetic fixture and prompt that contain no customer data, credentials, or private transcripts.
 
@@ -32,5 +32,7 @@ Safety properties:
 - The runner exposes no arbitrary Codex argument passthrough and never enables full-access or sandbox bypass flags.
 - `--ephemeral` prevents session persistence; the temporary home and copied workspace are removed on exit.
 - Provider retries are disabled so gateway retry/attempt accounting remains observable.
+- Web search and multi-agent namespace tools are disabled because the fixed
+  Responses-to-Chat arm only certifies portable function-tool semantics.
 
 Run the offline self-test with `./test/run_test.sh`. It substitutes a fake Codex binary and makes no network calls.

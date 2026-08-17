@@ -451,6 +451,48 @@ func TestDeterministicPlannerProtectsContextAndCacheRequirements(t *testing.T) {
 	}
 }
 
+func TestDeterministicPlannerAcceptsProviderWithoutCacheWhenVirtualCacheSatisfiesContract(t *testing.T) {
+	route := validRoute()
+	for index := range route.Candidates {
+		route.Candidates[index].Capabilities.CacheRead = false
+		route.Candidates[index].Capabilities.CacheWrite5m = false
+	}
+
+	plan, err := NewDeterministicPlanner().Plan(context.Background(), Request{
+		Route: route, Contract: validContract(), PrivacyMode: PrivacyModeZeroDataRetention,
+		Requirements: Requirements{
+			ThinkingMode: ThinkingDisabled,
+			CacheRead:    true,
+			CacheWrite5m: true,
+			VirtualCache: true,
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "default", plan.Selected.CandidateID)
+	assert.Empty(t, plan.Rejections)
+}
+
+func TestDeterministicPlannerStillRequiresProviderForOneHourCache(t *testing.T) {
+	route := validRoute()
+	route.Candidates[0].Capabilities.CacheWrite1h = false
+
+	plan, err := NewDeterministicPlanner().Plan(context.Background(), Request{
+		Route: route, Contract: validContract(), PrivacyMode: PrivacyModeZeroDataRetention,
+		Requirements: Requirements{
+			ThinkingMode: ThinkingDisabled,
+			CacheRead:    true,
+			CacheWrite1h: true,
+			VirtualCache: true,
+		},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "fallback", plan.Selected.CandidateID)
+	require.Len(t, plan.Rejections, 1)
+	assert.Contains(t, plan.Rejections[0].Reasons, ReasonCacheWrite1hUnsupported)
+}
+
 func TestDeterministicPlannerEnforcesVirtualModelContractBeforeRouting(t *testing.T) {
 	tests := []struct {
 		name         string

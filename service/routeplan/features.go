@@ -208,9 +208,7 @@ func ExtractRequirements(request dto.Request, meta *relaytypes.TokenCountMeta, i
 			requirements.ParallelTools = typed.ParallelTooCalls == nil || *typed.ParallelTooCalls
 		}
 		applyRawCacheControl(&requirements, typed.CacheControl)
-		if typed.PromptCacheKey != "" || rawPresent(typed.PromptCacheOptions) || rawPresent(typed.PromptCacheRetention) {
-			requirements.CacheRead = true
-		}
+		applyPromptCacheRetention(&requirements, typed.PromptCacheKey != "", typed.PromptCacheOptions, typed.PromptCacheRetention)
 		for i := range typed.Messages {
 			applyCacheRequirement(&requirements, typed.Messages[i].Content)
 		}
@@ -284,9 +282,7 @@ func applyResponsesRequirements(
 	if requirements.Tools {
 		requirements.ParallelTools = rawBoolDefault(parallelToolCalls, true)
 	}
-	if rawPresent(promptCacheKey) || rawPresent(promptCacheOptions) || rawPresent(promptCacheRetention) {
-		requirements.CacheRead = true
-	}
+	applyPromptCacheRetention(requirements, rawPresent(promptCacheKey), promptCacheOptions, promptCacheRetention)
 	applyRawCachePayload(requirements, input)
 	if bytes.Contains(input, []byte(`"function_call_output"`)) ||
 		bytes.Contains(input, []byte(`"tool_result"`)) {
@@ -350,6 +346,24 @@ func applyRawCacheControl(requirements *Requirements, raw []byte) {
 	var directive map[string]any
 	if err := common.Unmarshal(raw, &directive); err == nil {
 		applyCacheControlDirective(requirements, directive)
+	}
+}
+
+func applyPromptCacheRetention(requirements *Requirements, hasKey bool, options, retention []byte) {
+	if requirements == nil || (!hasKey && !rawPresent(options) && !rawPresent(retention)) {
+		return
+	}
+	requirements.CacheRead = true
+	retentionValue := ""
+	if rawPresent(retention) {
+		_ = common.Unmarshal(retention, &retentionValue)
+	}
+	if retentionValue == "" && rawPresent(options) {
+		retentionValue = rawStringField(options, "retention")
+	}
+	switch strings.ToLower(strings.TrimSpace(retentionValue)) {
+	case "1h", "24h":
+		requirements.CacheWrite1h = true
 	}
 }
 

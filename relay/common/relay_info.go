@@ -167,13 +167,14 @@ type RelayInfo struct {
 	Request dto.Request
 	// CanonicalState is the provider-neutral request snapshot used by Auto
 	// routing, protocol projection, and later execution/cache settlement.
-	CanonicalState          *canonical.State
-	CanonicalExecution      canonical.Execution
-	CanonicalExecutionError string
-	CanonicalConversation   *CanonicalConversationMeta
-	VirtualCacheQuote       *canonical.CacheQuote
-	VirtualCacheCheckpoints []canonical.PrefixCheckpoint
-	VirtualCacheDegraded    bool
+	CanonicalState                 *canonical.State
+	CanonicalExecution             canonical.Execution
+	CanonicalExecutionError        string
+	CanonicalConversation          *CanonicalConversationMeta
+	VirtualCacheQuote              *canonical.CacheQuote
+	VirtualCacheCheckpoints        []canonical.PrefixCheckpoint
+	VirtualCacheDegraded           bool
+	VirtualCacheOwnsCacheSemantics bool
 
 	// RequestConversionChain records request format conversions in order, e.g.
 	// ["openai", "openai_responses"] or ["openai", "claude"].
@@ -866,9 +867,10 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 			SupportsImagine:                       model_setting.IsGeminiModelSupportImagine,
 			SafetySetting:                         model_setting.GetGeminiSafetySetting,
 		},
-		OpenRouterDialect:           info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
-		PromptCacheOptionsSupported: info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
-		PreserveThinkingSuffix:      model_setting.ShouldPreserveThinkingSuffix,
+		OpenRouterDialect:                  info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
+		PromptCacheOptionsSupported:        info != nil && info.GetChannelType() == constant.ChannelTypeOpenRouter,
+		OpenAIChatThinkingControlSupported: info != nil && info.GetChannelType() == constant.ChannelTypeDeepSeek,
+		PreserveThinkingSuffix:             model_setting.ShouldPreserveThinkingSuffix,
 	}
 	if info != nil {
 		info.convOptions = options

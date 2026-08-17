@@ -68,7 +68,9 @@ func TestAppendAutoRoutePlanKeepsPhysicalDetailsAdminOnly(t *testing.T) {
 				Reasons:     []routeplan.ReasonCode{routeplan.ReasonPrivacyUnsupported},
 			}},
 		},
-		Requirements:        routeplan.Requirements{InputTokens: 1_000, Tools: true},
+		Requirements: routeplan.Requirements{
+			InputTokens: 1_000, Tools: true, CacheRead: true, CacheWrite5m: true, VirtualCache: true,
+		},
 		RouteTotalLatencyMS: &routeTotalMS,
 		SelectionLatencyMS:  &selectionLatencyMS,
 	})
@@ -85,6 +87,12 @@ func TestAppendAutoRoutePlanKeepsPhysicalDetailsAdminOnly(t *testing.T) {
 	assert.Equal(t, int64(18), autoRoute["selection_latency_ms"])
 	assert.NotContains(t, autoRoute, "model")
 	assert.NotContains(t, autoRoute, "channel_id")
+	requirements, ok := autoRoute["requirements"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, true, requirements["cache_read"])
+	assert.Equal(t, true, requirements["cache_write_5m"])
+	assert.Equal(t, false, requirements["cache_write_1h"])
+	assert.Equal(t, true, requirements["virtual_cache"])
 	runtime, ok := autoRoute["selected_runtime"].(map[string]interface{})
 	require.True(t, ok)
 	assert.Equal(t, int64(40), runtime["samples"])

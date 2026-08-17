@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -36,15 +37,19 @@ func ConvertRequest(c *gin.Context, info *relaycommon.RelayInfo, target types.Re
 			result = &relayconvert.RequestResult{Value: shell, To: target}
 			if projectionErr := applyAutoCanonicalProjection(c, info, result); projectionErr == nil {
 				info.RecordRequestConversionResult(result)
+				recordVirtualCacheIsolationDispositions(info)
 				return result, nil
+			} else {
+				return nil, canonicalProjectionFailure(result, projectionErr)
 			}
 		}
 	}
 	if err == nil {
 		if err = applyAutoCanonicalProjection(c, info, result); err != nil {
-			return nil, err
+			return nil, canonicalProjectionFailure(result, err)
 		}
 		info.RecordRequestConversionResult(result)
+		recordVirtualCacheIsolationDispositions(info)
 	}
 	return result, err
 }
@@ -56,15 +61,19 @@ func ConvertRequestByID(c *gin.Context, info *relaycommon.RelayInfo, converter s
 			result = &relayconvert.RequestResult{Value: shell}
 			if projectionErr := applyAutoCanonicalProjection(c, info, result); projectionErr == nil {
 				info.RecordRequestConversionResult(result)
+				recordVirtualCacheIsolationDispositions(info)
 				return result, nil
+			} else {
+				return nil, canonicalProjectionFailure(result, projectionErr)
 			}
 		}
 	}
 	if err == nil {
 		if err = applyAutoCanonicalProjection(c, info, result); err != nil {
-			return nil, err
+			return nil, canonicalProjectionFailure(result, err)
 		}
 		info.RecordRequestConversionResult(result)
+		recordVirtualCacheIsolationDispositions(info)
 	}
 	return result, err
 }
@@ -76,17 +85,44 @@ func ConvertRequestVia(c *gin.Context, info *relaycommon.RelayInfo, request any,
 			result = &relayconvert.RequestResult{Value: shell}
 			if projectionErr := applyAutoCanonicalProjection(c, info, result); projectionErr == nil {
 				info.RecordRequestConversionResult(result)
+				recordVirtualCacheIsolationDispositions(info)
 				return result, nil
+			} else {
+				return nil, canonicalProjectionFailure(result, projectionErr)
 			}
 		}
 	}
 	if err == nil {
 		if err = applyAutoCanonicalProjection(c, info, result); err != nil {
-			return nil, err
+			return nil, canonicalProjectionFailure(result, err)
 		}
 		info.RecordRequestConversionResult(result)
+		recordVirtualCacheIsolationDispositions(info)
 	}
 	return result, err
+}
+
+func canonicalProjectionFailure(result *relayconvert.RequestResult, err error) error {
+	scope := relayconvert.ConversionFailureScopeInternal
+	var routeErr *types.RouteIneligibleError
+	var requestErr *types.RequestInvalidError
+	if errors.As(err, &routeErr) {
+		scope = relayconvert.ConversionFailureScopeRoute
+	} else if errors.As(err, &requestErr) {
+		scope = relayconvert.ConversionFailureScopeRequest
+	}
+	failure := &relayconvert.ConversionFailure{
+		Scope:       scope,
+		ConverterID: "canonical_projection",
+		Err:         err,
+	}
+	if result != nil {
+		failure.From = result.From
+		failure.To = result.To
+		failure.DispositionStages = append([]relayconvert.RequestFieldDisposition{}, result.DispositionStages...)
+		failure.FinalDispositions = append([]relayconvert.RequestFieldDisposition{}, result.FinalDispositions...)
+	}
+	return failure
 }
 
 func applyAutoCanonicalProjection(ctx context.Context, info *relaycommon.RelayInfo, result *relayconvert.RequestResult) error {
@@ -138,9 +174,10 @@ func applyAutoCanonicalProjection(ctx context.Context, info *relaycommon.RelayIn
 		}
 		target.Messages = projected.Messages
 		target.Tools = projected.Tools
-		if projected.ReasoningEffort != "" {
-			target.ReasoningEffort = projected.ReasoningEffort
-		}
+		target.THINKING = projected.THINKING
+		target.EnableThinking = nil
+		target.Reasoning = nil
+		target.ReasoningEffort = projected.ReasoningEffort
 	case *dto.OpenAIResponsesRequest:
 		maxOutput := uint(0)
 		if target.MaxOutputTokens != nil {
@@ -179,7 +216,88 @@ func applyAutoCanonicalProjection(ctx context.Context, info *relaycommon.RelayIn
 			target.OutputConfig = projected.OutputConfig
 		}
 	}
+	stripUnsupportedProviderCacheControls(info, result.Value)
 	return nil
+}
+
+func stripUnsupportedProviderCacheControls(info *relaycommon.RelayInfo, request any) {
+	if info == nil || !info.RequiresProviderCacheIsolation() {
+		return
+	}
+	switch target := request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		target.CacheControl = nil
+		target.PromptCacheKey = ""
+		target.PromptCacheOptions = nil
+		target.PromptCacheRetention = nil
+		for index := range target.Messages {
+			target.Messages[index].Content = stripCacheControlFromContent(target.Messages[index].Content)
+		}
+	case *dto.OpenAIResponsesRequest:
+		target.PromptCacheKey = nil
+		target.PromptCacheOptions = nil
+		target.PromptCacheRetention = nil
+	case *dto.ClaudeRequest:
+		target.CacheControl = nil
+		target.System = stripCacheControlFromContent(target.System)
+		for index := range target.Messages {
+			target.Messages[index].Content = stripCacheControlFromContent(target.Messages[index].Content)
+		}
+	}
+}
+
+func stripCacheControlFromContent(value any) any {
+	switch typed := value.(type) {
+	case []dto.MediaContent:
+		for index := range typed {
+			typed[index].CacheControl = nil
+		}
+		return typed
+	case []dto.ClaudeMediaMessage:
+		for index := range typed {
+			typed[index].CacheControl = nil
+		}
+		return typed
+	case []any:
+		for index := range typed {
+			if item, ok := typed[index].(map[string]any); ok {
+				delete(item, "cache_control")
+			}
+		}
+		return typed
+	case []map[string]any:
+		for index := range typed {
+			delete(typed[index], "cache_control")
+		}
+		return typed
+	case map[string]any:
+		delete(typed, "cache_control")
+		return typed
+	default:
+		return value
+	}
+}
+
+func recordVirtualCacheIsolationDispositions(info *relaycommon.RelayInfo) {
+	if info == nil || !info.RequiresProviderCacheIsolation() {
+		return
+	}
+	attempt := info.CurrentRequestAttempt()
+	if attempt == nil {
+		return
+	}
+	paths := make([]string, 0, len(attempt.FinalDispositions))
+	for _, disposition := range attempt.FinalDispositions {
+		if strings.Contains(strings.ToLower(disposition.Path), "cache") {
+			paths = append(paths, disposition.Path)
+		}
+	}
+	for _, path := range paths {
+		info.RecordRequestPolicyDisposition(relayconvert.RequestFieldDisposition{
+			Path: path, Stage: "virtual_cache_policy", Action: relayconvert.RequestFieldDispositionDrop,
+			ReasonCode: relayconvert.RequestFieldDispositionTargetCapabilityUnavailable,
+		})
+	}
 }
 
 func canonicalBranchForCurrentAttempt(info *relaycommon.RelayInfo, target any) (CanonicalProviderBranch, error) {

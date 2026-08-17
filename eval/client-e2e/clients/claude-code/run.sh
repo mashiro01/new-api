@@ -193,7 +193,10 @@ settings_sha256="$(shasum -a 256 "$client_dir/settings.template.json" | awk '{pr
 physical_model_pattern="${CLAUDE_CODE_PHYSICAL_MODEL_PATTERN:-claude-(opus|sonnet|haiku)-[0-9]|deepseek[-_/a-z0-9.]*}"
 
 model_leak=false
-if LC_ALL=C grep -Eiq "$physical_model_pattern" "$raw_output"; then
+sanitized_output="$run_dir/sanitized-output"
+if jq -r -s --arg public_model "$NEW_API_PUBLIC_MODEL" \
+    '.. | strings | split($public_model) | join("")' "$raw_output" >"$sanitized_output" 2>/dev/null &&
+   LC_ALL=C grep -Eiq "$physical_model_pattern" "$sanitized_output"; then
   model_leak=true
 fi
 

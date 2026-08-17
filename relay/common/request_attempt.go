@@ -45,6 +45,9 @@ type RequestAttempt struct {
 	PlannedTargetProtocol  string                                 `json:"-"`
 	PlannedTargetDialect   string                                 `json:"-"`
 	PlannedMaxConcurrency  int                                    `json:"-"`
+	SupportsCacheRead      bool                                   `json:"-"`
+	SupportsCacheWrite5m   bool                                   `json:"-"`
+	SupportsCacheWrite1h   bool                                   `json:"-"`
 	ProviderFamily         string                                 `json:"provider_family,omitempty"`
 	Dialect                string                                 `json:"dialect,omitempty"`
 	SourceFormat           types.RelayFormat                      `json:"source_format"`
@@ -74,6 +77,24 @@ type RequestAttempt struct {
 	RuntimeStreaming       bool                                   `json:"-"`
 	RuntimeFinished        bool                                   `json:"-"`
 	CapacityLease          CandidateCapacityLease                 `json:"-"`
+}
+
+func (info *RelayInfo) SetCurrentRequestAttemptCacheCapabilities(read, write5m, write1h bool) {
+	attempt := info.CurrentRequestAttempt()
+	if attempt == nil {
+		return
+	}
+	attempt.SupportsCacheRead = read
+	attempt.SupportsCacheWrite5m = write5m
+	attempt.SupportsCacheWrite1h = write1h
+}
+
+func (info *RelayInfo) RequiresProviderCacheIsolation() bool {
+	if info == nil || !info.VirtualCacheOwnsCacheSemantics {
+		return false
+	}
+	attempt := info.CurrentRequestAttempt()
+	return attempt != nil && (!attempt.SupportsCacheRead || !attempt.SupportsCacheWrite5m)
 }
 
 type CandidateCapacityLease interface {

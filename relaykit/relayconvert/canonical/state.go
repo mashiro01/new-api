@@ -224,7 +224,11 @@ func parseOpenAIChat(req *dto.GeneralOpenAIRequest) (State, error) {
 		return State{}, fmt.Errorf("openai chat request is nil")
 	}
 	s := New()
-	s.Thinking = ThinkingIntent{RequestedEffort: req.ReasoningEffort, Mode: thinkingMode(req.ReasoningEffort)}
+	thinking, err := parseThinkingIntent(req.ReasoningEffort, req.THINKING, req.EnableThinking)
+	if err != nil {
+		return State{}, fmt.Errorf("openai chat thinking intent: %w", err)
+	}
+	s.Thinking = thinking
 	for messageIndex, message := range req.Messages {
 		turn := Turn{Role: message.Role}
 		// Tool-result messages carry their payload in Content, but must not also
@@ -271,9 +275,15 @@ func parseOpenAIResponses(req *dto.OpenAIResponsesRequest) (State, error) {
 	if req.Instructions != nil {
 		s.Instructions = append(s.Instructions, Part{Kind: PartInstructions, Text: rawString(req.Instructions)})
 	}
+	effort := ""
 	if req.Reasoning != nil {
-		s.Thinking = ThinkingIntent{RequestedEffort: req.Reasoning.Effort, Mode: thinkingMode(req.Reasoning.Effort)}
+		effort = req.Reasoning.Effort
 	}
+	thinking, err := parseThinkingIntent(effort, nil, req.EnableThinking)
+	if err != nil {
+		return State{}, fmt.Errorf("openai responses thinking intent: %w", err)
+	}
+	s.Thinking = thinking
 	if len(req.Tools) > 0 {
 		var tools []map[string]any
 		if err := kitutil.Unmarshal(req.Tools, &tools); err != nil {
@@ -473,7 +483,8 @@ func parseClaude(req *dto.ClaudeRequest) (State, error) {
 		}
 	}
 	if req.Thinking != nil {
-		s.Thinking.Mode = strings.ToLower(strings.TrimSpace(req.Thinking.Type))
+		s.Thinking.Mode = normalizedThinkingMode(req.Thinking.Type)
+		s.Thinking.RequestedEffort = strings.ToLower(strings.TrimSpace(req.GetEfforts()))
 	}
 	if req.Tools != nil {
 		tools, err := parseClaudeTools(req.Tools)
@@ -935,6 +946,53 @@ func thinkingMode(effort string) string {
 		return "enabled"
 	}
 	return "auto"
+}
+
+func parseThinkingIntent(effort string, thinking, enableThinking []byte) (ThinkingIntent, error) {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	intent := ThinkingIntent{RequestedEffort: effort, Mode: thinkingMode(effort)}
+	if rawJSONPresent(thinking) {
+		var value struct {
+			Type string `json:"type"`
+		}
+		if err := kitutil.Unmarshal(thinking, &value); err != nil {
+			return ThinkingIntent{}, fmt.Errorf("decode thinking: %w", err)
+		}
+		intent.Mode = normalizedThinkingMode(value.Type)
+		if intent.Mode == "" {
+			return ThinkingIntent{}, fmt.Errorf("unsupported thinking type %q", value.Type)
+		}
+	} else if rawJSONPresent(enableThinking) {
+		var enabled bool
+		if err := kitutil.Unmarshal(enableThinking, &enabled); err != nil {
+			return ThinkingIntent{}, fmt.Errorf("decode enable_thinking: %w", err)
+		}
+		intent.Mode = "disabled"
+		if enabled {
+			intent.Mode = "enabled"
+		}
+	}
+	if intent.Mode == "disabled" {
+		intent.RequestedEffort = ""
+	} else if intent.Mode == "enabled" && effort == "none" {
+		return ThinkingIntent{}, fmt.Errorf("thinking is enabled but reasoning effort is disabled")
+	}
+	return intent, nil
+}
+
+func normalizedThinkingMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "enabled", "adaptive":
+		return "enabled"
+	case "disabled":
+		return "disabled"
+	default:
+		return ""
+	}
+}
+
+func rawJSONPresent(raw []byte) bool {
+	return len(strings.TrimSpace(string(raw))) > 0 && kitutil.GetJsonType(raw) != "null"
 }
 func rawString(raw []byte) string {
 	var value string
