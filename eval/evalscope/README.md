@@ -216,8 +216,9 @@ commands, output locations, run state, and cold/warm cache grouping. Raw outputs
 are retained beneath each benchmark and arm. The runner also creates a
 `results-<profile>.json` template conforming to
 [result.schema.json](result.schema.json), which preserves correctness, tool
-protocol, agent success, latency, token/cache usage, cost snapshot, and source
-artifact fields without inventing missing values. The template is created only
+protocol, agent success, latency, token/cache usage, new-api pricing estimate,
+and source artifact fields without inventing missing values. The estimate is
+not a supplier invoice. The template is created only
 when absent, so reruns never erase scores filled by a collector or reviewer.
 
 Scoring runs set EvalScope 1.8.0's model attempt count to one and use
@@ -245,7 +246,7 @@ is its immediate replay. This isolates a reusable-prefix benefit without using
 EvalScope's answer cache. It does **not** claim that a commercial upstream cache
 was physically flushed. Run the pair in a fresh evaluation tenant/cache namespace
 when a strict cold start is required, and compare provider-reported cache-read and
-cache-creation tokens as well as TTFT and cost.
+cache-creation tokens as well as TTFT and the same new-api pricing estimate.
 
 The separate `eval/semantic-router` harness remains responsible for routing-label
 agreement, selected-model evidence, route distribution, and router-only latency.

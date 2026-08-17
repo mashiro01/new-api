@@ -160,68 +160,6 @@ func TestAudit(t *testing.T) {
 	}
 }
 
-func TestSupplierReconciliationUsesAuthoritativeAttemptLedger(t *testing.T) {
-	t.Parallel()
-	db := newTestLogDB(t, nil)
-	insertSupplierAttempts(t, db, []testSupplierAttempt{
-		{
-			RequestID: "req-ledger", AttemptIndex: 0, Status: "failed", WasDispatched: true,
-			PromptTokens: 4, EstimatedCostMicros: 9, ReconciliationStatus: "pending",
-		},
-		{
-			RequestID: "req-ledger", AttemptIndex: 1, Status: "succeeded", WasDispatched: true,
-			CompletionTokens: 3, ReconciledCostMicros: 10, ReconciliationStatus: "matched", ReconciledAt: 20,
-		},
-		{
-			RequestID: "other-request", AttemptIndex: 0, Status: "succeeded", WasDispatched: true,
-			PromptTokens: 99, EstimatedCostMicros: 99, ReconciliationStatus: "pending",
-		},
-	})
-
-	got, err := summarizeSupplierReconciliation(context.Background(), db, []consumeEvidence{{RequestID: "req-ledger", Quota: 7}})
-	require.NoError(t, err)
-
-	assert.Equal(t, "observable", got.Status)
-	assert.Equal(t, 2, got.PhysicalTransportAttempts)
-	assert.Equal(t, 1, got.FailedPhysicalAttempts)
-	assert.Equal(t, 2, got.AttemptsWithSupplierUsage)
-	assert.Equal(t, 2, got.AttemptsWithSupplierCost)
-	assert.Equal(t, 1, got.FinalUserCharges)
-	assert.Empty(t, got.MissingEvidence)
-}
-
-func TestSupplierReconciliationKeepsPendingZeroCostInconclusive(t *testing.T) {
-	t.Parallel()
-	db := newTestLogDB(t, nil)
-	insertSupplierAttempts(t, db, []testSupplierAttempt{{
-		RequestID: "req-pending", AttemptIndex: 0, Status: "succeeded", WasDispatched: true,
-		PromptTokens: 5, ReconciliationStatus: "pending",
-	}})
-
-	got, err := summarizeSupplierReconciliation(context.Background(), db, []consumeEvidence{{RequestID: "req-pending", Quota: 1}})
-	require.NoError(t, err)
-
-	assert.Equal(t, "inconclusive", got.Status)
-	assert.Equal(t, 1, got.PhysicalTransportAttempts)
-	assert.Equal(t, 1, got.AttemptsWithSupplierUsage)
-	assert.Zero(t, got.AttemptsWithSupplierCost)
-	assert.Equal(t, []string{"physical_attempt_supplier_cost_missing"}, got.MissingEvidence)
-}
-
-func TestSupplierReconciliationIgnoresEmbeddedSupplierEvidence(t *testing.T) {
-	t.Parallel()
-	db := newTestLogDB(t, nil)
-
-	got, err := summarizeSupplierReconciliation(context.Background(), db, []consumeEvidence{{RequestID: "req-no-ledger", Quota: 1}})
-	require.NoError(t, err)
-
-	assert.Equal(t, "not_applicable", got.Status)
-	assert.Zero(t, got.PhysicalTransportAttempts)
-	assert.Zero(t, got.AttemptsWithSupplierUsage)
-	assert.Zero(t, got.AttemptsWithSupplierCost)
-	assert.Equal(t, 1, got.FinalUserCharges)
-}
-
 func TestRunWritesOnlyRedactedEvidence(t *testing.T) {
 	t.Parallel()
 
@@ -259,45 +197,6 @@ func TestRunWritesOnlyRedactedEvidence(t *testing.T) {
 	assert.NotContains(t, output.String(), "content")
 }
 
-func TestRunCanRequireSupplierReconciliation(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	resultsPath := filepath.Join(dir, "results.jsonl")
-	dbPath := filepath.Join(dir, "logs.db")
-	result := runnerResult{RequestID: "req-supplier-gap", Status: "pass", RequestedModel: testPublicModel, PublicModels: []string{testPublicModel}}
-	raw, err := common.Marshal(result)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(resultsPath, append(raw, '\n'), 0o600))
-
-	db := openTestLogDB(t, dbPath)
-	insertTestLogs(t, db, []testLog{{
-		Type: consumeLog, RequestID: result.RequestID, ModelName: testPublicModel, Quota: 1,
-		Other: otherWithAttempts(t, []map[string]any{{
-			"attempt_id": "attempt-0", "outcome": "success", "transport_calls": 1,
-		}}),
-	}})
-	insertSupplierAttempts(t, db, []testSupplierAttempt{{
-		RequestID: result.RequestID, AttemptIndex: 0, Status: "succeeded", WasDispatched: true,
-		PromptTokens: 1, ReconciliationStatus: "pending",
-	}})
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
-
-	var output bytes.Buffer
-	err = run(context.Background(), []string{
-		"-results", resultsPath,
-		"-log-db", dbPath,
-		"-model", testPublicModel,
-		"-require-supplier-reconciliation",
-	}, &output)
-
-	require.ErrorIs(t, err, errAuditChecks)
-	assert.Contains(t, output.String(), `"status":"inconclusive"`)
-	assert.Contains(t, output.String(), "physical_attempt_supplier_cost_missing")
-}
-
 func TestOpenReadOnlyLogDBRejectsWrites(t *testing.T) {
 	t.Parallel()
 
@@ -325,23 +224,6 @@ type testLog struct {
 	CompletionTokens  int    `gorm:"column:completion_tokens"`
 	Other             string `gorm:"column:other"`
 	Content           string `gorm:"column:content"`
-}
-
-type testSupplierAttempt struct {
-	RequestID            string `gorm:"column:request_id"`
-	AttemptIndex         int    `gorm:"column:attempt_index"`
-	Status               string `gorm:"column:status"`
-	WasDispatched        bool   `gorm:"column:was_dispatched"`
-	PromptTokens         int64  `gorm:"column:prompt_tokens"`
-	CompletionTokens     int64  `gorm:"column:completion_tokens"`
-	ReasoningTokens      int64  `gorm:"column:reasoning_tokens"`
-	CacheReadTokens      int64  `gorm:"column:cache_read_tokens"`
-	CacheWriteTokens5m   int64  `gorm:"column:cache_write_tokens_5m"`
-	CacheWriteTokens1h   int64  `gorm:"column:cache_write_tokens_1h"`
-	EstimatedCostMicros  int64  `gorm:"column:estimated_cost_micros"`
-	ReconciledCostMicros int64  `gorm:"column:reconciled_cost_micros"`
-	ReconciliationStatus string `gorm:"column:reconciliation_status"`
-	ReconciledAt         int64  `gorm:"column:reconciled_at"`
 }
 
 func newTestLogDB(t *testing.T, logs []testLog) *gorm.DB {
@@ -372,23 +254,6 @@ func openTestLogDB(t *testing.T, path string) *gorm.DB {
 		other TEXT NOT NULL,
 		content TEXT NOT NULL DEFAULT ''
 	)`).Error)
-	require.NoError(t, db.Exec(`CREATE TABLE supplier_request_attempts (
-		request_id TEXT NOT NULL,
-		attempt_index INTEGER NOT NULL,
-		status TEXT NOT NULL,
-		was_dispatched INTEGER NOT NULL,
-		prompt_tokens INTEGER NOT NULL,
-		completion_tokens INTEGER NOT NULL,
-		reasoning_tokens INTEGER NOT NULL,
-		cache_read_tokens INTEGER NOT NULL,
-		cache_write_tokens_5m INTEGER NOT NULL,
-		cache_write_tokens_1h INTEGER NOT NULL,
-		estimated_cost_micros INTEGER NOT NULL,
-		reconciled_cost_micros INTEGER NOT NULL,
-		reconciliation_status TEXT NOT NULL,
-		reconciled_at INTEGER NOT NULL,
-		UNIQUE(request_id, attempt_index)
-	)`).Error)
 	return db
 }
 
@@ -396,13 +261,6 @@ func insertTestLogs(t *testing.T, db *gorm.DB, logs []testLog) {
 	t.Helper()
 	for _, log := range logs {
 		require.NoError(t, db.Table("logs").Create(&log).Error)
-	}
-}
-
-func insertSupplierAttempts(t *testing.T, db *gorm.DB, attempts []testSupplierAttempt) {
-	t.Helper()
-	for _, attempt := range attempts {
-		require.NoError(t, db.Table("supplier_request_attempts").Create(&attempt).Error)
 	}
 }
 

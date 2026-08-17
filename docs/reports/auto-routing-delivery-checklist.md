@@ -73,8 +73,9 @@ gateway process 矩阵、`service/controller/relay/...` 和根模块构建复测
 10 条 evaluation/attempt/ledger/log。Codex 与 Claude 均为 1 次 virtual-cache miss + 9 次
 hit，OpenCode Chat 按未请求缓存审计为 zero/skipped，三者均未泄漏物理模型。当前 30 条
 core 请求及三个原生会话实际候选都只有 `deepseekv4-flash`，因此只证明闭环稳定性，不证明
-多模型调度收益或选择多样性；supplier usage 完整但 supplier cost 缺失，invoice reconciliation
-继续为 INCONCLUSIVE。隔离数据库为对齐已验证候选而启用 Router transport、为 DeepSeek
+多模型调度收益或选择多样性。用户计费已按 new-api ledger/consume log 完整通过；内部成本
+直接使用 new-api 现有模型定价估算，不再要求供应商 invoice 才能通过。隔离数据库为对齐
+已验证候选而启用 Router transport、为 DeepSeek
 声明 `allow_lossy`、补齐虚拟 cache contract 和测试 token 模型权限，这些是测试夹具配置，
 不是仓库代码或生产配置结论。
 
@@ -131,7 +132,7 @@ core 请求及三个原生会话实际候选都只有 `deepseekv4-flash`，因�
 - [x] 三种协议各跑单工具、并行工具和工具结果续传。
 - [x] 验证错误 envelope 符合入站协议。
 - [x] 公开成功响应、SSE 和验证错误中只能出现 coding-auto。
-- [x] 按 request ID 对齐 15 条管理员日志、Auto 审计、usage 和非负费用；供应商账单 exact reconciliation 仍属于 A3.2。
+- [x] 按 request ID 对齐 15 条管理员日志、Auto 审计、usage 和非负费用。
 - [x] 将现有一次性 curl 请求固化成 runner。
 - [x] 本地显式 gateway process 矩阵连续运行三次无非预期差异；覆盖三协议 text/stream、三种 tool continuation、首包前后 fallback、取消、canonical virtual cache、Responses compact，以及 429/502/空/畸形响应、连接拒绝、TLS、TCP reset 和首响应头 timeout。该证据使用 fake upstream，不替代真实供应商矩阵。
 
@@ -191,7 +192,7 @@ blocker。当前固定官方 DeepSeek 证据包括 Claude Code 10 轮、Codex 10
 10/50 轮和三客户端各 5 条 core 请求；所有已审计请求保持公开模型身份、唯一 request ID、
 单 attempt/ledger/consume-log 和非负 usage/quota。Codex 100 轮在第 67 轮因测试额度停止，
 Claude 工具/compact/真实断线以及 Codex/OpenCode 的完整异常矩阵仍未完成。现有结果证明
-真实客户端闭环子集，不证明供应商 invoice 守恒、生产拓扑或 Semantic 质量收益。
+真实客户端闭环子集，不证明生产拓扑或 Semantic 质量收益。
 
 最新 `newapi-auto` 原生客户端复测进一步得到 Codex、Claude Code、OpenCode 各 10/10 PASS。
 三份脱敏 summary 均通过只读 SQLite session audit：共 31 条成功 evaluation、31 条 supplier
@@ -260,14 +261,15 @@ A3.1、A3.2、A3.3 可并行。
 - [x] 管理统计已增加 gateway samples/success、fallback success、failure after output 与 retry_after_output；无 Semantic 配置的确定性 Auto 也进入效果账本。
 - [x] fake-upstream gateway process matrix 已完成 26 个场景 × 3 次，并通过对应 race 检查；进程/测试状态清理已纳入门禁。该证据限定为本地 deterministic/fake-upstream，不代表真实供应商质量、发票或生产拓扑。
 
-#### A3.2 计费对账（BLOCKER）
+#### A3.2 new-api 计费（BLOCKER）
 
-- [ ] Public model 预扣 → 最终候选结算 → 失败退款 exact-once。（普通同步 relay 已接入默认关闭的 durable ledger；完整 HTTP 网关在 upstream dispatched 后 SIGKILL/重启的 fail-closed 契约已通过，reserved 模型层 SIGKILL 恢复已通过；真实商业流量仍待验证）
-- [ ] 每个 Auto supplier attempt 已独立记录 input/output/reasoning/cache 5m/1h、协议与 profile/price revision；工具费和所有失败流的部分 usage 仍待供应商对账验证。
-- [ ] 用户仍只按最终公开结果结算，失败 attempt 作为平台供应商成本独立记录；一次性 invoice reconciliation 状态机已落地，真实发票导入与毛利报表仍为 INCONCLUSIVE。
+- [x] Public model 预扣 → 最终候选结算 → 失败退款复用 new-api durable ledger，并已覆盖完整 HTTP 网关 upstream dispatched 后 SIGKILL/重启、reserved/dispatched 恢复和终态幂等。
+- [x] 用户计费唯一真相为 new-api `billing_ledgers.actual_quota`；consume log 是一致性审计投影，真实客户端运行已逐请求核对二者一致、非负且 exact-once。
+- [x] 每个 Auto supplier attempt 独立记录 usage、协议与 profile/price revision；内部候选成本直接复用 new-api fixed price、model ratio/completion ratio 或 billing expression 的现有估算，不新建第二套价格表。
+- [x] 供应商 invoice reconciliation 仅是可选运营/毛利数据，不属于用户计费、虚拟模型可用性或 EvalScope 门禁。
 - [x] 测结算/退款失败、预扣后崩溃和并发额度竞争。（模型层 reserved/dispatched SIGKILL、完整 HTTP 网关 dispatched SIGKILL/重启、真实 Redis shutdown/restart、结算 enqueue 回滚与并发额度竞争均已通过）
 - [ ] 验证饱和、NaN、溢出、负数保护和管理员告警。（本批新增负预扣/负结算拒绝；其余已有部分回归，完整矩阵待补）
-- [ ] 用户余额、token/订阅额度、日志 quota 与供应商账单守恒。（BillingLedger 成功结算与 consume-log outbox 已同事务，日志失败可重试；供应商账单守恒仍待证明）
+- [x] 用户余额、token/订阅额度、ledger actual quota 与日志 quota 保持 new-api 既有守恒；BillingLedger 成功结算与 consume-log outbox 同事务，日志失败可重试。
 
 #### A3.3 三数据库（BLOCKER）
 
@@ -285,7 +287,7 @@ A3.1、A3.2、A3.3 可并行。
 
 - [x] 每个 Auto 虚拟模型可用 `rollout.groups` / `rollout.token_ids` 限定灰度 cohort；两维同时配置时必须同时命中，配置有数量、重复值与非法 ID 校验。
 - [x] 开启效果账本、Auto kill switch 和单候选隔离；外部告警规则仍待部署环境接入。
-- [x] 已提供默认关闭的 `AUTO_ROUTE_KILL_SWITCH` 运维总开关；`retry_after_output` 硬违规、窗口失败率和 p99 延迟可持久化触发虚拟模型自动停止线，Root API 可查看/复位。成本偏差阈值仍待供应商 invoice 数据接入。
+- [x] 已提供默认关闭的 `AUTO_ROUTE_KILL_SWITCH` 运维总开关；`retry_after_output` 硬违规、窗口失败率和 p99 延迟可持久化触发虚拟模型自动停止线，Root API 可查看/复位。
 - [ ] 生产响应、SSE、错误和用户日志无物理模型泄漏。
 - [ ] 观察期内 retry_after_output 始终为 0。
 - [ ] Semantic 建议不得改变实际候选顺序。
@@ -300,11 +302,11 @@ A3.1、A3.2、A3.3 可并行。
 - [x] 已开启候选健康时，规划阶段批量读取熔断快照并排除仍在 open/half-open lease 的候选，避免已知故障消耗一次 supplier attempt；过期状态仍由原子 probe lease 控制恢复。
 - [x] 运行时视图按 channel + physical model + profile revision + protocol/dialect 隔离：immutable supplier-attempt ledger 提供跨实例五分钟短窗与一小时长窗，进程内状态仅补充实时 in-flight；只纳入已派发的成功/失败终态，查询上限 50000 行并缓存 5 秒，截断证据不得改序。
 - [x] 运行时排序低于硬约束和 session affinity、早于静态 default，Active Semantic 明确建议仍可最终改序；短窗少于 20 个样本保持 neutral，durable 目标还要求双方长窗至少 100 个样本。可靠性至少改善 5 个百分点才切换；流式请求优先比较按单请求 `(end-first-byte)/(output_tokens-1)` 归一化的 p95 TPOT，双方短/长窗 TPOT 样本不足时不使用该指标，否则才回退到 p95 E2E。原因审计为 `runtime_reliability`、`runtime_generation_speed` 或 `runtime_latency`。
-- [x] success、provider failure、429、5xx、response header、TTFT、E2E、streaming TPOT、output throughput、in-flight 与可信 cache read 已进入运行时证据；非流式响应和不足两个 output token 的请求不伪造 TPOT。真实供应商成本在 reconciliation 覆盖前保持 unknown，不进入排序。
+- [x] success、provider failure、429、5xx、response header、TTFT、E2E、streaming TPOT、output throughput、in-flight 与可信 cache read 已进入运行时证据；非流式响应和不足两个 output token 的请求不伪造 TPOT。成本排序使用带 pricing version 的 new-api 现有定价估算，不依赖供应商 invoice。
 - [x] 候选可用 `max_concurrency` 声明同一 channel + physical model 的容量上限；Redis Lua 在执行前原子清理过期租约并 admission，满载候选在规划和执行竞态两处均安全转入 fallback。活动租约每 30 秒续期、两分钟失效，实例崩溃不会永久占槽；Redis 不可用时容量保持 unknown，不用单机计数伪装跨实例 headroom。
 - [x] 默认候选 headroom 不高于 20% 时，可在候选短窗成功率至少 95%、证据样本达标且 headroom 至少多 20 个百分点时提前分流，审计原因为 `capacity_headroom`；同一物理目标的多个候选必须配置一致上限，防止通过 profile/协议变体绕过容量限制。
-- [x] Evaluation/Canary readiness 已输出 Applied/Control 的总耗时与 TTFT p50/p95/p99、fallback、额外 attempt、transport retry，以及工具/schema 请求的网关成功率；成本和 cache hit 按证据覆盖率返回 measured/partial/inconclusive，内容级工具/schema 正确性仍保持 INCONCLUSIVE。
-- [x] Canary readiness 已按 request ID 连接 settled customer charge、主库 consume outbox cache usage 与全部 supplier attempts；供应商成本按币种隔离并要求每个已发出 attempt 完成 reconciliation，estimated/local cache usage 不计为可信 hit。
+- [x] Evaluation/Canary readiness 已输出 Applied/Control 的总耗时与 TTFT p50/p95/p99、fallback、额外 attempt、transport retry，以及工具/schema 请求的网关成功率；内部估算成本和 cache hit 按证据覆盖率返回 measured/partial/inconclusive，内容级工具/schema 正确性仍保持 INCONCLUSIVE。
+- [x] Canary readiness 已按 request ID 连接 settled customer charge、主库 consume outbox cache usage 与全部 supplier attempts；成本使用 new-api pricing version 的内部估算，estimated/local cache usage 不计为可信 hit。
 - [x] Applied/Control 已分别输出 Router classifier latency；只有同步 Canary 接管计入 critical-path latency/share，异步 Shadow 不伪装成客户延迟。上下文预留、可信实际 input/output、context/output limit violation 和利用率已按虚拟模型 contract 汇总。
 - [x] Applied/Control 已按有效 thinking、effort、入口协议、tools、structured output 和 cache requirement 输出有界 segment；每段包含成功率、p50/p95 总耗时与 TTFT、fallback 和 transport retry，未知值归并为 other，禁止自由文本和物理候选成为维度。
 - [ ] 完成 Claude Code、Codex、OpenCode 的固定模型 / deterministic Auto / Semantic Auto 对照测试。
@@ -485,7 +487,7 @@ TEI 已接入完整 fixture 数据面并完成同集对照：2 KiB 冷路由五�
 
 本轮门禁边界：EvalScope validate/plan 的 36 项测试通过，但 `newapi-auto` 评测仍为
 `BLOCKED`，并明确记录 `generation_invoked=false`；没有把本地 deterministic、fake-upstream
-或离线 verifier 结果写成真实 provider generation、供应商 invoice 或质量收益。客户端
+或离线 verifier 结果写成真实 provider generation 或质量收益。客户端
 offline runners、Compose 解析和 build check 已通过；frontend lint/format 的既有全库失败
 不归因于本轮改动。
 

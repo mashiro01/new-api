@@ -89,8 +89,9 @@ fixed-model baseline is frozen.
 
 Finally run `audit/` against the isolated log database. The load report proves
 transport and public protocol behavior; the billing audit independently proves
-one consume log, non-negative usage/quota, attempt ordering, and supplier-cost
-observability. Neither report substitutes for the other.
+one consume log, non-negative usage/quota, and attempt ordering. User charging
+uses new-api's billing path; supplier invoice data is not an evaluation gate.
+Neither report substitutes for the other.
 
 ## Synthetic local ladder
 
