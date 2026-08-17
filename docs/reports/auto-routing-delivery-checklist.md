@@ -336,8 +336,9 @@ Gate 2 后，B1、B2、B3 并行。
 - [ ] 在 RouterDC 运行栈验证 semantic view 的 bounded compression/完整性，并压测持续连接但不读取响应的慢客户端；该证据不能由 gateway fake Router 或已覆盖的断线取消代替。
 - [ ] 定义容量 SLO、告警和自动回滚阈值。
 
-RouterDC 源码位于独立仓库 `semantic-router/src/semantic-router`；本机纯 Go 配置测试可运行，
-但 `pkg/extproc` 与 `pkg/promptcompression` 的 native 测试因缺少
+RouterDC 源码位于独立仓库 `semantic-router/src/semantic-router`；本机关闭 CGO 后，
+`pkg/config` 389 项和 `pkg/promptcompression` 101 项纯 Go 测试通过，但
+`pkg/extproc` 与 native backend 测试因缺少
 `nlp_binding`、`candle_semantic_router` 动态库无法链接。该环境阻塞只影响 RouterDC
 运行栈证据，不影响 new-api 网关侧测试；需在已构建 native backend 的 RouterDC 环境复测。
 
