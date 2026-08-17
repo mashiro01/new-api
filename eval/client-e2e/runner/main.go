@@ -24,12 +24,20 @@ import (
 )
 
 const (
-	harnessVersion  = "client-e2e-v4"
+	harnessVersion  = "client-e2e-v5"
 	maxResponseSize = 4 << 20
 )
 
+var scenarioClasses = map[string]struct{}{
+	"core":    {},
+	"cache":   {},
+	"context": {},
+	"error":   {},
+}
+
 type scenario struct {
 	ID                  string         `json:"id"`
+	Class               string         `json:"scenario_class"`
 	Protocol            string         `json:"protocol"`
 	Path                string         `json:"path"`
 	Stream              bool           `json:"stream,omitempty"`
@@ -49,6 +57,7 @@ type result struct {
 	RouterThreshold   string         `json:"router_threshold"`
 	TaxonomyVersion   string         `json:"taxonomy_version"`
 	ScenarioID        string         `json:"scenario_id"`
+	ScenarioClass     string         `json:"scenario_class"`
 	Sequence          int            `json:"sequence"`
 	VirtualUser       string         `json:"virtual_user"`
 	TokenSlot         int            `json:"token_slot"`
@@ -81,6 +90,7 @@ func runCLI() int {
 	publicModel := flag.String("model", "", "public Auto model under test")
 	experimentID := flag.String("experiment-id", "", "non-secret experiment identifier")
 	scenarioPath := flag.String("scenarios", "eval/client-e2e/scenarios.json", "scenario file")
+	scenarioClass := flag.String("scenario-class", "", "run only one scenario class: core, cache, context or error")
 	outPath := flag.String("out", "", "JSONL output path; defaults to stdout")
 	timeout := flag.Duration("timeout", 90*time.Second, "per-request timeout")
 	candidateHash := flag.String("candidate-config-hash", "", "hash of the candidate model configuration")
@@ -110,6 +120,11 @@ func runCLI() int {
 	scenarios, err := loadScenarios(*scenarioPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "load scenarios:", err)
+		return 2
+	}
+	scenarios, err = filterScenarios(scenarios, *scenarioClass)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "filter scenarios:", err)
 		return 2
 	}
 	output, closeOutput, err := openOutput(*outPath)
@@ -282,8 +297,11 @@ func loadScenarios(path string) ([]scenario, error) {
 	}
 	seen := make(map[string]struct{}, len(scenarios))
 	for _, item := range scenarios {
-		if item.ID == "" || item.Path == "" || item.Protocol == "" || item.Body == nil {
+		if item.ID == "" || item.Class == "" || item.Path == "" || item.Protocol == "" || item.Body == nil {
 			return nil, errors.New("scenario has missing required fields")
+		}
+		if _, ok := scenarioClasses[item.Class]; !ok {
+			return nil, fmt.Errorf("scenario %q has invalid scenario_class %q", item.ID, item.Class)
 		}
 		if item.SyntheticInputBytes < 0 || item.SyntheticInputBytes > maxResponseSize {
 			return nil, fmt.Errorf("scenario %q has invalid synthetic_input_bytes", item.ID)
@@ -300,6 +318,26 @@ func loadScenarios(path string) ([]scenario, error) {
 		}
 	}
 	return scenarios, nil
+}
+
+func filterScenarios(scenarios []scenario, class string) ([]scenario, error) {
+	class = strings.TrimSpace(class)
+	if class == "" {
+		return scenarios, nil
+	}
+	if _, ok := scenarioClasses[class]; !ok {
+		return nil, fmt.Errorf("invalid scenario class %q", class)
+	}
+	filtered := make([]scenario, 0, len(scenarios))
+	for _, item := range scenarios {
+		if item.Class == class {
+			filtered = append(filtered, item)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, fmt.Errorf("scenario class %q has no scenarios", class)
+	}
+	return filtered, nil
 }
 
 func openOutput(path string) (io.Writer, func(), error) {
@@ -323,6 +361,7 @@ func runScenarioContext(ctx context.Context, client *http.Client, baseURL string
 		HarnessVersion: harnessVersion,
 		RequestedModel: publicModel,
 		ScenarioID:     item.ID,
+		ScenarioClass:  item.Class,
 		Protocol:       item.Protocol,
 		Stream:         item.Stream,
 		Status:         "inconclusive",

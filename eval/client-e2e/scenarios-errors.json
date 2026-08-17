@@ -1,6 +1,7 @@
 [
   {
     "id": "messages-invalid-max-tokens",
+    "scenario_class": "error",
     "protocol": "anthropic-messages",
     "path": "/v1/messages",
     "expect_error": true,
@@ -11,6 +12,7 @@
   },
   {
     "id": "chat-invalid-max-tokens",
+    "scenario_class": "error",
     "protocol": "openai-chat",
     "path": "/v1/chat/completions",
     "expect_error": true,
@@ -21,6 +23,7 @@
   },
   {
     "id": "responses-invalid-max-output-tokens",
+    "scenario_class": "error",
     "protocol": "openai-responses",
     "path": "/v1/responses",
     "expect_error": true,

@@ -313,12 +313,52 @@ func TestLoadScenariosRejectsHardCodedPublicModel(t *testing.T) {
 	t.Parallel()
 	path := t.TempDir() + "/scenarios.json"
 	require.NoError(t, os.WriteFile(path, []byte(`[
-		{"id":"bad","protocol":"openai-chat","path":"/v1/chat/completions","body":{"model":"physical"}}
+			{"id":"bad","scenario_class":"core","protocol":"openai-chat","path":"/v1/chat/completions","body":{"model":"physical"}}
 	]`), 0o600))
 
 	_, err := loadScenarios(path)
 
 	assert.ErrorContains(t, err, "must not hard-code a public model")
+}
+
+func TestLoadScenariosRequiresValidClass(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		classField string
+		wantError  string
+	}{
+		{name: "missing", wantError: "missing required fields"},
+		{name: "invalid", classField: `,"scenario_class":"unknown"`, wantError: "invalid scenario_class"},
+	}
+	for _, item := range tests {
+		item := item
+		t.Run(item.name, func(t *testing.T) {
+			t.Parallel()
+			path := t.TempDir() + "/scenarios.json"
+			fixture := `[{"id":"chat"` + item.classField + `,"protocol":"openai-chat","path":"/v1/chat/completions","body":{}}]`
+			require.NoError(t, os.WriteFile(path, []byte(fixture), 0o600))
+
+			_, err := loadScenarios(path)
+
+			assert.ErrorContains(t, err, item.wantError)
+		})
+	}
+}
+
+func TestFilterScenariosSelectsOneClass(t *testing.T) {
+	t.Parallel()
+	scenarios := []scenario{{ID: "core", Class: "core"}, {ID: "cache", Class: "cache"}}
+
+	filtered, err := filterScenarios(scenarios, "core")
+
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+	assert.Equal(t, "core", filtered[0].ID)
+	_, err = filterScenarios(scenarios, "unknown")
+	assert.ErrorContains(t, err, "invalid scenario class")
+	_, err = filterScenarios(scenarios, "context")
+	assert.ErrorContains(t, err, "has no scenarios")
 }
 
 func TestLoadErrorScenariosCoversEveryInboundProtocol(t *testing.T) {

@@ -19,6 +19,13 @@ const maxResultLine = 1 << 20
 
 var errLoadGates = errors.New("one or more load gates failed")
 
+var scenarioClasses = map[string]struct{}{
+	"core":    {},
+	"cache":   {},
+	"context": {},
+	"error":   {},
+}
+
 type loadResult struct {
 	ExperimentID      string   `json:"experiment_id"`
 	HarnessVersion    string   `json:"harness_version"`
@@ -28,6 +35,7 @@ type loadResult struct {
 	RouterConfigHash  string   `json:"router_config_hash"`
 	RouterThreshold   string   `json:"router_threshold"`
 	TaxonomyVersion   string   `json:"taxonomy_version"`
+	ScenarioClass     string   `json:"scenario_class"`
 	Sequence          int      `json:"sequence"`
 	VirtualUser       string   `json:"virtual_user"`
 	TokenSlot         int      `json:"token_slot"`
@@ -69,6 +77,7 @@ type loadReport struct {
 	Statuses                statusCounts   `json:"statuses"`
 	Clients                 map[string]int `json:"clients"`
 	Protocols               map[string]int `json:"protocols"`
+	ScenarioClasses         map[string]int `json:"scenario_classes"`
 	VirtualUsers            int            `json:"virtual_users"`
 	TokenSlots              int            `json:"token_slots"`
 	UniqueRequestIDs        int            `json:"unique_request_ids"`
@@ -100,7 +109,7 @@ func main() {
 func run(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("client-e2e-load-report", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	resultsPath := flags.String("results", "", "client E2E v4 JSONL")
+	resultsPath := flags.String("results", "", "client E2E v5 JSONL")
 	outPath := flags.String("out", "", "redacted report path; defaults to stdout")
 	minimumSuccessRate := flags.Float64("min-success-rate", 0.999, "minimum successful request fraction")
 	minimumVirtualUsers := flags.Int("min-virtual-users", 1, "minimum distinct virtual users")
@@ -177,13 +186,16 @@ func loadResults(path string) (results []loadResult, err error) {
 
 func validateResult(result loadResult) error {
 	if result.Sequence < 1 || strings.TrimSpace(result.VirtualUser) == "" || result.TokenSlot < 1 {
-		return errors.New("missing v4 concurrency metadata")
+		return errors.New("missing v5 concurrency metadata")
 	}
-	if result.HarnessVersion != "client-e2e-v4" || strings.TrimSpace(result.ExperimentID) == "" ||
+	if result.HarnessVersion != "client-e2e-v5" || strings.TrimSpace(result.ExperimentID) == "" ||
 		strings.TrimSpace(result.RequestedModel) == "" || strings.TrimSpace(result.CandidateHash) == "" ||
 		strings.TrimSpace(result.RouterImage) == "" || strings.TrimSpace(result.RouterConfigHash) == "" ||
 		strings.TrimSpace(result.RouterThreshold) == "" || strings.TrimSpace(result.TaxonomyVersion) == "" {
 		return errors.New("missing immutable experiment metadata")
+	}
+	if _, ok := scenarioClasses[result.ScenarioClass]; !ok {
+		return errors.New("unknown scenario class")
 	}
 	if result.Client != "claude-code" && result.Client != "opencode" && result.Client != "codex" {
 		return errors.New("unknown client")
@@ -214,6 +226,7 @@ func summarize(results []loadResult, minimumSuccessRate float64, minimumVirtualU
 		Total:                len(results),
 		Clients:              make(map[string]int),
 		Protocols:            make(map[string]int),
+		ScenarioClasses:      make(map[string]int),
 		MinimumSuccessRate:   minimumSuccessRate,
 		MinimumVirtualUsers:  minimumVirtualUsers,
 		MinimumTokenSlots:    minimumTokenSlots,
@@ -238,6 +251,7 @@ func summarize(results []loadResult, minimumSuccessRate float64, minimumVirtualU
 		sequences[result.Sequence]++
 		report.Clients[result.Client]++
 		report.Protocols[result.Protocol]++
+		report.ScenarioClasses[result.ScenarioClass]++
 		virtualUsers[result.VirtualUser] = struct{}{}
 		tokenSlots[result.TokenSlot] = struct{}{}
 		switch result.Status {

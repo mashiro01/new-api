@@ -20,6 +20,7 @@ Run the HTTP baseline:
       -router-image ghcr.io/vllm-project/semantic-router@sha256:... \
       -router-config-hash sha256:... \
       -router-threshold shadow-v1 \
+	  -scenario-class core \
       -out /tmp/new-api-client-e2e.jsonl
 
 The token is read only from the environment. Output files use mode 0600. A
@@ -28,6 +29,10 @@ runners live under **clients/** and use isolated configuration directories,
 separate tokens and disposable Git fixtures. Set `NEW_API_PUBLIC_MODEL` for
 those runners; the model is required explicitly so a result cannot silently
 reuse an old virtual alias.
+
+Every fixture declares one of `core`, `cache`, `context`, or `error`. Use
+`-scenario-class` to run a capability-homogeneous gate. Omitting the flag runs
+all classes and is intended only when every required capability is certified.
 
 ## Concurrent multi-client run
 

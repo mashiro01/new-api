@@ -3,7 +3,7 @@
   "title": "new-api client E2E result",
   "type": "object",
   "additionalProperties": false,
-  "required": ["experiment_id", "harness_version", "requested_model", "candidate_config_hash", "router_image", "router_config_hash", "router_threshold", "taxonomy_version", "scenario_id", "sequence", "virtual_user", "token_slot", "client", "protocol", "stream", "status", "http_status", "duration_ms", "public_models", "tool_calls", "response_bytes", "response_truncated"],
+  "required": ["experiment_id", "harness_version", "requested_model", "candidate_config_hash", "router_image", "router_config_hash", "router_threshold", "taxonomy_version", "scenario_id", "scenario_class", "sequence", "virtual_user", "token_slot", "client", "protocol", "stream", "status", "http_status", "duration_ms", "public_models", "tool_calls", "response_bytes", "response_truncated"],
   "properties": {
     "experiment_id": {"type": "string", "minLength": 1},
     "harness_version": {"type": "string", "minLength": 1},
@@ -14,6 +14,7 @@
     "router_threshold": {"type": "string", "minLength": 1},
     "taxonomy_version": {"type": "string", "minLength": 1},
     "scenario_id": {"type": "string", "minLength": 1},
+    "scenario_class": {"enum": ["core", "cache", "context", "error"]},
     "sequence": {"type": "integer", "minimum": 1},
     "virtual_user": {"type": "string", "pattern": "^vu-[0-9]{4}$"},
     "token_slot": {"type": "integer", "minimum": 1},

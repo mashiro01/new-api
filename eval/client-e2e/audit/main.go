@@ -92,8 +92,25 @@ type supplierReconciliationSummary struct {
 }
 
 type consumeEvidence struct {
-	Quota int
-	Other map[string]any
+	RequestID string
+	Quota     int
+}
+
+type supplierAttemptEvidence struct {
+	RequestID            string `gorm:"column:request_id"`
+	AttemptIndex         int    `gorm:"column:attempt_index"`
+	Status               string `gorm:"column:status"`
+	WasDispatched        bool   `gorm:"column:was_dispatched"`
+	PromptTokens         int64  `gorm:"column:prompt_tokens"`
+	CompletionTokens     int64  `gorm:"column:completion_tokens"`
+	ReasoningTokens      int64  `gorm:"column:reasoning_tokens"`
+	CacheReadTokens      int64  `gorm:"column:cache_read_tokens"`
+	CacheWriteTokens5m   int64  `gorm:"column:cache_write_tokens_5m"`
+	CacheWriteTokens1h   int64  `gorm:"column:cache_write_tokens_1h"`
+	EstimatedCostMicros  int64  `gorm:"column:estimated_cost_micros"`
+	ReconciledCostMicros int64  `gorm:"column:reconciled_cost_micros"`
+	ReconciliationStatus string `gorm:"column:reconciliation_status"`
+	ReconciledAt         int64  `gorm:"column:reconciled_at"`
 }
 
 func main() {
@@ -296,7 +313,7 @@ func audit(ctx context.Context, db *gorm.DB, results []runnerResult, duplicateID
 				failed["attempt_chain_present"] = true
 				failed["retry_after_output_zero"] = true
 			} else {
-				consumeEvidenceRows = append(consumeEvidenceRows, consumeEvidence{Quota: row.Quota, Other: other})
+				consumeEvidenceRows = append(consumeEvidenceRows, consumeEvidence{RequestID: result.RequestID, Quota: row.Quota})
 				if !tokenFieldsNonNegative(other) {
 					failed["log_usage_non_negative"] = true
 				}
@@ -340,42 +357,67 @@ func audit(ctx context.Context, db *gorm.DB, results []runnerResult, duplicateID
 			report.Failures = append(report.Failures, failure)
 		}
 	}
-	report.SupplierReconciliation = summarizeSupplierReconciliation(consumeEvidenceRows)
+	supplierReconciliation, err := summarizeSupplierReconciliation(ctx, db, consumeEvidenceRows)
+	if err != nil {
+		return auditReport{}, err
+	}
+	report.SupplierReconciliation = supplierReconciliation
 	return report, nil
 }
 
-func summarizeSupplierReconciliation(evidence []consumeEvidence) supplierReconciliationSummary {
+func summarizeSupplierReconciliation(ctx context.Context, db *gorm.DB, evidence []consumeEvidence) (supplierReconciliationSummary, error) {
 	summary := supplierReconciliationSummary{Status: "not_applicable", MissingEvidence: []string{}}
+	requestIDs := make([]string, 0, len(evidence))
+	seenRequestIDs := make(map[string]struct{}, len(evidence))
 	for _, row := range evidence {
 		if row.Quota >= 0 {
 			summary.FinalUserCharges++
 		}
-		attempts, _ := row.Other["request_attempts"].([]any)
-		for _, raw := range attempts {
-			attempt, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			transportCalls, ok := attempt["transport_calls"].(float64)
-			if !ok || transportCalls <= 0 || math.IsNaN(transportCalls) || math.IsInf(transportCalls, 0) {
-				continue
-			}
-			calls := int(transportCalls)
-			summary.PhysicalTransportAttempts += calls
-			if attempt["outcome"] != "success" {
-				summary.FailedPhysicalAttempts += calls
-			}
-			if supplierUsage, ok := attempt["supplier_usage"].(map[string]any); ok && len(supplierUsage) > 0 {
-				summary.AttemptsWithSupplierUsage += calls
-			}
-			if supplierCost, ok := attempt["supplier_cost"].(map[string]any); ok && len(supplierCost) > 0 {
-				summary.AttemptsWithSupplierCost += calls
-			}
+		if _, exists := seenRequestIDs[row.RequestID]; exists {
+			continue
+		}
+		seenRequestIDs[row.RequestID] = struct{}{}
+		requestIDs = append(requestIDs, row.RequestID)
+	}
+
+	if len(requestIDs) == 0 {
+		return summary, nil
+	}
+	var attempts []supplierAttemptEvidence
+	if err := db.WithContext(ctx).
+		Table("supplier_request_attempts").
+		Select("request_id, attempt_index, status, was_dispatched, prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens_5m, cache_write_tokens_1h, estimated_cost_micros, reconciled_cost_micros, reconciliation_status, reconciled_at").
+		Where("request_id IN ?", requestIDs).
+		Order("request_id, attempt_index").
+		Find(&attempts).Error; err != nil {
+		return supplierReconciliationSummary{}, fmt.Errorf("query supplier attempts by request_id: %w", err)
+	}
+	for _, attempt := range attempts {
+		if !attempt.WasDispatched {
+			continue
+		}
+		summary.PhysicalTransportAttempts++
+		if attempt.Status != "succeeded" {
+			summary.FailedPhysicalAttempts++
+		}
+		terminal := attempt.Status == "succeeded" || attempt.Status == "failed"
+		tokensNonNegative := attempt.PromptTokens >= 0 && attempt.CompletionTokens >= 0 && attempt.ReasoningTokens >= 0 &&
+			attempt.CacheReadTokens >= 0 && attempt.CacheWriteTokens5m >= 0 && attempt.CacheWriteTokens1h >= 0
+		hasTokens := attempt.PromptTokens > 0 || attempt.CompletionTokens > 0 || attempt.ReasoningTokens > 0 ||
+			attempt.CacheReadTokens > 0 || attempt.CacheWriteTokens5m > 0 || attempt.CacheWriteTokens1h > 0
+		if terminal && tokensNonNegative && hasTokens {
+			summary.AttemptsWithSupplierUsage++
+		}
+		costsNonNegative := attempt.EstimatedCostMicros >= 0 && attempt.ReconciledCostMicros >= 0
+		hasEstimatedCost := attempt.EstimatedCostMicros > 0
+		hasReconciledCost := (attempt.ReconciliationStatus == "matched" || attempt.ReconciliationStatus == "mismatch") && attempt.ReconciledAt > 0
+		if costsNonNegative && (hasEstimatedCost || hasReconciledCost) {
+			summary.AttemptsWithSupplierCost++
 		}
 	}
 
 	if summary.PhysicalTransportAttempts == 0 {
-		return summary
+		return summary, nil
 	}
 	summary.Status = "observable"
 	if summary.AttemptsWithSupplierUsage < summary.PhysicalTransportAttempts {
@@ -390,12 +432,12 @@ func summarizeSupplierReconciliation(evidence []consumeEvidence) supplierReconci
 	if len(summary.MissingEvidence) > 0 {
 		summary.Status = "inconclusive"
 	}
-	return summary
+	return summary, nil
 }
 
 func requestAttemptInvariant(other map[string]any) (bool, bool) {
-	attempts, ok := other["request_attempts"].([]any)
-	if !ok || len(attempts) == 0 {
+	attempts := adminRequestAttempts(other)
+	if len(attempts) == 0 {
 		return false, false
 	}
 	for index, value := range attempts {
@@ -409,6 +451,15 @@ func requestAttemptInvariant(other map[string]any) (bool, bool) {
 		}
 	}
 	return true, true
+}
+
+func adminRequestAttempts(other map[string]any) []any {
+	adminInfo, ok := other["admin_info"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	attempts, _ := adminInfo["request_attempts"].([]any)
+	return attempts
 }
 
 func onlyPublicModel(models []string, publicModel string) bool {
