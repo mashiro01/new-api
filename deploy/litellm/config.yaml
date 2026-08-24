@@ -1,0 +1,115 @@
+model_list:
+  - model_name: classifier
+    litellm_params:
+      model: os.environ/CLASSIFIER_MODEL
+      api_base: os.environ/CLASSIFIER_API_BASE
+      api_key: os.environ/CLASSIFIER_API_KEY
+      allowed_fails: 1000
+      cooldown_time: 1
+
+  - model_name: openai-standard
+    litellm_params:
+      model: os.environ/OPENAI_STANDARD_MODEL
+      api_base: os.environ/OPENAI_UPSTREAM_BASE
+      api_key: os.environ/OPENAI_UPSTREAM_KEY
+  - model_name: openai-reasoning
+    litellm_params:
+      model: os.environ/OPENAI_REASONING_MODEL
+      api_base: os.environ/OPENAI_UPSTREAM_BASE
+      api_key: os.environ/OPENAI_UPSTREAM_KEY
+
+  - model_name: anthropic-standard
+    litellm_params:
+      model: os.environ/ANTHROPIC_STANDARD_MODEL
+      api_base: os.environ/ANTHROPIC_UPSTREAM_BASE
+      api_key: os.environ/ANTHROPIC_UPSTREAM_KEY
+  - model_name: anthropic-reasoning
+    litellm_params:
+      model: os.environ/ANTHROPIC_REASONING_MODEL
+      api_base: os.environ/ANTHROPIC_UPSTREAM_BASE
+      api_key: os.environ/ANTHROPIC_UPSTREAM_KEY
+
+  - model_name: smart-router
+    litellm_params:
+      model: auto_router/complexity_router
+      complexity_router_config:
+        tier_labels: &tier_labels
+          SIMPLE: Economy
+          MEDIUM: Standard
+          COMPLEX: Advanced
+          REASONING: Deep
+        tiers:
+          SIMPLE: openai-standard
+          MEDIUM: openai-standard
+          COMPLEX: openai-reasoning
+          REASONING: openai-reasoning
+        classifier_type: llm
+        classifier_llm_config: &classifier
+          model: classifier
+          timeout_ms: 3000
+          response_format_type: json_object
+        keyword_tier_rules: &keyword_rules
+          - tier: REASONING
+            keywords:
+              - proof
+              - derive
+              - complexity analysis
+              - algorithm
+              - architecture analysis
+              - debug
+              - optimize code
+              - 证明
+              - 推导
+              - 复杂度分析
+              - 算法
+              - 架构分析
+              - 调试
+              - 优化代码
+        custom_technical_keywords: &technical_keywords
+          - 数据库
+          - 分布式
+          - 性能
+          - 并发
+          - 缓存
+        session_affinity: true
+        deployment_affinity: true
+        session_affinity_ttl_seconds: 1800
+        default_model: openai-standard
+        return_raw_model_name: false
+
+  - model_name: smart-router-anthropic
+    litellm_params:
+      model: auto_router/complexity_router
+      complexity_router_config:
+        tier_labels: *tier_labels
+        tiers:
+          SIMPLE: anthropic-standard
+          MEDIUM: anthropic-standard
+          COMPLEX: anthropic-reasoning
+          REASONING: anthropic-reasoning
+        classifier_type: llm
+        classifier_llm_config: *classifier
+        keyword_tier_rules: *keyword_rules
+        custom_technical_keywords: *technical_keywords
+        session_affinity: true
+        deployment_affinity: true
+        session_affinity_ttl_seconds: 1800
+        default_model: anthropic-standard
+        return_raw_model_name: false
+
+router_settings:
+  routing_strategy: least-busy
+  redis_host: os.environ/REDIS_HOST
+  redis_port: os.environ/REDIS_PORT
+  redis_password: os.environ/REDIS_PASSWORD
+  num_retries: 1
+  fallbacks:
+    - openai-standard:
+        - openai-reasoning
+    - anthropic-standard:
+        - anthropic-reasoning
+
+litellm_settings:
+  drop_params: true
+  json_logs: true
+  request_timeout: 600

@@ -1,0 +1,95 @@
+# New API + LiteLLM protocol split
+
+This deployment exposes two public model IDs backed by two independent LiteLLM
+model groups:
+
+| Public model | Accepted New API paths | LiteLLM model |
+| --- | --- | --- |
+| `smartrouter/openai` | `/v1/chat/completions`, `/v1/responses` | `smart-router` |
+| `smartrouter/anthropic` | `/v1/messages` | `smart-router-anthropic` |
+
+Do not route both protocols through one LiteLLM model group. OpenAI-compatible
+upstreams cannot represent Anthropic `thinking.type=adaptive`, while converting
+Anthropic requests to OpenAI also loses native prompt-cache behavior.
+
+## LiteLLM
+
+Use the internally validated
+`napi-litellm:1.98.0-rc.1-deepseek-jsonobject` image. This configuration depends
+on its complexity-router tier labels and DeepSeek JSON-object classifier fix;
+do not substitute the stock image without rerunning the acceptance checks. Copy
+`.env.example` to an untracked secret file, fill it, and start the proxy with:
+
+```bash
+litellm --config deploy/litellm/config.yaml --port 4000
+```
+
+The OpenAI and Anthropic model groups deliberately share only the classifier.
+Provider model names, credentials, and Redis state come from the environment.
+
+## New API channels
+
+Create two **Advanced Custom** channels (type `58`) pointing at the private
+LiteLLM base URL. Store the LiteLLM master key as the channel key.
+
+For `ai-router-openai`:
+
+- models: `smartrouter/openai`
+- model mapping: `{"smartrouter/openai":"smart-router"}`
+- advanced routes:
+
+```json
+{
+  "advanced_routes": [
+    {
+      "incoming_path": "/v1/chat/completions",
+      "upstream_path": "/v1/chat/completions",
+      "converter": "none",
+      "models": ["smartrouter/openai"]
+    },
+    {
+      "incoming_path": "/v1/responses",
+      "upstream_path": "/v1/responses",
+      "converter": "none",
+      "models": ["smartrouter/openai"]
+    }
+  ]
+}
+```
+
+For `ai-router-anthropic`:
+
+- models: `smartrouter/anthropic`
+- model mapping: `{"smartrouter/anthropic":"smart-router-anthropic"}`
+- advanced routes:
+
+```json
+{
+  "advanced_routes": [
+    {
+      "incoming_path": "/v1/messages",
+      "upstream_path": "/v1/messages",
+      "converter": "none",
+      "models": ["smartrouter/anthropic"]
+    }
+  ]
+}
+```
+
+Do not retain the former `smartrouter/auto` ability. Rejecting cross-protocol
+requests at channel selection is part of the public contract.
+
+## Acceptance checks
+
+Verify all of the following through the public New API endpoint:
+
+1. OpenAI Chat and Responses return HTTP 200 with `smartrouter/openai`.
+2. Anthropic Messages with `thinking.type=adaptive` returns HTTP 200 with
+   `smartrouter/anthropic`.
+3. Each public model is rejected on the other protocol's path.
+4. Repeating a long Anthropic cached prefix produces non-zero
+   `cache_creation_input_tokens` first and non-zero `cache_read_input_tokens`
+   second.
+
+OpenAI Responses uses LiteLLM compatibility conversion for this upstream. It
+must not be advertised as native provider-side Responses caching.
