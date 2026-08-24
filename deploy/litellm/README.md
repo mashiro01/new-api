@@ -44,14 +44,12 @@ For `ai-router-openai`:
     {
       "incoming_path": "/v1/chat/completions",
       "upstream_path": "/v1/chat/completions",
-      "converter": "none",
-      "models": ["smartrouter/openai"]
+      "converter": "none"
     },
     {
       "incoming_path": "/v1/responses",
       "upstream_path": "/v1/responses",
-      "converter": "none",
-      "models": ["smartrouter/openai"]
+      "converter": "none"
     }
   ]
 }
@@ -59,8 +57,23 @@ For `ai-router-openai`:
 
 For `ai-router-anthropic`:
 
-- models: `smartrouter/anthropic`
-- model mapping: `{"smartrouter/anthropic":"smart-router-anthropic"}`
+- models:
+  `smartrouter/anthropic,sonnet,sonnet[1m],opus,opus[1m],claude-sonnet-4-6,claude-sonnet-4-6[1m],claude-sonnet-5,claude-sonnet-5[1m],claude-opus-4-6,claude-opus-4-6[1m],claude-opus-4-7,claude-opus-4-7[1m],claude-opus-4-8,claude-opus-4-8[1m]`
+- model mapping:
+
+```json
+{
+  "smartrouter/anthropic": "smart-router-anthropic"
+}
+```
+
+Only the smart-router ID needs a New API model mapping. The Claude aliases pass
+through unchanged and LiteLLM's `router_settings.model_group_alias` resolves
+them: Sonnet aliases select the configured standard deployment, Opus aliases
+select the configured reasoning deployment, and only `smartrouter/anthropic`
+invokes the complexity router. Do not map Haiku or unrelated vendor model IDs
+to a more expensive deployment merely to suppress a client configuration error.
+
 - parameter override:
 
 ```json
@@ -88,6 +101,7 @@ Claude Opus 4.7 and later omit adaptive-thinking summaries by default. This
 override restores streamed `thinking_delta` progress while preserving an
 explicit client choice such as `display: omitted`. It does not change the model,
 effort, token budget, or non-adaptive requests.
+
 - advanced routes:
 
 ```json
@@ -96,8 +110,7 @@ effort, token budget, or non-adaptive requests.
     {
       "incoming_path": "/v1/messages",
       "upstream_path": "/v1/messages",
-      "converter": "none",
-      "models": ["smartrouter/anthropic"]
+      "converter": "none"
     }
   ]
 }
@@ -113,8 +126,10 @@ Verify all of the following through the public New API endpoint:
 1. OpenAI Chat and Responses return HTTP 200 with `smartrouter/openai`.
 2. Anthropic Messages with `thinking.type=adaptive` returns HTTP 200 with
    `smartrouter/anthropic` and streams at least one `thinking_delta` event.
-3. Each public model is rejected on the other protocol's path.
-4. Repeating a long Anthropic cached prefix produces non-zero
+3. `claude-sonnet-4-6[1m]`, `claude-sonnet-5`, and `claude-opus-4-8`
+   succeed on `/v1/messages` and select the documented capability tier.
+4. Each public model is rejected on the other protocol's path.
+5. Repeating a long Anthropic cached prefix produces non-zero
    `cache_creation_input_tokens` first and non-zero `cache_read_input_tokens`
    second.
 

@@ -99,6 +99,21 @@ model_list:
 
 router_settings:
   routing_strategy: least-busy
+  model_group_alias:
+    sonnet: anthropic-standard
+    sonnet[1m]: anthropic-standard
+    claude-sonnet-4-6: anthropic-standard
+    claude-sonnet-4-6[1m]: anthropic-standard
+    claude-sonnet-5: anthropic-standard
+    claude-sonnet-5[1m]: anthropic-standard
+    opus: anthropic-reasoning
+    opus[1m]: anthropic-reasoning
+    claude-opus-4-6: anthropic-reasoning
+    claude-opus-4-6[1m]: anthropic-reasoning
+    claude-opus-4-7: anthropic-reasoning
+    claude-opus-4-7[1m]: anthropic-reasoning
+    claude-opus-4-8: anthropic-reasoning
+    claude-opus-4-8[1m]: anthropic-reasoning
   redis_host: os.environ/REDIS_HOST
   redis_port: os.environ/REDIS_PORT
   redis_password: os.environ/REDIS_PASSWORD
