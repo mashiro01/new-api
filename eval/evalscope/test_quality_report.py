@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quality_report
@@ -112,6 +113,63 @@ class QualityReportTest(unittest.TestCase):
 
             self.assertEqual(0, report["overall"]["scored_routes"])
             self.assertEqual({"missing_route": 1, "unknown_candidate": 1}, report["overall"]["unscored_reasons"])
+
+    def test_cli_writes_report_then_fails_incomplete_quality_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs = []
+            for arm in ("fixed", "auto"):
+                output = self.write_review(root, arm, "coding", {"one": 1.0})
+                runs.append({
+                    "arm_id": arm,
+                    "benchmark_id": "coding",
+                    "kind": "quality",
+                    "metric": "acc",
+                    "status": "completed",
+                    "output_dir": str(output),
+                })
+            suite_path = root / "suite.json"
+            suite_path.write_text(json.dumps({"arms": [
+                {"id": "fixed", "candidate": "known", "mode": "fixed"},
+                {"id": "auto", "mode": "semantic-auto"},
+            ]}), encoding="utf-8")
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps({"runs": runs}), encoding="utf-8")
+            routes_path = root / "routes.jsonl"
+            out_path = root / "report.json"
+
+            routes_path.write_text(json.dumps({
+                "id": "coding/default/one",
+                "selected_model": "known",
+                "status": "accepted",
+            }) + "\n", encoding="utf-8")
+            complete = quality_report.main([
+                "--suite", str(suite_path), "--manifest", str(manifest_path),
+                "--routes", str(routes_path), "--out", str(out_path),
+            ])
+            self.assertEqual(0, complete)
+            self.assertEqual({}, json.loads(out_path.read_text(encoding="utf-8"))["overall"]["unscored_reasons"])
+
+            routes_path.write_text("", encoding="utf-8")
+            incomplete = quality_report.main([
+                "--suite", str(suite_path), "--manifest", str(manifest_path),
+                "--routes", str(routes_path), "--out", str(out_path),
+            ])
+            self.assertEqual(1, incomplete)
+            self.assertEqual(
+                {"missing_route": 1},
+                json.loads(out_path.read_text(encoding="utf-8"))["overall"]["unscored_reasons"],
+            )
+
+            with mock.patch.object(quality_report, "build_report", return_value={
+                "overall": {"samples": 0, "unscored_reasons": {}},
+            }):
+                empty = quality_report.main([
+                    "--suite", str(suite_path), "--manifest", str(manifest_path),
+                    "--routes", str(routes_path), "--out", str(out_path),
+                ])
+            self.assertEqual(1, empty)
+            self.assertEqual(0, json.loads(out_path.read_text(encoding="utf-8"))["overall"]["samples"])
 
     def test_output_limit_violation_keeps_route_score_and_fails_generation_conformance(self):
         with tempfile.TemporaryDirectory() as directory:

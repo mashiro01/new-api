@@ -46,6 +46,8 @@ class PrepareNewAPIAutoTest(unittest.TestCase):
             self.assertIn("profile_certification_evidence_missing", codes)
             self.assertIn("context_capacity_evidence_missing", codes)
             self.assertIn("immutable_dataset_revision_evidence_missing", codes)
+            self.assertNotIn("fresh_evalscope_reviews_missing", codes)
+            self.assertNotIn("fresh_routes_missing", codes)
             self.assertIn("--public-model newapi-auto", result["live_command_after_readiness"])
             manifest = json.loads(
                 Path(result["execution_manifest"]["path"]).read_text(encoding="utf-8")

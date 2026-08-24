@@ -108,8 +108,6 @@ def prepare(
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     blockers = [
-        {"code": "fresh_evalscope_reviews_missing", "required": "execute every fixed arm and newapi-auto on the newly frozen samples"},
-        {"code": "fresh_routes_missing", "required": "capture newapi-auto routing decisions for the same frozen requests"},
         {"code": "profile_certification_evidence_missing", "required": "export the exact fixed candidate set and enough fresh eligible evidence for every advertised thinking/effort profile"},
         {"code": "context_capacity_evidence_missing", "required": "export enough fresh claimed_window evidence for each advertised profile to satisfy minimum_ready_candidates after output-capacity intersection"},
     ]

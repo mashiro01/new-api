@@ -14,10 +14,7 @@ from typing import Any
 from freeze_dataset_evidence import load_records, logical_content_hash, stable_hash
 from quality_report import (
     artifact_sha256,
-    build_report,
-    load_routes,
     read_json,
-    review_artifacts,
 )
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -452,7 +449,6 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
     artifacts = gate.get("artifacts") or {}
     suite_path = artifact_path(artifacts.get("suite") or {}, "suite")
     manifest_path = artifact_path(artifacts.get("manifest") or {}, "manifest")
-    routes_path = artifact_path(artifacts.get("routes") or {}, "routes")
     dataset_path = artifact_path(artifacts.get("dataset_evidence") or {}, "dataset evidence")
     profile_path = artifact_path(artifacts.get("profile_evidence") or {}, "profile evidence")
     capacity_path = artifact_path(artifacts.get("capacity_evidence") or {}, "capacity evidence")
@@ -469,28 +465,13 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
         dataset_path, classification["holdout_id"], suite, manifest
     )
 
-    expected_reviews = artifacts.get("reviews")
-    if not isinstance(expected_reviews, list) or not expected_reviews:
-        raise ValueError("readiness manifest must freeze at least one EvalScope review artifact")
-    frozen_reviews = {}
-    for index, spec in enumerate(expected_reviews):
-        path = artifact_path(spec, f"review[{index}]")
-        key = str(path)
-        if key in frozen_reviews:
-            raise ValueError(f"duplicate frozen review path: {key}")
-        frozen_reviews[key] = artifact_sha256(path)
-    discovered_reviews = {
-        item["path"]: item["sha256"] for item in review_artifacts(manifest)
-    }
-    if frozen_reviews != discovered_reviews:
-        raise ValueError("frozen review set does not exactly match completed manifest runs")
-
     frozen_hashes = {
         artifact_sha256(path)
         for path in (
-            suite_path, manifest_path, routes_path, dataset_path, profile_path, capacity_path
+            suite_path, manifest_path, dataset_path, profile_path, capacity_path,
+            production_config_path,
         )
-    } | set(frozen_reviews.values())
+    }
     calibration_hashes = gate.get("calibration_artifact_sha256")
     if not isinstance(calibration_hashes, list) or any(
         not isinstance(value, str) or not SHA256.fullmatch(value) for value in calibration_hashes
@@ -550,9 +531,6 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
         if len(recomputed) < minimum_ready_candidates:
             raise ValueError(f"profile {key!r} cannot satisfy minimum_ready_candidates")
         ready_counts[f"{key[0]}:{key[1]}"] = len(recomputed)
-    report = build_report(suite, manifest, load_routes(routes_path), 0.0)
-    if report["overall"]["samples"] <= 0 or report["overall"]["unscored_reasons"]:
-        raise ValueError("frozen routes do not form a complete zero-tolerance verifier matrix")
     margin = production_margin(production_config_path)
     profile = str(manifest.get("profile") or "smoke")
     return {
@@ -564,8 +542,6 @@ def evaluate(gate_path: Path) -> dict[str, Any]:
         "checks": {
             "data_role": "immutable_verifier_holdout",
             "suite_manifest_hash_match": True,
-            "review_artifacts": len(frozen_reviews),
-            "scored_routes": report["overall"]["scored_routes"],
             "fixed_candidates": len(fixed_candidates),
             "advertised_profiles": len(profile_matrix),
             "ready_candidates_by_profile": ready_counts,

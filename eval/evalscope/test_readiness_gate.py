@@ -29,15 +29,6 @@ class ReadinessGateTest(unittest.TestCase):
                 {"id": "semantic-auto", "mode": "semantic-auto", "model": "newapi-auto"},
             ]
         })
-        record = {
-            "sample_score": {
-                "sample_id": "1",
-                "score": {"main_score_name": "acc", "value": {"acc": 1}},
-            },
-            "messages": [{"role": "user", "content": "solve"}],
-        }
-        fixed_review = self.write_json(root / "fixed" / "reviews" / "bench_review.jsonl", record)
-        auto_review = self.write_json(root / "auto" / "reviews" / "bench_review.jsonl", record)
         manifest = self.write_json(root / "manifest.json", {
             "profile": "smoke",
             "suite_sha256": self.sha(suite),
@@ -46,11 +37,6 @@ class ReadinessGateTest(unittest.TestCase):
                 {"arm_id": "semantic-auto", "benchmark_id": "bench", "kind": "quality", "status": "completed", "metric": "acc", "output_dir": str(root / "auto")},
             ],
         })
-        routes = root / "routes.jsonl"
-        routes.write_text(json.dumps({
-            "id": "bench/review/1", "selected_model": "candidate-a",
-            "status": "routing_decision", "routing_latency_ms": 1,
-        }) + "\n", encoding="utf-8")
         dataset_source = root / "dataset.jsonl"
         dataset_source.write_text(json.dumps({"sample_id": "1"}) + "\n", encoding="utf-8")
         frozen_dataset_dir = root / "frozen" / "bench"
@@ -182,8 +168,6 @@ class ReadinessGateTest(unittest.TestCase):
             },
             "artifacts": {
                 "suite": self.artifact(suite), "manifest": self.artifact(manifest),
-                "routes": self.artifact(routes),
-                "reviews": [self.artifact(fixed_review), self.artifact(auto_review)],
                 "dataset_evidence": self.artifact(dataset_evidence),
                 "profile_evidence": self.artifact(profiles),
                 "capacity_evidence": self.artifact(capacity),
@@ -214,7 +198,9 @@ class ReadinessGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             gate_path, gate = self.fixture(root)
-            gate["calibration_artifact_sha256"] = [gate["artifacts"]["routes"]["sha256"]]
+            gate["calibration_artifact_sha256"] = [
+                gate["artifacts"]["dataset_evidence"]["sha256"]
+            ]
             self.write_json(gate_path, gate)
 
             with self.assertRaisesRegex(ValueError, "reuses calibration artifacts"):

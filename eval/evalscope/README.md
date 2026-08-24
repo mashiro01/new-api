@@ -65,7 +65,7 @@ eval/evalscope/run.sh run --profile smoke --suite eval/evalscope/suite.json \
   --public-model coding-auto-eval --allow-generation
 ```
 
-## Immutable holdout readiness gate
+## Pre-generation immutable holdout readiness gate
 
 The dedicated `newapi-auto` verifier assets are
 [newapi-auto-suite.json](newapi-auto-suite.json) and
@@ -92,15 +92,16 @@ dataset evidence binds every scoring command and the manifest to its exact
 content hash, and removes only the immutable-dataset blocker. The blocked
 result conforms to [preparation.schema.json](preparation.schema.json) and names
 the outstanding evidence without fabricating it: exact upstream dataset
-revision/sample IDs, new reviews, matching routes, eligible profile
-certifications, and claimed-window context-capacity evidence. Exit code `2`
+revision/sample IDs, eligible profile certifications, and claimed-window
+context-capacity evidence. Reviews and routes are generation outputs and are
+checked only by the post-generation quality gate. Exit code `2`
 means the checked-in identity or one of its frozen hashes is invalid.
 
 Before a `newapi-auto` live verifier run, create a readiness manifest conforming
 to [readiness.schema.json](readiness.schema.json). It freezes the suite,
-execution manifest, routes, every completed EvalScope review, exact dataset
-evidence, current candidate profile evidence, context-capacity evidence, and
-production semantic-router config by SHA-256. Its data
+planned execution manifest, exact dataset evidence, current candidate profile
+evidence, context-capacity evidence, and production semantic-router config by
+SHA-256. It intentionally contains no generated reviews or routes. Its data
 classification must explicitly attest `immutable_verifier_holdout`,
 `immutable=true`, and `used_for_calibration=false`; hashes listed as calibration
 artifacts may not overlap any verifier input.
@@ -180,15 +181,16 @@ env -u AUTO_EVAL_FIXED_API_KEY -u AUTO_EVAL_AUTO_API_KEY \
   --out /path/to/readiness-result.json
 ```
 
-The gate fails closed unless all declared hashes match, the completed review set
-is exact, routes form a complete zero-tolerance verifier matrix, all candidate
-profile matrix and exact fixed candidate set match the advertised contract,
-every profile has enough fresh full-contract candidates, and the checked
-production config has `operational_tie_break_margin` absent (default zero) or
-explicitly zero. A successful result records `generation_invoked: false` and
-prints the subsequent live command containing the frozen `--suite`, explicit
-`--public-model`, and `--allow-generation`; the gate itself never opens a network
-connection or invokes EvalScope.
+The gate fails closed unless all declared hashes match, the immutable dataset is
+bound to every planned scoring command, the candidate profile matrix and exact
+fixed candidate set match the advertised contract, every profile has enough
+fresh full-contract candidates, and the checked production config has
+`operational_tie_break_margin` absent (default zero) or explicitly zero. A
+successful result records `generation_invoked: false` and prints the subsequent
+live command containing the frozen `--suite`, explicit `--public-model`, and
+`--allow-generation`; the gate itself never opens a network connection or
+invokes EvalScope. Readiness authorizes generation only. It is not a quality or
+routing result.
 
 Use `--limit 1` with scoring benchmarks for a live wiring probe before paying
 for the complete smoke matrix. The override is recorded in the manifest command
@@ -260,13 +262,14 @@ with request ID, actual internal candidate, semantic decision, effort/thinking
 advice, attempts, TTFT, router latency, and end-to-end latency. Langfuse export is
 batched asynchronously and is not part of routing or request success.
 
-## Join execution quality with the actual route
+## Post-generation quality and route gate
 
-After all arms complete the same text quality benchmark, export the reviewed
-samples in their original dataset order. The acceptable model set is derived
-from the fixed candidates' measured scores; it is not written by hand. Candidate
-aliases in `suite.json` explicitly map the public fixed-model arms to RouterDC's
-internal evaluation names.
+After the readiness-approved live command completes all arms for the same text
+quality benchmark, export the reviewed samples and captured routes in their
+original dataset order. The acceptable model set is derived from the fixed
+candidates' measured scores; it is not written by hand. Candidate aliases in
+`suite.json` explicitly map the public fixed-model arms to RouterDC's internal
+evaluation names.
 
 Because Auto routes over the complete canonical request, generation controls
 such as `max_tokens`, `stream`, `temperature`, thinking, tools, and cache fields
@@ -296,6 +299,12 @@ rtk python3 eval/evalscope/quality_report.py \
   --tolerance 0 \
   --out /tmp/evalscope-route-quality.json
 ```
+
+`quality_report.py` is the post-generation hard gate. It requires completed
+review evidence for every scoring arm and a complete, zero-tolerance route join.
+Missing arm scores, missing or failed routes, and unknown candidates produce a
+non-zero exit after the diagnostic report is written. Only exit code `0`
+completes the verifier flow.
 
 The report contains acceptable-set hit rate, mean/p50/p95 routing regret,
 Router latency mean/p50/p95/p99,

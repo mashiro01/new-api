@@ -366,6 +366,9 @@ def main(argv: list[str] | None = None) -> int:
         arguments.out.parent.mkdir(parents=True, exist_ok=True)
         arguments.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(json.dumps(report["overall"], sort_keys=True))
+        overall = report["overall"]
+        if overall["samples"] <= 0 or overall["unscored_reasons"]:
+            return 1
         return 0
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
