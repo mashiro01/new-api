@@ -33,6 +33,11 @@ anthropic_post() {
     "$base_url/v1/messages" >"$output"
 }
 
+curl --fail-with-body --silent --show-error --max-time 30 \
+  -H "Authorization: Bearer $NEW_API_KEY" "$base_url/v1/models" >"$tmp_dir/models.json"
+jq -e '.object == "list" and ([.data[] | select(.id == "smartrouter/openai")] | length == 1) and ([.data[] | select(.id == "smartrouter/anthropic")] | length == 1)' "$tmp_dir/models.json" >/dev/null
+pass 'Standard OpenAI model list'
+
 openai_post /v1/chat/completions \
   '{"model":"smartrouter/openai","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":32}' \
   "$tmp_dir/chat.json"
@@ -138,15 +143,28 @@ cross_anthropic_status=$(curl --silent --output "$tmp_dir/cross-anthropic.json" 
 [[ $cross_anthropic_status != 2* ]]
 pass 'Protocol/model isolation'
 
+pids=()
+labels=()
 for index in {1..6}; do
   openai_post /v1/responses \
     "{\"model\":\"smartrouter/openai\",\"input\":\"Reply OK. Request $index\",\"max_output_tokens\":32}" \
     "$tmp_dir/concurrent-openai-$index.json" &
+  pids+=("$!")
+  labels+=("OpenAI $index")
   anthropic_post \
     "{\"model\":\"smartrouter/anthropic\",\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK. Request $index\"}]}" \
     "$tmp_dir/concurrent-anthropic-$index.json" &
+  pids+=("$!")
+  labels+=("Anthropic $index")
 done
-wait
+concurrent_failed=0
+for index in "${!pids[@]}"; do
+  if ! wait "${pids[$index]}"; then
+    printf 'concurrent request failed: %s\n' "${labels[$index]}" >&2
+    concurrent_failed=1
+  fi
+done
+[[ $concurrent_failed == 0 ]]
 for index in {1..6}; do
   jq -e '.status == "completed"' "$tmp_dir/concurrent-openai-$index.json" >/dev/null
   jq -e '.type == "message"' "$tmp_dir/concurrent-anthropic-$index.json" >/dev/null

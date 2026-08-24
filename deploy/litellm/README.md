@@ -155,3 +155,33 @@ OpenAI Responses uses New API's Responses-to-Chat compatibility conversion for
 this upstream. `prompt_cache_key` adds a provider cache breakpoint, but stateful
 Responses fields such as `previous_response_id` remain unsupported and return a
 clear HTTP 400 instead of being silently ignored.
+
+## Client configuration
+
+Claude Code can use the Anthropic channel directly:
+
+```bash
+ANTHROPIC_BASE_URL=https://api.example.com \
+ANTHROPIC_API_KEY=sk-... \
+claude --model smartrouter/anthropic
+```
+
+Codex uses the Responses API, but its startup model catalog is not the standard
+OpenAI `/v1/models` schema. Keep `/v1/models` standards-compliant and point Codex
+at the supplied catalog instead. Use an absolute path for `model_catalog_json`:
+
+```toml
+model = "smartrouter/openai"
+model_provider = "smartrouter"
+model_catalog_json = "/absolute/path/to/deploy/litellm/codex-model-catalog.json"
+
+[model_providers.smartrouter]
+name = "SmartRouter"
+base_url = "https://api.example.com/v1"
+env_key = "SMARTROUTER_KEY"
+wire_api = "responses"
+```
+
+Then export `SMARTROUTER_KEY=sk-...` before starting Codex. The static catalog
+also supplies the tool and context metadata Codex needs for multi-turn coding
+tasks; it does not alter the public model-list response used by OpenAI SDKs.
