@@ -48,8 +48,8 @@ For `ai-router-openai`:
     },
     {
       "incoming_path": "/v1/responses",
-      "upstream_path": "/v1/responses",
-      "converter": "none"
+      "upstream_path": "/v1/chat/completions",
+      "converter": "openai_responses_to_openai_chat_completions"
     }
   ]
 }
@@ -137,6 +137,21 @@ Verify all of the following through the public New API endpoint:
 5. Repeating a long Anthropic cached prefix produces non-zero
    `cache_creation_input_tokens` first and non-zero `cache_read_input_tokens`
    second.
+6. Repeating a long Responses request with `prompt_cache_key` produces non-zero
+   `usage.input_tokens_details.cached_tokens` on the second request.
+7. Responses JSON Schema output is valid JSON and satisfies the requested shape.
+8. Concurrent requests through both protocol channels complete without errors.
 
-OpenAI Responses uses LiteLLM compatibility conversion for this upstream. It
-must not be advertised as native provider-side Responses caching.
+Run the reusable public-endpoint suite with:
+
+```bash
+NEW_API_BASE_URL=https://api.example.com \
+NEW_API_KEY=sk-... \
+CHECK_ALL_ALIASES=1 \
+deploy/litellm/acceptance.sh
+```
+
+OpenAI Responses uses New API's Responses-to-Chat compatibility conversion for
+this upstream. `prompt_cache_key` adds a provider cache breakpoint, but stateful
+Responses fields such as `previous_response_id` remain unsupported and return a
+clear HTTP 400 instead of being silently ignored.

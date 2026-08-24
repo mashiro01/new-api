@@ -41,7 +41,12 @@ func TestResponsesRequestToChatCompletionsRequestInstructionsAndScalarInput(t *t
 	assert.Equal(t, "gpt-test", got.Model)
 	require.Len(t, got.Messages, 2)
 	assert.Equal(t, dto.Message{Role: "system", Content: "system rules"}, got.Messages[0])
-	assert.Equal(t, dto.Message{Role: "user", Content: "hello"}, got.Messages[1])
+	assert.Equal(t, "user", got.Messages[1].Role)
+	content, ok := got.Messages[1].Content.([]dto.MediaContent)
+	require.True(t, ok)
+	require.Len(t, content, 1)
+	assert.Equal(t, "hello", content[0].Text)
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(content[0].CacheControl))
 	assert.Same(t, &stream, got.Stream)
 	require.NotNil(t, got.StreamOptions)
 	assert.True(t, got.StreamOptions.IncludeUsage)
@@ -54,6 +59,71 @@ func TestResponsesRequestToChatCompletionsRequestInstructionsAndScalarInput(t *t
 	assert.Equal(t, `"user-1"`, string(got.User))
 	assert.Equal(t, `false`, string(got.Store))
 	assert.Equal(t, "abc", gjson.GetBytes(got.Metadata, "trace").String())
+
+	encoded, err := kitutil.Marshal(got)
+	require.NoError(t, err)
+	assert.Equal(t, "ephemeral", gjson.GetBytes(encoded, "messages.1.content.0.cache_control.type").String())
+}
+
+func TestResponsesRequestToChatCompletionsRequestDoesNotAddCacheBreakpointWithoutKey(t *testing.T) {
+	got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+		Model: "gpt-test",
+		Input: mustRawMessage(t, "hello"),
+	})
+	require.NoError(t, err)
+
+	encoded, err := kitutil.Marshal(got)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(encoded, "messages.0.content.0.cache_control").Exists())
+	assert.Equal(t, "hello", gjson.GetBytes(encoded, "messages.0.content").String())
+}
+
+func TestResponsesRequestToChatCompletionsRequestAddsJSONSchemaInstruction(t *testing.T) {
+	got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+		Model: "gpt-test",
+		Input: mustRawMessage(t, "Return answer 42."),
+		Text: mustRawMessage(t, map[string]any{
+			"format": map[string]any{
+				"type":   "json_schema",
+				"name":   "answer",
+				"strict": true,
+				"schema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"answer": map[string]any{"type": "integer"},
+					},
+					"required": []string{"answer"},
+				},
+			},
+		}),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, got.ResponseFormat)
+	assert.Equal(t, "json_schema", got.ResponseFormat.Type)
+	require.Len(t, got.Messages, 2)
+	assert.Equal(t, "system", got.Messages[0].Role)
+	assert.Contains(t, got.Messages[0].StringContent(), "Return only one JSON object")
+	assert.Contains(t, got.Messages[0].StringContent(), `"answer"`)
+	assert.Equal(t, "user", got.Messages[1].Role)
+}
+
+func TestResponsesRequestToChatCompletionsRequestPlacesJSONSchemaAfterClientInstructions(t *testing.T) {
+	got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+		Model:        "gpt-test",
+		Instructions: mustRawMessage(t, "Be concise."),
+		Input:        mustRawMessage(t, "Return answer 42."),
+		Text: mustRawMessage(t, map[string]any{
+			"format": map[string]any{
+				"type":   "json_schema",
+				"schema": map[string]any{"type": "object"},
+			},
+		}),
+	})
+	require.NoError(t, err)
+	require.Len(t, got.Messages, 3)
+	assert.Equal(t, "Be concise.", got.Messages[0].StringContent())
+	assert.Contains(t, got.Messages[1].StringContent(), "Return only one JSON object")
+	assert.Equal(t, "user", got.Messages[2].Role)
 }
 
 func TestResponsesRequestToChatCompletionsRequestPreservesQwenThinkingBudget(t *testing.T) {

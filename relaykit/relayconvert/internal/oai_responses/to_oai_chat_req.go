@@ -54,6 +54,13 @@ func ResponsesRequestToChatCompletionsRequest(req *dto.OpenAIResponsesRequest) (
 	if err != nil {
 		return nil, err
 	}
+	jsonSchemaInstruction, err := responsesJSONSchemaInstruction(req.Text)
+	if err != nil {
+		return nil, err
+	}
+	if jsonSchemaInstruction != "" {
+		messages = insertSystemInstruction(messages, jsonSchemaInstruction)
+	}
 
 	out := &dto.GeneralOpenAIRequest{
 		Model:                req.Model,
@@ -101,10 +108,63 @@ func ResponsesRequestToChatCompletionsRequest(req *dto.OpenAIResponsesRequest) (
 		var promptCacheKey string
 		if err := kitutil.Unmarshal(req.PromptCacheKey, &promptCacheKey); err == nil {
 			out.PromptCacheKey = promptCacheKey
+			if strings.TrimSpace(promptCacheKey) != "" {
+				addPromptCacheBreakpoint(out.Messages)
+			}
 		}
 	}
 
 	return out, nil
+}
+
+func addPromptCacheBreakpoint(messages []dto.Message) {
+	cacheControl := json.RawMessage(`{"type":"ephemeral"}`)
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "tool" {
+			continue
+		}
+		switch content := messages[i].Content.(type) {
+		case string:
+			if content == "" {
+				continue
+			}
+			messages[i].Content = []dto.MediaContent{{
+				Type:         dto.ContentTypeText,
+				Text:         content,
+				CacheControl: cacheControl,
+			}}
+			return
+		case []any:
+			for j := len(content) - 1; j >= 0; j-- {
+				part, ok := content[j].(map[string]any)
+				if !ok || strings.TrimSpace(kitutil.Interface2String(part["type"])) != dto.ContentTypeText {
+					continue
+				}
+				part["cache_control"] = map[string]any{"type": "ephemeral"}
+				return
+			}
+		case []dto.MediaContent:
+			for j := len(content) - 1; j >= 0; j-- {
+				if content[j].Type != dto.ContentTypeText {
+					continue
+				}
+				content[j].CacheControl = cacheControl
+				messages[i].Content = content
+				return
+			}
+		}
+	}
+}
+
+func insertSystemInstruction(messages []dto.Message, instruction string) []dto.Message {
+	index := 0
+	for index < len(messages) && (messages[index].Role == "system" || messages[index].Role == "developer") {
+		index++
+	}
+	messages = append(messages, dto.Message{})
+	copy(messages[index+1:], messages[index:])
+	messages[index] = dto.Message{Role: "system", Content: instruction}
+	return messages
 }
 
 func validateResponsesRequestChatUnsupportedFields(req *dto.OpenAIResponsesRequest) error {
@@ -427,6 +487,30 @@ func responsesRequestTextToChatResponseFormat(raw json.RawMessage) (*dto.Respons
 		out.JsonSchema = schemaRaw
 	}
 	return out, nil
+}
+
+func responsesJSONSchemaInstruction(raw json.RawMessage) (string, error) {
+	if !rawJSONPresent(raw) {
+		return "", nil
+	}
+
+	var textConfig map[string]any
+	if err := kitutil.Unmarshal(raw, &textConfig); err != nil {
+		return "", fmt.Errorf("invalid text config: %w", err)
+	}
+	format, ok := textConfig["format"].(map[string]any)
+	if !ok || strings.TrimSpace(kitutil.Interface2String(format["type"])) != "json_schema" {
+		return "", nil
+	}
+	schema, ok := format["schema"]
+	if !ok {
+		return "", nil
+	}
+	schemaJSON, err := kitutil.Marshal(schema)
+	if err != nil {
+		return "", fmt.Errorf("invalid JSON schema: %w", err)
+	}
+	return "Return only one JSON object that validates against this JSON Schema. Do not include Markdown fences or any text outside the JSON object. JSON Schema: " + string(schemaJSON), nil
 }
 
 func RequestTextToChatResponseFormat(raw json.RawMessage) (*dto.ResponseFormat, error) {
