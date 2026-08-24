@@ -61,6 +61,33 @@ For `ai-router-anthropic`:
 
 - models: `smartrouter/anthropic`
 - model mapping: `{"smartrouter/anthropic":"smart-router-anthropic"}`
+- parameter override:
+
+```json
+{
+  "operations": [
+    {
+      "mode": "set",
+      "path": "thinking.display",
+      "value": "summarized",
+      "keep_origin": true,
+      "conditions": [
+        {
+          "path": "thinking.type",
+          "mode": "full",
+          "value": "adaptive"
+        }
+      ],
+      "logic": "AND"
+    }
+  ]
+}
+```
+
+Claude Opus 4.7 and later omit adaptive-thinking summaries by default. This
+override restores streamed `thinking_delta` progress while preserving an
+explicit client choice such as `display: omitted`. It does not change the model,
+effort, token budget, or non-adaptive requests.
 - advanced routes:
 
 ```json
@@ -85,7 +112,7 @@ Verify all of the following through the public New API endpoint:
 
 1. OpenAI Chat and Responses return HTTP 200 with `smartrouter/openai`.
 2. Anthropic Messages with `thinking.type=adaptive` returns HTTP 200 with
-   `smartrouter/anthropic`.
+   `smartrouter/anthropic` and streams at least one `thinking_delta` event.
 3. Each public model is rejected on the other protocol's path.
 4. Repeating a long Anthropic cached prefix produces non-zero
    `cache_creation_input_tokens` first and non-zero `cache_read_input_tokens`

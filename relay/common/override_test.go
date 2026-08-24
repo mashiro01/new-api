@@ -2523,3 +2523,59 @@ func TestReasoningEffortOverrideIsAuditedWithoutDebugMode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"set reasoning.effort = max"}, info.ParamOverrideAudit)
 }
+
+func TestAdaptiveThinkingDisplayOverride(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "defaults missing display to summarized",
+			input:    `{"thinking":{"type":"adaptive"}}`,
+			expected: `{"thinking":{"type":"adaptive","display":"summarized"}}`,
+		},
+		{
+			name:     "preserves explicit omitted display",
+			input:    `{"thinking":{"type":"adaptive","display":"omitted"}}`,
+			expected: `{"thinking":{"type":"adaptive","display":"omitted"}}`,
+		},
+		{
+			name:     "ignores non-adaptive thinking",
+			input:    `{"thinking":{"type":"enabled","budget_tokens":1024}}`,
+			expected: `{"thinking":{"type":"enabled","budget_tokens":1024}}`,
+		},
+		{
+			name:     "ignores requests without thinking",
+			input:    `{"messages":[]}`,
+			expected: `{"messages":[]}`,
+		},
+	}
+
+	paramOverride := map[string]interface{}{
+		"operations": []interface{}{
+			map[string]interface{}{
+				"mode":        "set",
+				"path":        "thinking.display",
+				"value":       "summarized",
+				"keep_origin": true,
+				"conditions": []interface{}{
+					map[string]interface{}{
+						"path":  "thinking.type",
+						"mode":  "full",
+						"value": "adaptive",
+					},
+				},
+				"logic": "AND",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output, err := ApplyParamOverride([]byte(tt.input), paramOverride, nil)
+			require.NoError(t, err)
+			require.JSONEq(t, tt.expected, string(output))
+		})
+	}
+}
