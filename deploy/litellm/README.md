@@ -58,7 +58,11 @@ For `ai-router-openai`:
 For `ai-router-anthropic`:
 
 - models:
-  `smartrouter/anthropic,sonnet,sonnet[1m],opus,opus[1m],claude-sonnet-4-6,claude-sonnet-4-6[1m],claude-sonnet-5,claude-sonnet-5[1m],claude-opus-4-6,claude-opus-4-6[1m],claude-opus-4-7,claude-opus-4-7[1m],claude-opus-4-8,claude-opus-4-8[1m]`
+
+```text
+smartrouter/anthropic,best,opusplan,haiku,sonnet,sonnet[1m],opus,opus[1m],claude-haiku-4-5,claude-haiku-4-5-20251001,claude-sonnet-4-5,claude-sonnet-4-5-20250929,claude-sonnet-4-6,claude-sonnet-4-6[1m],claude-sonnet-5,claude-sonnet-5[1m],claude-opus-4-5,claude-opus-4-5-20251101,claude-opus-4-6,claude-opus-4-6[1m],claude-opus-4-7,claude-opus-4-7[1m],claude-opus-4-8,claude-opus-4-8[1m],claude-opus-5,claude-opus-5[1m]
+```
+
 - model mapping:
 
 ```json
@@ -69,10 +73,10 @@ For `ai-router-anthropic`:
 
 Only the smart-router ID needs a New API model mapping. The Claude aliases pass
 through unchanged and LiteLLM's `router_settings.model_group_alias` resolves
-them: Sonnet aliases select the configured standard deployment, Opus aliases
-select the configured reasoning deployment, and only `smartrouter/anthropic`
-invokes the complexity router. Do not map Haiku or unrelated vendor model IDs
-to a more expensive deployment merely to suppress a client configuration error.
+them. Versioned IDs select the matching upstream model, generic aliases select
+the current model in that family, and only `smartrouter/anthropic` invokes the
+complexity router. Keep retired models and unavailable families out of this
+list instead of silently substituting a model with different behavior or cost.
 
 - parameter override:
 
@@ -126,8 +130,9 @@ Verify all of the following through the public New API endpoint:
 1. OpenAI Chat and Responses return HTTP 200 with `smartrouter/openai`.
 2. Anthropic Messages with `thinking.type=adaptive` returns HTTP 200 with
    `smartrouter/anthropic` and streams at least one `thinking_delta` event.
-3. `claude-sonnet-4-6[1m]`, `claude-sonnet-5`, and `claude-opus-4-8`
-   succeed on `/v1/messages` and select the documented capability tier.
+3. Representative aliases from every family (`haiku`, `claude-sonnet-4-5`,
+   `claude-sonnet-4-6[1m]`, `claude-sonnet-5`, `claude-opus-4-8`, and
+   `claude-opus-5`) succeed on `/v1/messages`.
 4. Each public model is rejected on the other protocol's path.
 5. Repeating a long Anthropic cached prefix produces non-zero
    `cache_creation_input_tokens` first and non-zero `cache_read_input_tokens`
