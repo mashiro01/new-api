@@ -123,6 +123,20 @@ effort, token budget, or non-adaptive requests.
 Do not retain the former `smartrouter/auto` ability. Rejecting cross-protocol
 requests at channel selection is part of the public contract.
 
+## Streaming keepalive
+
+Enable New API's protocol-neutral SSE comment heartbeat in system settings:
+
+```text
+general_setting.ping_interval_enabled = true
+general_setting.ping_interval_seconds = 30
+```
+
+The heartbeat is transport liveness only (`: PING`); it never fabricates text,
+thinking, token usage, or completion events. Thirty seconds keeps common CDN,
+NAT, and reverse-proxy idle timers alive while native Anthropic `ping` events
+and model deltas continue to pass through unchanged.
+
 ## Acceptance checks
 
 Verify all of the following through the public New API endpoint:
@@ -180,8 +194,13 @@ name = "SmartRouter"
 base_url = "https://api.example.com/v1"
 env_key = "SMARTROUTER_KEY"
 wire_api = "responses"
+stream_idle_timeout_ms = 1200000
 ```
 
 Then export `SMARTROUTER_KEY=sk-...` before starting Codex. The static catalog
 also supplies the tool and context metadata Codex needs for multi-turn coding
 tasks; it does not alter the public model-list response used by OpenAI SDKs.
+The 20-minute Codex application-event timeout is deliberately separate from the
+30-second transport heartbeat: SSE comments protect the network connection,
+while the larger client timeout allows a live high-reasoning turn to remain
+silent longer than Codex's five-minute default without restarting generation.
